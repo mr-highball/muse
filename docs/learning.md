@@ -1,90 +1,121 @@
-# Learning source evidence and islands
+# Learning and evaluation
 
-Muse learns from the bytes of selected streams. `ContentId`, selection state and
-other provenance never enter the learned sequence. Each stream is a separate
-history. A span or context cannot cross into another source. Reads are borrowed
-from their current position and leave the stream at end of input.
+`LearnIslands` accepts ordered independent streams at their current positions.
+It borrows them through EOF. Selection, caller labels, offsets, digests and
+authors never enter the byte stream. Unselected sources are hashed and framed
+without producing observations. SHA-256 uses FPC's streaming implementation.
 
-`SourceDigests` identifies raw source bytes with SHA-256 independently of the caller’s source label.
-`LearnIslands` records every rolling span from one through `MaxSpan` bytes and
-retains its source index, caller identity, computed SHA-256 digest, occurrence
-ordinal and 64-bit byte offset. This makes a
-learned pattern auditable without replaying the collection. Unselected streams
-are read and length-framed but produce no observations. The implementation's
-first storage path buffers one source at a time. It supports sources beyond the
-4,096-byte probe but does not yet claim bounded memory for arbitrarily large
-files.
+Use `DefaultLearningLimits` and set `MaxDistance := 0` for a local-only control.
+A completely zero-initialized limits record keeps the original defaults.
+The learner version is `muse.learn.v2`.
 
-An unconditioned link means that `Cue` immediately precedes `Value`. Cue and
-conditional-context candidates include bounded four-byte spans in addition to
-the one-byte sequence baseline. `Value` can
-contain one through `MaxSpan` bytes, so local alternatives can be passed to a
-sequence solver. A conditioned link keeps the same local edge and records an
-earlier one- or four-byte `Given` within `MaxDistance`. `Support` counts that exact
-observation. `Conflict` counts other values observed under the same cue and
-condition including shorter outcomes that end before this value could finish. `Stops` counts observations where the complete value ends its source.
-Distances within the configured window are currently aggregated.
+| Limit | Default | Meaning |
+| --- | ---: | --- |
+| MaxSpan | 16 | Rolling widths 1 through 16, also the supported maximum |
+| MaxDistance | 16 | Earlier positions for a condition, up to 4096 |
+| MaxEvidence | 65,536 | Distinct retained spans |
+| MaxLinks | 65,536 | Distinct retained alternatives |
+| MaxProvenance | 8 | Sampled source occurrences per span and per link |
 
-Islands are learned connected groups of retained spans. A repeated local transition joins span groups
-only when it accounts for at least three quarters of the observed outgoing
-one-byte support. Ambiguous and weaker relationships remain links. IDs begin at
-one, are local to the learned result and must not be reused across revisions.
-Every retained span belongs to exactly one island.
+## Counting and merging
 
-Two selected source occurrences with the same digest remain two explicit
-contributions, distinguished by source index, occurrence ordinal and offset.
-Collection review may reject a duplicate before learning. The learner counts
-every selected example. Ordinals count from zero within a span, including
-across a merge.
+A bounded circular window stores suffix identifiers. Hash indexes use exact
+key comparisons. Each span occurrence has an independent 64-bit position.
+A link represents `Cue → Value`, optionally conditioned on an earlier
+`Given`. A site records one-byte predictions for every available cue width.
+A one-byte cue can also predict multi-byte continuations. Earlier conditions
+use widths 1 through 4, capped by span and distance, for a one-byte cue.
+They predict the next byte and, at a source end, the complete remaining
+suffix within the span limit. Each distinct condition votes once per site.
+This avoids enumerating every distance against every value length.
 
-The work is bounded by `MaxSpan`, `MaxDistance`, `MaxEvidence` and `MaxLinks`.
-Zero selects defaults of 16, 16, 65,536 and 65,536. The result reports selected
-bytes, span/pair/joint observations and pruned evidence or links. The current
-reference implementation favors auditable small experiments. Span lookup is
-linear. A temporary index groups links by cue and condition for counting
-and merging. Collisions use exact byte comparisons. Increasing span or
-distance raises work substantially.
-Callers must treat any nonzero pruning count as a changed learning corpus.
+`Support` counts that outcome. `Trials` counts opportunities, including
+immediate ends. `Conflict = Trials - Support`. `Stops` counts occurrences
+where the observed alternative ends its source. An empty alternative records
+a source ending immediately after the cue and targets the cue's own island.
+It competes with the one-byte outcomes. Longer spans can overlap, so their
+probabilities should never be added to the next-byte distribution.
 
-`LinkEvidence` retains additive cue/condition/value support and stop counts before
-grouping. A caller can learn one selected source at a time and pass the results
-to `MergeLearningResults`. The merge rebases source ordinals, combines exact
-evidence and then rebuilds islands and conflicts, so it matches a rebuild over
-the same ordered sources. Exact merge rejects pruned inputs.
+First-seen evidence fills the configured budgets. Positive-length alternatives
+take priority over terminal links. Dropped link observations remain in the
+denominator of a retained context. Missing span endpoints are excluded from
+the graph and the corresponding trials. Nonzero `PrunedEvidence` or
+`PrunedLinks` signals approximation and possible source-order bias.
+`DroppedProvenance` counts samples beyond the trace cap. Sampling affects
+audit detail only. Offsets refer to the start of the span or predicted value,
+including the position just past the final byte for immediate stops.
 
-`DisableLink` and `RestoreLink` are controlled-intervention helpers. They zero
-and restore one exact link's learned counts without changing its identity. They
-exist to compare a held-out prediction with one relationship removed. Generated
-answers are never fed back as learning evidence.
+`MergeLearningResults` requires matching effective settings and unpruned
+statistics within global limits. It rebases contribution indices, recomputes
+denominators and rebuilds groups. When exact merging is impossible use one
+ordered rebuild. Canonical byte order assigns revision-local IDs and breaks
+ties independently of input order for exact evidence.
 
-## Optional training sample
+## Adaptive island consolidation
 
-Build the evidence check and pass a local corpus file to its executable.
-Adjust the target directory to match the compiler and platform.
+An island is a unit of retrieval. The underlying constraints determine
+predictions. With full evidence, changing only placement should preserve
+scores. Under a read budget, placement determines which evidence is available.
+
+1. Form a sparse graph from unconditional transitions and adjacent prefix
+   and suffix containment at all widths. A transition needs two observations.
+   Divide joint support by the larger endpoint count, so the affinity has
+   to be high from both ends. Two unrelated topics cannot acquire strong
+   mutual attraction from a common separator alone.
+2. Weight containment by 0.9. Singleton extensions can share a longer rare
+   span but cannot attach to a single byte solely through containment.
+   Keep affinities of at least 0.7 for grouping. Weaker predictive links
+   remain available as bridges.
+3. Each community chooses its strongest eligible neighbor. Merge mutual
+   choices in disjoint rounds and recompute the neighboring communities.
+   Bound a group to the square root of vocabulary size rounded up, clamped
+   to 8–128 spans, with at least two groups for vocabularies over two spans.
+   These are experimental locality policies.
+4. Rebuild every link against the final ownership map, including conditional
+   edges and self-links. Recompute from counts on every explicit update.
+   Repeated bridges can join old groups and contradictory evidence can split
+   them again. An open reader continues to use its immutable revision.
+
+The evidence tests start with three recurrent pairs. One crossing sample
+leaves all three intact. Six crossing samples join two communities and retain
+both sets of constraints. Other tests cover splits and unrelated topics
+sharing a separator.
+
+## Scoring
+
+`PredictWithBackoff` orders competing distributions by collision probability
+(the sum of squared next-byte and end probabilities), recency and a small
+width preference. A prompt condition must precede the cue. Matching allows
+one extra intervening byte beyond the learned distance. Within the prompt
+the recency multiplier is `1 / (1 + 0.005 × distance)`. For prior frames
+it is `1 / (1 + 0.2 × newer frames)`. Width contributes a factor of
+`1 + 0.02 × (cue bytes + condition bytes)`. These are explicit policies.
+`Predict` returns one coherent distribution. Ties use canonical byte order.
+Ablating a link masks its evidence and preserves the original denominator of
+its siblings. Restoration checks identity and copies the modified arrays.
+
+`RankCandidates` compares supplied strings with a log-domain dynamic program
+over complete segmentations. Interior segments need continuation evidence.
+Final segments need stopping evidence. `LogScores` are authoritative.
+Unsupported candidates have log score negative infinity and score zero.
+For display the exponent is floored at −700 for supported candidates.
+Uncertainty is relative to the supplied set and lacks calibration.
+There is no task selector. A single condition cannot in general represent
+the joint XOR of two separated cues.
+
+## Checks
+
+Run `./build.ps1 -Tests evidence,ranking`. On the original Windows target
+the following optional commands use a local corpus outside source control.
 
 ```powershell
-./build.ps1 -Tests evidence
 ./build/native/3.3.1/i386-win32/bin/muse.evidence.exe 'E:\muse-data\enwik8\enwik8'
+New-Item -ItemType Directory -Force build/scale | Out-Null
+fpc -Mdelphi -Sa -Cr -Co -Ci -gl -Fusrc -FUbuild/scale -FEbuild/scale tools/muse.scale.lpr
+./build/scale/muse.scale.exe 'E:\muse-data\enwik8\enwik8' 300
 ```
 
-The sample reads only bytes 0 through 511, inclusive, from a training source.
-It sets both span and distance limits to four. It reports the prefix digest,
-learning time, retained spans, links, islands and pruning counts. This check
-measures evidence construction. Reserve other byte ranges for evaluation.
-
-## Candidate ranking
-
-`RankCandidates` in [muse.evaluation](../src/muse.evaluation.pas) compares complete
-byte strings. It backs off from observed joint contexts to local evidence,
-using support divided by all observations at that context. A dynamic program
-takes the highest-scoring segmentation, with a learned stop probability on the
-last span and continuation probability on interior spans. A score of zero
-indicates no complete supporting path. Uncertainty is the share of the summed
-candidate scores outside the winner. It is uncalibrated and depends on the
-candidate set.
-
-Run `./build.ps1 -Tests evidence,ranking` to replay the source checks, interventions,
-fixed-choice comparisons and order reversals. The two crane preferences switch
-when their training associations switch. The question test counts response form
-separately from the one forced-choice factual match. These small experiments
-cannot establish open-ended reasoning or factual reliability.
+The evidence executable uses 512 bytes with span and distance 4. The scale
+tool takes an explicit prefix length and default settings. Report pruning
+and provenance counts alongside time and working set. Keep evaluation
+ranges separate.

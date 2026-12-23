@@ -16,6 +16,7 @@ uses
   muse.model;
 
 const
+  LearningVersion = 'muse.learn.v2';
   DefaultMaximumSpan = 16;
   DefaultMaximumDistance = 16;
   DefaultMaximumEvidence = 65536;
@@ -33,6 +34,7 @@ type
     MaxDistance: Integer;
     MaxEvidence: Integer;
     MaxLinks: Integer;
+    MaxProvenance: Integer;
   end;
 
   TSourceContribution = record
@@ -59,10 +61,17 @@ type
     Value: RawByteString;
     Support: Int64;
     Stops: Int64;
+    Trials: Int64;
+    Contributions: TSourceContributions;
   end;
   TLinkEvidenceList = array of TLinkEvidence;
 
   TLearningResult = record
+    Limits: TLearningLimits;
+    DroppedProvenance: Int64;
+    ConsolidationRounds: Integer;
+    Consolidated: Integer;
+    LargestIsland: Integer;
     Islands: TMuseIslands;
     Evidence: TSpanEvidenceList;
     LinkEvidence: TLinkEvidenceList;
@@ -78,11 +87,14 @@ type
 
   TLinkIntervention = record
     Active: Boolean;
+    IslandId: Cardinal;
     IslandIndex: Integer;
     LinkIndex: Integer;
     Link: TIslandLink;
   end;
 
+function DefaultLearningLimits: TLearningLimits;
+function EffectiveLearningLimits(const ALimits: TLearningLimits): TLearningLimits;
 function LearnIslands(const ASources: array of TLearningSource;
   const ALimits: TLearningLimits): TLearningResult;
 function MergeLearningResults(const AResults: array of TLearningResult): TLearningResult;
@@ -99,639 +111,1070 @@ implementation
 
 uses
   SysUtils,
+  Math,
   fpsha256;
 
 type
-  TSourceBytes = TBytes;
+  TIndices = array of Integer;
+  TKey = record
+    Left: Integer;
+    Right: Integer;
+    Next: Integer;
+  end;
+  TKeys = array of TKey;
 
-  { One chain per context bucket. Entries use position + 1 so zero means
-    empty. The evidence array retains its original observation order. }
-  TContextIndex = record
-    Heads: array[0..4095] of Integer;
-    Next: array of Integer;
+  { Dense IDs start at zero. A bucket stores ID + 1, reserving zero for
+    an empty chain. Prefix ID plus the last byte uniquely identifies a span. }
+  TIndex = record
+    Heads: TIndices;
+    Keys: TKeys;
+    Count: Integer;
+    function Locate(const ALeft, ARight, ALimit: Integer): Integer;
+  end;
+  TContextCount = record
+    Trials: Int64;
+    Ends: Int64;
+    Contributions: TSourceContributions;
+  end;
+  TSpanWindow = array[0..DefaultMaximumSpan] of Integer;
+
+  TLearner = class
+  private
+    FData: TLearningResult;
+    FSpans: TIndex;
+    FContexts: TIndex;
+    FLinks: TIndex;
+    FCounts: array of TContextCount;
+    FWindow: array of TSpanWindow;
+    FSeen: array of Int64;
+    FSite: Int64;
+    FHead: Integer;
+    FSource: Integer;
+    FPosition: Int64;
+    function Span(const AEndBack, AWidth: Integer): Integer; inline;
+    procedure Trace(var AList: TSourceContributions; const AOffset, AOrdinal: Int64);
+    procedure RecordLink(const AContext, AValue: Integer; const AStop: Boolean;
+      const AOffset: Int64);
+    procedure Observe(const ACue, AGiven, AValue, AWidth: Integer; const ALast: Boolean);
+    procedure Consume(const AByte: Byte; const ALast: Boolean);
+    procedure ReadSource(const ASource: TLearningSource);
+    procedure Finish;
+  public
+    function Learn(const ASources: array of TLearningSource;
+      const ALimits: TLearningLimits): TLearningResult;
   end;
 
-function EffectiveLimit(const AValue, ADefault: Integer): Integer;
+function DefaultLearningLimits: TLearningLimits;
 begin
-  if AValue = 0 then
+  Result.MaxSpan := DefaultMaximumSpan;
+  Result.MaxDistance := DefaultMaximumDistance;
+  Result.MaxEvidence := DefaultMaximumEvidence;
+  Result.MaxLinks := DefaultMaximumLinks;
+  Result.MaxProvenance := 8;
+end;
+
+function EffectiveLearningLimits(const ALimits: TLearningLimits): TLearningLimits;
+begin
+  Result := DefaultLearningLimits;
+  if (ALimits.MaxSpan = 0) and (ALimits.MaxDistance = 0) and (ALimits.MaxEvidence = 0)
+    and (ALimits.MaxLinks = 0) and (ALimits.MaxProvenance = 0) then
   begin
-    Result := ADefault;
-  end
-  else
+    Exit;
+  end;
+  if (ALimits.MaxSpan < 0) or (ALimits.MaxSpan > DefaultMaximumSpan)
+    or (ALimits.MaxDistance < 0) or (ALimits.MaxDistance > 4096)
+    or (ALimits.MaxEvidence < 0) or (ALimits.MaxEvidence > 16777216)
+    or (ALimits.MaxLinks < 0) or (ALimits.MaxLinks > 16777216)
+    or (ALimits.MaxProvenance < 0) then
   begin
-    Result := AValue;
+    raise EArgumentException.Create('Invalid learning limits');
+  end;
+  Result.MaxDistance := ALimits.MaxDistance;
+  if ALimits.MaxSpan > 0 then
+  begin
+    Result.MaxSpan := ALimits.MaxSpan;
+  end;
+  if ALimits.MaxEvidence > 0 then
+  begin
+    Result.MaxEvidence := ALimits.MaxEvidence;
+  end;
+  if ALimits.MaxLinks > 0 then
+  begin
+    Result.MaxLinks := ALimits.MaxLinks;
+  end;
+  if ALimits.MaxProvenance > 0 then
+  begin
+    Result.MaxProvenance := ALimits.MaxProvenance;
   end;
 end;
 
-procedure Validate(const ASources: array of TLearningSource;
-  const ALimits: TLearningLimits);
+function Bucket(const ALeft, ARight, AMask: Integer): Integer; inline;
+var
+  LHash: QWord;
+begin
+  LHash := QWord(ALeft + 2) * 2654435761 + QWord(ARight + 2) * 2246822519;
+  Result := (LHash xor (LHash shr 17)) and QWord(AMask);
+end;
+
+function TIndex.Locate(const ALeft, ARight, ALimit: Integer): Integer;
+var
+  LBucket: Integer;
+  LIndex: Integer;
+begin
+  if Count > 0 then
+  begin
+    LBucket := Bucket(ALeft, ARight, High(Heads));
+    LIndex := Heads[LBucket] - 1;
+    while LIndex >= 0 do
+    begin
+      if (Keys[LIndex].Left = ALeft) and (Keys[LIndex].Right = ARight) then
+      begin
+        Exit(LIndex);
+      end;
+      LIndex := Keys[LIndex].Next;
+    end;
+  end;
+  if Count >= ALimit then
+  begin
+    Exit(-1);
+  end;
+  if Count = Length(Keys) then
+  begin
+    SetLength(Keys, Max(64, 2 * Count));
+    Heads := nil;
+    SetLength(Heads, Length(Keys) * 2);
+    for LIndex := 0 to Count - 1 do
+    begin
+      LBucket := Bucket(Keys[LIndex].Left, Keys[LIndex].Right, High(Heads));
+      Keys[LIndex].Next := Heads[LBucket] - 1;
+      Heads[LBucket] := LIndex + 1;
+    end;
+  end;
+  LBucket := Bucket(ALeft, ARight, High(Heads));
+  Result := Count;
+  Keys[Result].Left := ALeft;
+  Keys[Result].Right := ARight;
+  Keys[Result].Next := Heads[LBucket] - 1;
+  Inc(Count);
+  Heads[LBucket] := Count;
+end;
+
+function TLearner.Span(const AEndBack, AWidth: Integer): Integer;
+var
+  LSlot: Integer;
+begin
+  LSlot := FHead - AEndBack;
+  if LSlot < 0 then
+  begin
+    Inc(LSlot, Length(FWindow));
+  end;
+  Result := FWindow[LSlot][AWidth];
+end;
+
+procedure TLearner.Trace(var AList: TSourceContributions; const AOffset, AOrdinal: Int64);
 var
   LIndex: Integer;
 begin
-  if (ALimits.MaxSpan < 0) or (ALimits.MaxDistance < 0) or
-    (ALimits.MaxEvidence < 0) or (ALimits.MaxLinks < 0) then
+  LIndex := Length(AList);
+  if LIndex >= FData.Limits.MaxProvenance then
   begin
-    raise EArgumentException.Create('Learning limits must be nonnegative');
+    Inc(FData.DroppedProvenance);
+    Exit;
   end;
-  for LIndex := 0 to High(ASources) do
+  SetLength(AList, LIndex + 1);
+  AList[LIndex].SourceIndex := FSource;
+  AList[LIndex].Offset := AOffset;
+  AList[LIndex].OccurrenceOrdinal := AOrdinal;
+end;
+
+procedure TLearner.RecordLink(const AContext, AValue: Integer; const AStop: Boolean;
+  const AOffset: Int64);
+var
+  LId: Integer;
+begin
+  if (AContext < 0) or (AValue < 0) then
   begin
-    if ASources[LIndex].Stream = nil then
-    begin
-      raise EArgumentException.CreateFmt('Source %d has no stream', [LIndex]);
-    end;
+    Inc(FData.PrunedLinks);
+    Exit;
+  end;
+  LId := FLinks.Locate(AContext, AValue, FData.Limits.MaxLinks);
+  if LId < 0 then
+  begin
+    Inc(FData.PrunedLinks);
+    Exit;
+  end;
+  if LId >= Length(FData.LinkEvidence) then
+  begin
+    SetLength(FData.LinkEvidence, Length(FLinks.Keys));
+  end;
+  Trace(FData.LinkEvidence[LId].Contributions, AOffset, FData.LinkEvidence[LId].Support);
+  Inc(FData.LinkEvidence[LId].Support);
+  if AStop then
+  begin
+    Inc(FData.LinkEvidence[LId].Stops);
   end;
 end;
 
-function ReadBytes(const AStream: TStream): TBytes;
-const
-  CChunk = 257;
+procedure TLearner.Observe(const ACue, AGiven, AValue, AWidth: Integer; const ALast: Boolean);
 var
-  LBuffer: array[0..CChunk - 1] of Byte;
-  LRead: Integer;
-  LOffset: Integer;
+  LId: Integer;
 begin
-  Result := nil;
+  if AGiven < 0 then
+  begin
+    Inc(FData.PairObservations);
+  end
+  else
+  begin
+    Inc(FData.JointObservations);
+  end;
+  if (ACue < 0) or ((AValue < 0) and (AWidth > 0)) then
+  begin
+    Inc(FData.PrunedLinks);
+    Exit;
+  end;
+  LId := FContexts.Locate(ACue, AGiven, FData.Limits.MaxLinks);
+  if LId < 0 then
+  begin
+    Inc(FData.PrunedLinks);
+    Exit;
+  end;
+  if LId >= Length(FCounts) then
+  begin
+    SetLength(FCounts, Length(FContexts.Keys));
+  end;
+  { One vote per site, including terminal sites. Link pruning drops
+    alternatives but never increases the survivors' probability. }
+  if AWidth <= 1 then
+  begin
+    Inc(FCounts[LId].Trials);
+  end;
+  if AWidth = 0 then
+  begin
+    Trace(FCounts[LId].Contributions, FPosition + 1, FCounts[LId].Ends);
+    Inc(FCounts[LId].Ends);
+  end
+  else
+  begin
+    RecordLink(LId, AValue, ALast, FPosition - AWidth + 1);
+  end;
+end;
+
+procedure TLearner.Consume(const AByte: Byte; const ALast: Boolean);
+var
+  LWidth: Integer;
+  LMax: Integer;
+  LValue: Integer;
+  LPrefix: Integer;
+  LCount: Integer;
+  LId: Integer;
+  LCue: Integer;
+  LGiven: Integer;
+  LCueWidth: Integer;
+  LGivenWidth: Integer;
+  LGap: Integer;
+  LHistory: Integer;
+  LStart: Integer;
+  LEnd: Integer;
+begin
+  FHead := (FHead + 1) mod Length(FWindow);
+  LMax := FData.Limits.MaxSpan;
+  if FPosition < LMax then
+  begin
+    LMax := Integer(FPosition) + 1;
+  end;
+  Inc(FData.SpanObservations, LMax);
+  for LWidth := 1 to LMax do
+  begin
+    LPrefix := -1;
+    if LWidth > 1 then
+    begin
+      LPrefix := Span(1, LWidth - 1);
+      if LPrefix < 0 then
+      begin
+        Inc(FData.PrunedEvidence, LMax - LWidth + 1);
+        for LEnd := LWidth to LMax do
+        begin
+          FWindow[FHead][LEnd] := -1;
+        end;
+        Break;
+      end;
+    end;
+    LCount := FSpans.Count;
+    LId := FSpans.Locate(LPrefix, AByte, FData.Limits.MaxEvidence);
+    FWindow[FHead][LWidth] := LId;
+    if LId < 0 then
+    begin
+      Inc(FData.PrunedEvidence);
+      Continue;
+    end;
+    if LId = LCount then
+    begin
+      if LId >= Length(FData.Evidence) then
+      begin
+        SetLength(FData.Evidence, Length(FSpans.Keys));
+        SetLength(FSeen, Length(FSpans.Keys));
+      end;
+      if LPrefix >= 0 then
+      begin
+        FData.Evidence[LId].Span := FData.Evidence[LPrefix].Span;
+      end;
+      FData.Evidence[LId].Span := FData.Evidence[LId].Span + AnsiChar(AByte);
+    end;
+    Trace(FData.Evidence[LId].Contributions, FPosition - LWidth + 1,
+      FData.Evidence[LId].Count);
+    Inc(FData.Evidence[LId].Count);
+  end;
+
+  { Record each local suffix as a possible cue. Longer values use one
+    immediate byte. Earlier conditions predict one byte or the terminal
+    suffix, avoiding a distance x span product at every byte. }
+  LStart := 1;
+  if ALast then
+  begin
+    LStart := 0;
+  end;
+  for LWidth := LStart to LMax do
+  begin
+    if FPosition < LWidth then
+    begin
+      Break;
+    end;
+    LValue := Span(0, LWidth);
+    LEnd := 1;
+    if LWidth <= 1 then
+    begin
+      LEnd := FData.Limits.MaxSpan;
+      if FPosition - LWidth < LEnd then
+      begin
+        LEnd := Integer(FPosition - LWidth) + 1;
+      end;
+    end;
+    for LCueWidth := 1 to LEnd do
+    begin
+      LCue := Span(LWidth, LCueWidth);
+      Observe(LCue, -1, LValue, LWidth, ALast);
+    end;
+    if (LWidth > 1) and not ALast then
+    begin
+      Continue;
+    end;
+    LCue := Span(LWidth, 1);
+    if LCue < 0 then
+    begin
+      Continue;
+    end;
+    Inc(FSite);
+    LHistory := FData.Limits.MaxDistance;
+    if FPosition - LWidth < LHistory then
+    begin
+      LHistory := Integer(FPosition - LWidth);
+    end;
+    for LGap := 1 to LHistory do
+    begin
+      for LGivenWidth := 1 to Min(4, Min(LGap, FData.Limits.MaxSpan)) do
+      begin
+        LGiven := Span(LWidth + LGap - LGivenWidth + 1, LGivenWidth);
+        if (LGiven < 0) or (FSeen[LGiven] = FSite) then
+        begin
+          Continue;
+        end;
+        FSeen[LGiven] := FSite;
+        Observe(LCue, LGiven, LValue, LWidth, ALast);
+      end;
+    end;
+  end;
+  Inc(FPosition);
+end;
+
+procedure TLearner.ReadSource(const ASource: TLearningSource);
+var
+  LBuffer: array[0..16383] of Byte;
+  LHash: TSHA256;
+  LDigest: AnsiString;
+  LRead: Integer;
+  LIndex: Integer;
+  LLast: Byte;
+begin
+  if ASource.Stream = nil then
+  begin
+    raise EArgumentException.Create('Missing learning stream');
+  end;
+  LHash.Init;
+  FPosition := 0;
+  LLast := 0;
   repeat
-    LRead := AStream.Read(LBuffer, SizeOf(LBuffer));
+    LRead := ASource.Stream.Read(LBuffer, SizeOf(LBuffer));
     if (LRead < 0) or (LRead > SizeOf(LBuffer)) then
     begin
-      raise EReadError.Create('Invalid source byte count');
+      raise EReadError.Create('Invalid stream read length');
     end;
-    if LRead > 0 then
+    if LRead = 0 then
     begin
-      LOffset := Length(Result);
-      SetLength(Result, LOffset + LRead);
-      Move(LBuffer[0], Result[LOffset], LRead);
+      Break;
     end;
-  until LRead = 0;
+    LHash.Update(@LBuffer[0], LRead);
+    if ASource.Selected then
+    begin
+      for LIndex := 0 to LRead - 1 do
+      begin
+        if FData.SourceLengths[FSource] + LIndex > 0 then
+        begin
+          Consume(LLast, False);
+        end;
+        LLast := LBuffer[LIndex];
+      end;
+      Inc(FData.SelectedBytes, LRead);
+    end;
+    Inc(FData.SourceLengths[FSource], LRead);
+  until False;
+  if ASource.Selected and (FData.SourceLengths[FSource] > 0) then
+  begin
+    Consume(LLast, True);
+  end;
+  LHash.Final;
+  LHash.OutputHexa(LDigest);
+  FData.SourceDigests[FSource] := LowerCase(LDigest);
 end;
 
-function MakeSpan(const ABytes: TBytes; const AOffset, ALength: Integer): RawByteString;
+procedure TLearner.Finish;
+var
+  LIndex: Integer;
+  LContext: Integer;
+  LLink: Integer;
+  LId: Integer;
+  LKey: TKey;
 begin
-  SetLength(Result, ALength);
-  if ALength > 0 then
+  { Give positive-length continuations first call on the link budget. }
+  for LIndex := 0 to FContexts.Count - 1 do
   begin
-    Move(ABytes[AOffset], Result[1], ALength);
+    if FCounts[LIndex].Ends = 0 then
+    begin
+      Continue;
+    end;
+    LLink := FLinks.Locate(LIndex, -1, FData.Limits.MaxLinks);
+    if LLink < 0 then
+    begin
+      Inc(FData.PrunedLinks, FCounts[LIndex].Ends);
+      Continue;
+    end;
+    if LLink >= Length(FData.LinkEvidence) then
+    begin
+      SetLength(FData.LinkEvidence, Length(FLinks.Keys));
+    end;
+    FData.LinkEvidence[LLink].Support := FCounts[LIndex].Ends;
+    FData.LinkEvidence[LLink].Stops := FCounts[LIndex].Ends;
+    FData.LinkEvidence[LLink].Contributions := FCounts[LIndex].Contributions;
   end;
+  SetLength(FData.Evidence, FSpans.Count);
+  SetLength(FData.LinkEvidence, FLinks.Count);
+  for LIndex := 0 to FLinks.Count - 1 do
+  begin
+    LContext := FLinks.Keys[LIndex].Left;
+    LKey := FContexts.Keys[LContext];
+    FData.LinkEvidence[LIndex].Cue := FData.Evidence[LKey.Left].Span;
+    if LKey.Right >= 0 then
+    begin
+      FData.LinkEvidence[LIndex].Given := FData.Evidence[LKey.Right].Span;
+    end;
+    LId := FLinks.Keys[LIndex].Right;
+    if LId >= 0 then
+    begin
+      FData.LinkEvidence[LIndex].Value := FData.Evidence[LId].Span;
+    end;
+    FData.LinkEvidence[LIndex].Trials := FCounts[LContext].Trials;
+  end;
+end;
+
+function CompareLink(const ALeft, ARight: TLinkEvidence): Integer;
+begin
+  if ALeft.Cue <> ARight.Cue then
+  begin
+    Result := Ord(ALeft.Cue > ARight.Cue) * 2 - 1;
+  end
+  else if ALeft.Given <> ARight.Given then
+  begin
+    Result := Ord(ALeft.Given > ARight.Given) * 2 - 1;
+  end
+  else
+  begin
+    Result := Ord(ALeft.Value > ARight.Value) - Ord(ALeft.Value < ARight.Value);
+  end;
+end;
+
+function SpanBefore(const ALeft, ARight: TSpanEvidence): Boolean;
+begin
+  Result := (ALeft.Span < ARight.Span) or
+    ((ALeft.Span = ARight.Span) and (Length(ALeft.Contributions) > 0) and
+    (Length(ARight.Contributions) > 0) and
+    (ALeft.Contributions[0].SourceIndex < ARight.Contributions[0].SourceIndex));
+end;
+
+function LinkBefore(const ALeft, ARight: TLinkEvidence): Boolean;
+var
+  LOrder: Integer;
+begin
+  LOrder := CompareLink(ALeft, ARight);
+  Result := (LOrder < 0) or ((LOrder = 0) and (Length(ALeft.Contributions) > 0) and
+    (Length(ARight.Contributions) > 0) and
+    (ALeft.Contributions[0].SourceIndex < ARight.Contributions[0].SourceIndex));
+end;
+
+procedure SortSpans(var AItems: TSpanEvidenceList; const AFirst, ALast: Integer);
+var
+  I: Integer;
+  J: Integer;
+  LPivot: TSpanEvidence;
+  LTemp: TSpanEvidence;
+begin
+  if AFirst >= ALast then
+  begin
+    Exit;
+  end;
+  I := AFirst;
+  J := ALast;
+  LPivot := AItems[(I + J) div 2];
+  repeat
+    while SpanBefore(AItems[I], LPivot) do
+    begin
+      Inc(I);
+    end;
+    while SpanBefore(LPivot, AItems[J]) do
+    begin
+      Dec(J);
+    end;
+    if I <= J then
+    begin
+      LTemp := AItems[I];
+      AItems[I] := AItems[J];
+      AItems[J] := LTemp;
+      Inc(I);
+      Dec(J);
+    end;
+  until I > J;
+  SortSpans(AItems, AFirst, J);
+  SortSpans(AItems, I, ALast);
+end;
+
+procedure SortLinks(var AItems: TLinkEvidenceList; const AFirst, ALast: Integer);
+var
+  I: Integer;
+  J: Integer;
+  LPivot: TLinkEvidence;
+  LTemp: TLinkEvidence;
+begin
+  if AFirst >= ALast then
+  begin
+    Exit;
+  end;
+  I := AFirst;
+  J := ALast;
+  LPivot := AItems[(I + J) div 2];
+  repeat
+    while LinkBefore(AItems[I], LPivot) do
+    begin
+      Inc(I);
+    end;
+    while LinkBefore(LPivot, AItems[J]) do
+    begin
+      Dec(J);
+    end;
+    if I <= J then
+    begin
+      LTemp := AItems[I];
+      AItems[I] := AItems[J];
+      AItems[J] := LTemp;
+      Inc(I);
+      Dec(J);
+    end;
+  until I > J;
+  SortLinks(AItems, AFirst, J);
+  SortLinks(AItems, I, ALast);
 end;
 
 function EvidenceIndex(const AEvidence: TSpanEvidenceList;
   const ASpan: RawByteString): Integer;
 var
-  LIndex: Integer;
+  LLow: Integer;
+  LHigh: Integer;
+  LMid: Integer;
 begin
-  for LIndex := 0 to High(AEvidence) do
+  LLow := 0;
+  LHigh := High(AEvidence);
+  while LLow <= LHigh do
   begin
-    if AEvidence[LIndex].Span = ASpan then
+    LMid := (LLow + LHigh) div 2;
+    if AEvidence[LMid].Span = ASpan then
     begin
-      Exit(LIndex);
+      Exit(LMid);
     end;
-  end;
-  Result := -1;
-end;
-
-procedure AddEvidence(var AResult: TLearningResult; const ASpan: RawByteString;
-  const ASourceIndex: Integer; const AContentId, ASourceDigest: String;
-  const AOffset: Int64; const AMaximum: Integer);
-var
-  LIndex: Integer;
-  LContribution: Integer;
-begin
-  Inc(AResult.SpanObservations);
-  LIndex := EvidenceIndex(AResult.Evidence, ASpan);
-  if LIndex < 0 then
-  begin
-    if Length(AResult.Evidence) >= AMaximum then
+    if AEvidence[LMid].Span < ASpan then
     begin
-      Inc(AResult.PrunedEvidence);
-      Exit;
-    end;
-    LIndex := Length(AResult.Evidence);
-    SetLength(AResult.Evidence, LIndex + 1);
-    AResult.Evidence[LIndex].Span := ASpan;
-  end;
-  Inc(AResult.Evidence[LIndex].Count);
-  LContribution := Length(AResult.Evidence[LIndex].Contributions);
-  SetLength(AResult.Evidence[LIndex].Contributions, LContribution + 1);
-  AResult.Evidence[LIndex].Contributions[LContribution].SourceIndex := ASourceIndex;
-  AResult.Evidence[LIndex].Contributions[LContribution].ContentId := AContentId;
-  AResult.Evidence[LIndex].Contributions[LContribution].SourceDigest :=
-    ASourceDigest;
-  AResult.Evidence[LIndex].Contributions[LContribution].OccurrenceOrdinal :=
-    LContribution;
-  AResult.Evidence[LIndex].Contributions[LContribution].Offset := AOffset;
-end;
-
-procedure ObserveSpans(var AResult: TLearningResult; const ABytes: TBytes;
-  const ASourceIndex: Integer; const AContentId, ASourceDigest: String;
-  const AMaximumSpan, AMaximumEvidence: Integer);
-var
-  LOffset: Integer;
-  LLength: Integer;
-  LAvailable: Integer;
-begin
-  for LOffset := 0 to High(ABytes) do
-  begin
-    LAvailable := Length(ABytes) - LOffset;
-    if LAvailable > AMaximumSpan then
-    begin
-      LAvailable := AMaximumSpan;
-    end;
-    for LLength := 1 to LAvailable do
-    begin
-      AddEvidence(AResult, MakeSpan(ABytes, LOffset, LLength), ASourceIndex,
-        AContentId, ASourceDigest, LOffset, AMaximumEvidence);
-    end;
-  end;
-end;
-
-function ContextBucket(const ACue, AGiven: RawByteString): Integer;
-var
-  LIndex: Integer;
-begin
-  Result := Length(ACue);
-  for LIndex := 1 to Length(ACue) do
-  begin
-    Result := (Result * 31 + Ord(ACue[LIndex])) and 4095;
-  end;
-  for LIndex := 1 to Length(AGiven) do
-  begin
-    Result := (Result * 31 + Ord(AGiven[LIndex])) and 4095;
-  end;
-end;
-
-procedure IndexLink(var AIndex: TContextIndex; const APosition: Integer;
-  const ALink: TLinkEvidence);
-var
-  LBucket: Integer;
-begin
-  LBucket := ContextBucket(ALink.Cue, ALink.Given);
-  SetLength(AIndex.Next, APosition + 1);
-  AIndex.Next[APosition] := AIndex.Heads[LBucket];
-  AIndex.Heads[LBucket] := APosition + 1;
-end;
-
-function LinkCountIndex(const AIndex: TContextIndex; const ACounts: TLinkEvidenceList;
-  const ACue, AGiven, AValue: RawByteString): Integer;
-var
-  LIndex: Integer;
-begin
-  LIndex := AIndex.Heads[ContextBucket(ACue, AGiven)] - 1;
-  while LIndex >= 0 do
-  begin
-    if (ACounts[LIndex].Cue = ACue) and (ACounts[LIndex].Given = AGiven) and
-      (ACounts[LIndex].Value = AValue) then
-    begin
-      Exit(LIndex);
-    end;
-    LIndex := AIndex.Next[LIndex] - 1;
-  end;
-  Result := -1;
-end;
-
-procedure AddLinkCount(var AIndex: TContextIndex; var ACounts: TLinkEvidenceList;
-  var AResult: TLearningResult;
-  const ACue, AGiven, AValue: RawByteString; const AStops: Boolean;
-  const AMaximum: Integer);
-var
-  LIndex: Integer;
-begin
-  LIndex := LinkCountIndex(AIndex, ACounts, ACue, AGiven, AValue);
-  if LIndex < 0 then
-  begin
-    if Length(ACounts) >= AMaximum then
-    begin
-      Inc(AResult.PrunedLinks);
-      Exit;
-    end;
-    LIndex := Length(ACounts);
-    SetLength(ACounts, LIndex + 1);
-    ACounts[LIndex].Cue := ACue;
-    ACounts[LIndex].Given := AGiven;
-    ACounts[LIndex].Value := AValue;
-    IndexLink(AIndex, LIndex, ACounts[LIndex]);
-  end;
-  Inc(ACounts[LIndex].Support);
-  if AStops then
-  begin
-    Inc(ACounts[LIndex].Stops);
-  end;
-end;
-
-procedure ObserveLinks(var AIndex: TContextIndex; var ACounts: TLinkEvidenceList;
-  var AResult: TLearningResult;
-  const ABytes: TBytes; const AMaximumSpan, AMaximumDistance,
-  AMaximumLinks: Integer);
-var
-  I: Integer;
-  K: Integer;
-  LCueIndex: Integer;
-  LGivenIndex: Integer;
-  LLength: Integer;
-  LLast: Integer;
-  LCueStart: Integer;
-  LMaximum: Integer;
-  LCues: array[0..1] of RawByteString;
-  LGivens: array[0..1] of RawByteString;
-  LCue: RawByteString;
-  LGiven: RawByteString;
-  LValue: RawByteString;
-begin
-  LLast := High(ABytes);
-  for K := 1 to LLast do
-  begin
-    { An empty Given is a local WFC alternative: Cue immediately precedes
-      Value. A nonempty Given is bounded earlier context for that same edge. }
-    LCues[0] := MakeSpan(ABytes, K - 1, 1);
-    if (K >= 4) and (AMaximumSpan >= 4) then
-    begin
-      LCues[1] := MakeSpan(ABytes, K - 4, 4);
+      LLow := LMid + 1;
     end
     else
     begin
-      LCues[1] := '';
+      LHigh := LMid - 1;
     end;
-    for LCueIndex := 0 to High(LCues) do
+  end;
+  Result := -1;
+end;
+
+type
+  TAttraction = record
+    Left: Integer;
+    Right: Integer;
+    Weight: Double;
+  end;
+
+procedure Consolidate(var AData: TLearningResult; const ASources, ATargets: TIndices;
+  out AGroup: TIndices);
+var
+  LEdges: array of TAttraction;
+  LSize: TIndices;
+  LChoice: TIndices;
+  LBest: array of Double;
+  LEdgeCount: Integer;
+  LLimit: Integer;
+  LIndex: Integer;
+  LLeft: Integer;
+  LRight: Integer;
+  LWidth: Integer;
+  LSpan: RawByteString;
+  LChanged: Boolean;
+
+  procedure Attract(const ALeft, ARight: Integer; const ASupport: Int64;
+    const AContainment: Boolean);
+  var
+    LWeight: Double;
+    LMaximum: Int64;
+  begin
+    if (ALeft < 0) or (ARight < 0) or (ALeft = ARight) then
     begin
-      LCue := LCues[LCueIndex];
-      if LCue = '' then
+      Exit;
+    end;
+    LMaximum := Max(AData.Evidence[ALeft].Count, AData.Evidence[ARight].Count);
+    { Every member must explain most of the other member's occurrences.
+      A popular separator thus remains a bridge. Unique extensions can
+      share storage when their two occurrence sets are identical. }
+    LWeight := ASupport / LMaximum;
+    if AContainment then
+    begin
+      if (ASupport = 1) and (Length(AData.Evidence[ARight].Span) < 2) then
+      begin
+        Exit;
+      end;
+      LWeight := LWeight * 0.9;
+    end
+    else if ASupport < 2 then
+    begin
+      Exit;
+    end;
+    if LWeight < 0.7 then
+    begin
+      Exit;
+    end;
+    if LEdgeCount = Length(LEdges) then
+    begin
+      SetLength(LEdges, Max(64, LEdgeCount * 2));
+    end;
+    LEdges[LEdgeCount].Left := ALeft;
+    LEdges[LEdgeCount].Right := ARight;
+    LEdges[LEdgeCount].Weight := LWeight;
+    Inc(LEdgeCount);
+  end;
+
+  procedure Consider(const ALeft, ARight: Integer; const AStrength: Double);
+  begin
+    if (AStrength > LBest[ALeft]) or
+      ((AStrength = LBest[ALeft]) and (ARight < LChoice[ALeft])) then
+    begin
+      LBest[ALeft] := AStrength;
+      LChoice[ALeft] := ARight;
+    end;
+  end;
+
+begin
+  SetLength(AGroup, Length(AData.Evidence));
+  SetLength(LSize, Length(AGroup));
+  SetLength(LBest, Length(AGroup));
+  SetLength(LChoice, Length(AGroup));
+  LLimit := Min(128, Max(8, Ceil(Sqrt(Length(AGroup)))));
+  if Length(AGroup) > 2 then
+  begin
+    LLimit := Min(LLimit, Length(AGroup) - 1);
+  end;
+  LEdgeCount := 0;
+  for LIndex := 0 to High(AGroup) do
+  begin
+    AGroup[LIndex] := LIndex;
+    LSize[LIndex] := 1;
+    LSpan := AData.Evidence[LIndex].Span;
+    LWidth := Length(LSpan) - 1;
+    if LWidth > 0 then
+    begin
+      Attract(LIndex, EvidenceIndex(AData.Evidence, Copy(LSpan, 1, LWidth)),
+        AData.Evidence[LIndex].Count, True);
+      Attract(LIndex, EvidenceIndex(AData.Evidence, Copy(LSpan, 2, LWidth)),
+        AData.Evidence[LIndex].Count, True);
+    end;
+  end;
+  for LIndex := 0 to High(AData.LinkEvidence) do
+  begin
+    if AData.LinkEvidence[LIndex].Given = '' then
+    begin
+      Attract(ASources[LIndex], ATargets[LIndex], AData.LinkEvidence[LIndex].Support, False);
+    end;
+  end;
+
+  { Mutual best-neighbour agglomeration. Recompute neighbours after
+    every disjoint round. Rebuild from counts on each new revision so
+    contrary evidence can separate a previously joined community. }
+  repeat
+    LChanged := False;
+    for LIndex := 0 to High(AGroup) do
+    begin
+      LBest[LIndex] := 0;
+      LChoice[LIndex] := -1;
+    end;
+    for LIndex := 0 to LEdgeCount - 1 do
+    begin
+      LLeft := AGroup[LEdges[LIndex].Left];
+      LRight := AGroup[LEdges[LIndex].Right];
+      if (LLeft = LRight) or (LSize[LLeft] + LSize[LRight] > LLimit) then
       begin
         Continue;
       end;
-      LCueStart := K - Length(LCue);
-      for LLength := 1 to AMaximumSpan do
+      Consider(LLeft, LRight, LEdges[LIndex].Weight);
+      Consider(LRight, LLeft, LEdges[LIndex].Weight);
+    end;
+    for LLeft := 0 to High(AGroup) do
+    begin
+      LRight := LChoice[LLeft];
+      if (LRight > LLeft) and (LChoice[LRight] = LLeft) then
       begin
-        if K + LLength - 1 > LLast then
-        begin
-          Break;
-        end;
-        LValue := MakeSpan(ABytes, K, LLength);
-        AddLinkCount(AIndex, ACounts, AResult, LCue, '', LValue,
-          K + LLength - 1 = LLast,
-          AMaximumLinks);
-        Inc(AResult.PairObservations);
-        for I := LCueStart - 1 downto 0 do
-        begin
-          if LCueStart - I > AMaximumDistance then
-          begin
-            Break;
-          end;
-          LGivens[0] := MakeSpan(ABytes, I, 1);
-          LMaximum := LCueStart - I;
-          if LMaximum > AMaximumSpan then
-          begin
-            LMaximum := AMaximumSpan;
-          end;
-          if LMaximum >= 4 then
-          begin
-            LGivens[1] := MakeSpan(ABytes, I, 4);
-          end
-          else
-          begin
-            LGivens[1] := '';
-          end;
-          for LGivenIndex := 0 to High(LGivens) do
-          begin
-            LGiven := LGivens[LGivenIndex];
-            if (LGiven = '') or ((LGivenIndex > 0) and
-              (LGiven = LGivens[0])) then
-            begin
-              Continue;
-            end;
-            AddLinkCount(AIndex, ACounts, AResult, LCue, LGiven, LValue,
-              K + LLength - 1 = LLast, AMaximumLinks);
-            Inc(AResult.JointObservations);
-          end;
-        end;
+        AGroup[LRight] := LLeft;
+        Inc(LSize[LLeft], LSize[LRight]);
+        Inc(AData.Consolidated);
+        LChanged := True;
       end;
     end;
-  end;
-end;
-
-function FindRoot(var AParents: array of Integer; const AIndex: Integer): Integer;
-var
-  LCurrent: Integer;
-  LParent: Integer;
-begin
-  LCurrent := AIndex;
-  while AParents[LCurrent] <> LCurrent do
-  begin
-    LCurrent := AParents[LCurrent];
-  end;
-  Result := LCurrent;
-  LCurrent := AIndex;
-  while AParents[LCurrent] <> LCurrent do
-  begin
-    LParent := AParents[LCurrent];
-    AParents[LCurrent] := Result;
-    LCurrent := LParent;
-  end;
-end;
-
-procedure Join(var AParents: array of Integer; const ALeft, ARight: Integer);
-var
-  LLeft: Integer;
-  LRight: Integer;
-begin
-  LLeft := FindRoot(AParents, ALeft);
-  LRight := FindRoot(AParents, ARight);
-  if LLeft <> LRight then
-  begin
-    if LLeft < LRight then
+    if LChanged then
     begin
-      AParents[LRight] := LLeft;
+      Inc(AData.ConsolidationRounds);
+      for LIndex := 0 to High(AGroup) do
+      begin
+        AGroup[LIndex] := AGroup[AGroup[LIndex]];
+      end;
+    end;
+  until not LChanged;
+end;
+
+procedure Materialize(var AData: TLearningResult);
+var
+  LGroup: TIndices;
+  LSource: TIndices;
+  LTarget: TIndices;
+  LRoot: TIndices;
+  LSizes: TIndices;
+  LLinks: TIndices;
+  LIndex: Integer;
+  LOwner: Integer;
+  LLink: TIslandLink;
+begin
+  SetLength(LSource, Length(AData.LinkEvidence));
+  SetLength(LTarget, Length(AData.LinkEvidence));
+  for LIndex := 0 to High(LSource) do
+  begin
+    LSource[LIndex] := EvidenceIndex(AData.Evidence, AData.LinkEvidence[LIndex].Cue);
+    if AData.LinkEvidence[LIndex].Value = '' then
+    begin
+      LTarget[LIndex] := LSource[LIndex];
     end
     else
     begin
-      AParents[LLeft] := LRight;
+      LTarget[LIndex] := EvidenceIndex(AData.Evidence, AData.LinkEvidence[LIndex].Value);
     end;
+    if (LSource[LIndex] < 0) or (LTarget[LIndex] < 0) then
+    begin
+      raise EInvalidOperation.Create('Missing endpoint in training evidence');
+    end;
+  end;
+  Consolidate(AData, LSource, LTarget, LGroup);
+  SetLength(AData.Islands, Length(AData.Evidence) - AData.Consolidated);
+  SetLength(LRoot, Length(LGroup));
+  SetLength(LSizes, Length(AData.Islands));
+  SetLength(LLinks, Length(AData.Islands));
+  LOwner := 0;
+  for LIndex := 0 to High(LGroup) do
+  begin
+    if LGroup[LIndex] = LIndex then
+    begin
+      LRoot[LIndex] := LOwner;
+      AData.Islands[LOwner].Id := LOwner + 1;
+      Inc(LOwner);
+    end;
+    LGroup[LIndex] := LRoot[LGroup[LIndex]];
+    Inc(LSizes[LGroup[LIndex]]);
+  end;
+  for LIndex := 0 to High(LSource) do
+  begin
+    Inc(LLinks[LGroup[LSource[LIndex]]]);
+  end;
+  for LIndex := 0 to High(AData.Islands) do
+  begin
+    SetLength(AData.Islands[LIndex].Spans, LSizes[LIndex]);
+    SetLength(AData.Islands[LIndex].Links, LLinks[LIndex]);
+    AData.LargestIsland := Max(AData.LargestIsland, LSizes[LIndex]);
+    LSizes[LIndex] := 0;
+    LLinks[LIndex] := 0;
+  end;
+  for LIndex := 0 to High(LGroup) do
+  begin
+    LOwner := LGroup[LIndex];
+    AData.Islands[LOwner].Spans[LSizes[LOwner]] := AData.Evidence[LIndex].Span;
+    Inc(LSizes[LOwner]);
+  end;
+  LLink := Default(TIslandLink);
+  LLink.MaxDistance := AData.Limits.MaxDistance;
+  for LIndex := 0 to High(LSource) do
+  begin
+    LOwner := LGroup[LSource[LIndex]];
+    LLink.Target := LGroup[LTarget[LIndex]] + 1;
+    LLink.Cue := AData.LinkEvidence[LIndex].Cue;
+    LLink.Given := AData.LinkEvidence[LIndex].Given;
+    LLink.Value := AData.LinkEvidence[LIndex].Value;
+    LLink.Support := AData.LinkEvidence[LIndex].Support;
+    LLink.Stops := AData.LinkEvidence[LIndex].Stops;
+    LLink.Conflict := AData.LinkEvidence[LIndex].Trials - LLink.Support;
+    if LLink.Conflict < 0 then
+    begin
+      raise EInvalidOperation.Create('Inconsistent context denominator');
+    end;
+    AData.Islands[LOwner].Links[LLinks[LOwner]] := LLink;
+    Inc(LLinks[LOwner]);
   end;
 end;
 
-procedure BuildGroups(const AEvidence: TSpanEvidenceList;
-  const ACounts: TLinkEvidenceList; var AIslands: TMuseIslands;
-  var AEvidenceIsland: array of Integer);
+function TLearner.Learn(const ASources: array of TLearningSource;
+  const ALimits: TLearningLimits): TLearningResult;
 var
-  LParents: array of Integer;
-  LRootIsland: array of Integer;
-  LTotals: array of Int64;
   LIndex: Integer;
-  LCue: Integer;
-  LValue: Integer;
-  LRoot: Integer;
-  LIsland: Integer;
-  LSpan: Integer;
-begin
-  SetLength(LParents, Length(AEvidence));
-  SetLength(LRootIsland, Length(AEvidence));
-  SetLength(LTotals, Length(AEvidence));
-  for LIndex := 0 to High(AEvidence) do
-  begin
-    LParents[LIndex] := LIndex;
-    LRootIsland[LIndex] := -1;
-    AEvidenceIsland[LIndex] := -1;
-  end;
-  for LIndex := 0 to High(ACounts) do
-  begin
-    if (ACounts[LIndex].Given = '') and
-      (Length(ACounts[LIndex].Value) = 1) then
-    begin
-      LCue := EvidenceIndex(AEvidence, ACounts[LIndex].Cue);
-      if LCue >= 0 then
-      begin
-        Inc(LTotals[LCue], ACounts[LIndex].Support);
-      end;
-    end;
-  end;
-  { Strong recurrent span-to-span predictions form groups. Weak and ambiguous
-    observations remain links and never inherit a file or chunk boundary. }
-  for LIndex := 0 to High(ACounts) do
-  begin
-    if (ACounts[LIndex].Given <> '') or
-      (Length(ACounts[LIndex].Value) <> 1) then
-    begin
-      Continue;
-    end;
-    LCue := EvidenceIndex(AEvidence, ACounts[LIndex].Cue);
-    LValue := EvidenceIndex(AEvidence, ACounts[LIndex].Value);
-    if (LCue >= 0) and (LValue >= 0) and
-      (AEvidence[LCue].Count >= 2) and (AEvidence[LValue].Count >= 2) and
-      (ACounts[LIndex].Support >= 2) and (LTotals[LCue] > 0) and
-      (ACounts[LIndex].Support * 4 >= LTotals[LCue] * 3) then
-    begin
-      Join(LParents, LCue, LValue);
-    end;
-  end;
-  for LIndex := 0 to High(AEvidence) do
-  begin
-    LRoot := FindRoot(LParents, LIndex);
-    if LRootIsland[LRoot] < 0 then
-    begin
-      LIsland := Length(AIslands);
-      SetLength(AIslands, LIsland + 1);
-      AIslands[LIsland].Id := LIsland + 1;
-      LRootIsland[LRoot] := LIsland;
-    end;
-    AEvidenceIsland[LIndex] := LRootIsland[LRoot];
-  end;
-  for LIndex := 0 to High(AEvidence) do
-  begin
-    LIsland := AEvidenceIsland[LIndex];
-    LSpan := Length(AIslands[LIsland].Spans);
-    SetLength(AIslands[LIsland].Spans, LSpan + 1);
-    AIslands[LIsland].Spans[LSpan] := AEvidence[LIndex].Span;
-  end;
-end;
 
-function ContextTotal(const AIndex: TContextIndex; const ACounts: TLinkEvidenceList;
-  const ACue, AGiven: RawByteString): Int64;
-var
-  LIndex: Integer;
-begin
-  Result := 0;
-  LIndex := AIndex.Heads[ContextBucket(ACue, AGiven)] - 1;
-  while LIndex >= 0 do
+  procedure BindSources(var AItems: TSourceContributions);
+  var
+    I: Integer;
+    LId: Integer;
   begin
-    if (Length(ACounts[LIndex].Value) = 1) and
-      (ACounts[LIndex].Cue = ACue) and (ACounts[LIndex].Given = AGiven) then
+    for I := 0 to High(AItems) do
     begin
-      Inc(Result, ACounts[LIndex].Support);
+      LId := AItems[I].SourceIndex;
+      AItems[I].ContentId := ASources[LId].ContentId;
+      AItems[I].SourceDigest := FData.SourceDigests[LId];
     end;
-    LIndex := AIndex.Next[LIndex] - 1;
   end;
-end;
 
-procedure BuildLinks(const AIndex: TContextIndex; const AEvidence: TSpanEvidenceList;
-  const ACounts: TLinkEvidenceList; var AIslands: TMuseIslands;
-  const AEvidenceIsland: array of Integer);
-var
-  LIndex: Integer;
-  LSource: Integer;
-  LTarget: Integer;
-  LLink: Integer;
-  LTotal: Int64;
-  LCue: Integer;
-  LValue: Integer;
 begin
-  for LIndex := 0 to High(ACounts) do
+  FData.Limits := EffectiveLearningLimits(ALimits);
+  SetLength(FWindow, 2 * FData.Limits.MaxSpan + FData.Limits.MaxDistance + 1);
+  SetLength(FData.SourceLengths, Length(ASources));
+  SetLength(FData.SourceDigests, Length(ASources));
+  for LIndex := 0 to High(ASources) do
   begin
-    LCue := EvidenceIndex(AEvidence, ACounts[LIndex].Cue);
-    LValue := EvidenceIndex(AEvidence, ACounts[LIndex].Value);
-    if (LCue < 0) or (LValue < 0) then
-    begin
-      Continue;
-    end;
-    LSource := AEvidenceIsland[LCue];
-    LTarget := AEvidenceIsland[LValue];
-    if (LSource < 0) or (LTarget < 0) then
-    begin
-      Continue;
-    end;
-    LLink := Length(AIslands[LSource].Links);
-    SetLength(AIslands[LSource].Links, LLink + 1);
-    AIslands[LSource].Links[LLink].Target := AIslands[LTarget].Id;
-    AIslands[LSource].Links[LLink].Cue := ACounts[LIndex].Cue;
-    AIslands[LSource].Links[LLink].Given := ACounts[LIndex].Given;
-    AIslands[LSource].Links[LLink].Value := ACounts[LIndex].Value;
-    AIslands[LSource].Links[LLink].Support := ACounts[LIndex].Support;
-    LTotal := ContextTotal(AIndex, ACounts, ACounts[LIndex].Cue,
-      ACounts[LIndex].Given);
-    AIslands[LSource].Links[LLink].Conflict := LTotal - ACounts[LIndex].Support;
-    AIslands[LSource].Links[LLink].Stops := ACounts[LIndex].Stops;
+    FSource := LIndex;
+    ReadSource(ASources[LIndex]);
   end;
+  Finish;
+  for LIndex := 0 to High(FData.Evidence) do
+  begin
+    BindSources(FData.Evidence[LIndex].Contributions);
+  end;
+  for LIndex := 0 to High(FData.LinkEvidence) do
+  begin
+    BindSources(FData.LinkEvidence[LIndex].Contributions);
+  end;
+  SortSpans(FData.Evidence, 0, High(FData.Evidence));
+  SortLinks(FData.LinkEvidence, 0, High(FData.LinkEvidence));
+  Result := FData;
 end;
 
 function LearnIslands(const ASources: array of TLearningSource;
   const ALimits: TLearningLimits): TLearningResult;
 var
-  LBytes: TSourceBytes;
-  LDigest: AnsiString;
-  LIndex: TContextIndex;
-  LCounts: TLinkEvidenceList;
-  LEvidenceIsland: array of Integer;
-  LMaximumSpan: Integer;
-  LMaximumDistance: Integer;
-  LMaximumEvidence: Integer;
-  LMaximumLinks: Integer;
-  LSource: Integer;
+  LLearner: TLearner;
 begin
-  Result := Default(TLearningResult);
-  LIndex := Default(TContextIndex);
-  Validate(ASources, ALimits);
-  LMaximumSpan := EffectiveLimit(ALimits.MaxSpan, DefaultMaximumSpan);
-  LMaximumDistance := EffectiveLimit(ALimits.MaxDistance,
-    DefaultMaximumDistance);
-  LMaximumEvidence := EffectiveLimit(ALimits.MaxEvidence,
-    DefaultMaximumEvidence);
-  LMaximumLinks := EffectiveLimit(ALimits.MaxLinks, DefaultMaximumLinks);
-  if LMaximumSpan > DefaultMaximumSpan then
-  begin
-    raise EArgumentException.CreateFmt('MaxSpan exceeds %d',
-      [DefaultMaximumSpan]);
+  LLearner := TLearner.Create;
+  try
+    Result := LLearner.Learn(ASources, ALimits);
+  finally
+    LLearner.Free;
   end;
-  SetLength(Result.SourceDigests, Length(ASources));
-  SetLength(Result.SourceLengths, Length(ASources));
-  for LSource := 0 to High(ASources) do
-  begin
-    LBytes := ReadBytes(ASources[LSource].Stream);
-    Result.SourceLengths[LSource] := Length(LBytes);
-    TSHA256.DigestHexa(LBytes, LDigest);
-    Result.SourceDigests[LSource] := LowerCase(LDigest);
-    if not ASources[LSource].Selected then
-    begin
-      Continue;
-    end;
-    Inc(Result.SelectedBytes, Length(LBytes));
-    ObserveSpans(Result, LBytes, LSource,
-      ASources[LSource].ContentId, Result.SourceDigests[LSource],
-      LMaximumSpan, LMaximumEvidence);
-    ObserveLinks(LIndex, LCounts, Result, LBytes, LMaximumSpan,
-      LMaximumDistance, LMaximumLinks);
-  end;
-  SetLength(LEvidenceIsland, Length(Result.Evidence));
-  BuildGroups(Result.Evidence, LCounts, Result.Islands, LEvidenceIsland);
-  BuildLinks(LIndex, Result.Evidence, LCounts, Result.Islands, LEvidenceIsland);
-  Result.LinkEvidence := LCounts;
+  Materialize(Result);
 end;
 
 function MergeLearningResults(const AResults: array of TLearningResult): TLearningResult;
 var
-  LEvidenceIsland: array of Integer;
-  LResultIndex: Integer;
-  LSourceBase: Integer;
+  LPart: TLearningResult;
   LSource: Integer;
-  LEvidence: Integer;
-  LContribution: Integer;
-  LTargetEvidence: Integer;
-  LTargetContribution: Integer;
-  LLink: Integer;
-  LTargetLink: Integer;
-  LIndex: TContextIndex;
+  LBase: Integer;
+  LSpan: TSpanEvidence;
+  LLink: TLinkEvidence;
+  LCount: Integer;
+  LLinkCount: Integer;
+  LIndex: Integer;
+  LWrite: Integer;
+  LEnd: Integer;
+  LTotal: Int64;
+  LSpans: TSpanEvidenceList;
+  LLinks: TLinkEvidenceList;
+
+  procedure AppendTrace(var ATarget: TSourceContributions;
+    const AItems: TSourceContributions; const AOrdinal: Int64);
+  var
+    I: Integer;
+    LAt: Integer;
+  begin
+    for I := 0 to High(AItems) do
+    begin
+      LAt := Length(ATarget);
+      if LAt >= Result.Limits.MaxProvenance then
+      begin
+        Inc(Result.DroppedProvenance);
+        Continue;
+      end;
+      SetLength(ATarget, LAt + 1);
+      ATarget[LAt] := AItems[I];
+      ATarget[LAt].OccurrenceOrdinal := AOrdinal + I;
+    end;
+  end;
+
+  procedure Rebase(var AItems: TSourceContributions);
+  var
+    I: Integer;
+  begin
+    AItems := Copy(AItems);
+    for I := 0 to High(AItems) do
+    begin
+      Inc(AItems[I].SourceIndex, LBase);
+    end;
+  end;
+
 begin
   Result := Default(TLearningResult);
-  LIndex := Default(TContextIndex);
-  LSourceBase := 0;
-  for LResultIndex := 0 to High(AResults) do
+  if Length(AResults) = 0 then
   begin
-    if (AResults[LResultIndex].PrunedEvidence <> 0) or
-      (AResults[LResultIndex].PrunedLinks <> 0) then
-    begin
-      raise EInvalidOperation.Create('Cannot exactly merge pruned learning results');
-    end;
-    for LSource := 0 to High(AResults[LResultIndex].SourceLengths) do
-    begin
-      SetLength(Result.SourceDigests, Length(Result.SourceDigests) + 1);
-      if LSource < Length(AResults[LResultIndex].SourceDigests) then
-      begin
-        Result.SourceDigests[High(Result.SourceDigests)] :=
-          AResults[LResultIndex].SourceDigests[LSource];
-      end;
-      SetLength(Result.SourceLengths, Length(Result.SourceLengths) + 1);
-      Result.SourceLengths[High(Result.SourceLengths)] :=
-        AResults[LResultIndex].SourceLengths[LSource];
-    end;
-    Inc(Result.SelectedBytes, AResults[LResultIndex].SelectedBytes);
-    Inc(Result.SpanObservations, AResults[LResultIndex].SpanObservations);
-    Inc(Result.PairObservations, AResults[LResultIndex].PairObservations);
-    Inc(Result.JointObservations, AResults[LResultIndex].JointObservations);
-    for LEvidence := 0 to High(AResults[LResultIndex].Evidence) do
-    begin
-      LTargetEvidence := EvidenceIndex(Result.Evidence,
-        AResults[LResultIndex].Evidence[LEvidence].Span);
-      if LTargetEvidence < 0 then
-      begin
-        LTargetEvidence := Length(Result.Evidence);
-        SetLength(Result.Evidence, LTargetEvidence + 1);
-        Result.Evidence[LTargetEvidence].Span :=
-          AResults[LResultIndex].Evidence[LEvidence].Span;
-      end;
-      Inc(Result.Evidence[LTargetEvidence].Count,
-        AResults[LResultIndex].Evidence[LEvidence].Count);
-      for LContribution := 0 to
-        High(AResults[LResultIndex].Evidence[LEvidence].Contributions) do
-      begin
-        LTargetContribution :=
-          Length(Result.Evidence[LTargetEvidence].Contributions);
-        SetLength(Result.Evidence[LTargetEvidence].Contributions,
-          LTargetContribution + 1);
-        Result.Evidence[LTargetEvidence].Contributions[LTargetContribution] :=
-          AResults[LResultIndex].Evidence[LEvidence].Contributions[LContribution];
-        Inc(Result.Evidence[LTargetEvidence].Contributions[
-          LTargetContribution].SourceIndex, LSourceBase);
-        Result.Evidence[LTargetEvidence].Contributions[
-          LTargetContribution].OccurrenceOrdinal := LTargetContribution;
-      end;
-    end;
-    for LLink := 0 to High(AResults[LResultIndex].LinkEvidence) do
-    begin
-      LTargetLink := LinkCountIndex(LIndex, Result.LinkEvidence,
-        AResults[LResultIndex].LinkEvidence[LLink].Cue,
-        AResults[LResultIndex].LinkEvidence[LLink].Given,
-        AResults[LResultIndex].LinkEvidence[LLink].Value);
-      if LTargetLink < 0 then
-      begin
-        LTargetLink := Length(Result.LinkEvidence);
-        SetLength(Result.LinkEvidence, LTargetLink + 1);
-        Result.LinkEvidence[LTargetLink].Cue :=
-          AResults[LResultIndex].LinkEvidence[LLink].Cue;
-        Result.LinkEvidence[LTargetLink].Given :=
-          AResults[LResultIndex].LinkEvidence[LLink].Given;
-        Result.LinkEvidence[LTargetLink].Value :=
-          AResults[LResultIndex].LinkEvidence[LLink].Value;
-        IndexLink(LIndex, LTargetLink, Result.LinkEvidence[LTargetLink]);
-      end;
-      Inc(Result.LinkEvidence[LTargetLink].Support,
-        AResults[LResultIndex].LinkEvidence[LLink].Support);
-      Inc(Result.LinkEvidence[LTargetLink].Stops,
-        AResults[LResultIndex].LinkEvidence[LLink].Stops);
-    end;
-    Inc(LSourceBase, Length(AResults[LResultIndex].SourceLengths));
+    Exit;
   end;
-  SetLength(LEvidenceIsland, Length(Result.Evidence));
-  BuildGroups(Result.Evidence, Result.LinkEvidence, Result.Islands,
-    LEvidenceIsland);
-  BuildLinks(LIndex, Result.Evidence, Result.LinkEvidence, Result.Islands,
-    LEvidenceIsland);
+  Result.Limits := AResults[0].Limits;
+  LCount := 0;
+  LLinkCount := 0;
+  LBase := 0;
+  for LPart in AResults do
+  begin
+    if (LPart.PrunedEvidence <> 0) or (LPart.PrunedLinks <> 0) or
+      not CompareMem(@LPart.Limits, @Result.Limits, SizeOf(TLearningLimits)) then
+    begin
+      raise EInvalidOperation.Create('Exact merge requires equal limits and unpruned inputs');
+    end;
+    Inc(LCount, Length(LPart.Evidence));
+    Inc(LLinkCount, Length(LPart.LinkEvidence));
+    Inc(LBase, Length(LPart.SourceLengths));
+  end;
+  SetLength(LSpans, LCount);
+  SetLength(LLinks, LLinkCount);
+  SetLength(Result.SourceLengths, LBase);
+  SetLength(Result.SourceDigests, LBase);
+  LCount := 0;
+  LLinkCount := 0;
+  LBase := 0;
+  for LPart in AResults do
+  begin
+    for LSource := 0 to High(LPart.SourceLengths) do
+    begin
+      Result.SourceLengths[LBase + LSource] := LPart.SourceLengths[LSource];
+      Result.SourceDigests[LBase + LSource] := LPart.SourceDigests[LSource];
+    end;
+    Inc(Result.SelectedBytes, LPart.SelectedBytes);
+    Inc(Result.SpanObservations, LPart.SpanObservations);
+    Inc(Result.PairObservations, LPart.PairObservations);
+    Inc(Result.JointObservations, LPart.JointObservations);
+    Inc(Result.DroppedProvenance, LPart.DroppedProvenance);
+    for LSpan in LPart.Evidence do
+    begin
+      LSpans[LCount] := LSpan;
+      Rebase(LSpans[LCount].Contributions);
+      Inc(LCount);
+    end;
+    for LLink in LPart.LinkEvidence do
+    begin
+      LLinks[LLinkCount] := LLink;
+      Rebase(LLinks[LLinkCount].Contributions);
+      Inc(LLinkCount);
+    end;
+    Inc(LBase, Length(LPart.SourceLengths));
+  end;
+  SortSpans(LSpans, 0, High(LSpans));
+  SortLinks(LLinks, 0, High(LLinks));
+  SetLength(Result.Evidence, Min(LCount, Result.Limits.MaxEvidence));
+  SetLength(Result.LinkEvidence, Min(LLinkCount, Result.Limits.MaxLinks));
+  LWrite := -1;
+  for LSpan in LSpans do
+  begin
+    if (LWrite < 0) or (Result.Evidence[LWrite].Span <> LSpan.Span) then
+    begin
+      Inc(LWrite);
+      if LWrite >= Length(Result.Evidence) then
+      begin
+        raise EInvalidOperation.Create('Merge exceeds global span budget. Rebuild selection');
+      end;
+      Result.Evidence[LWrite].Span := LSpan.Span;
+    end;
+    AppendTrace(Result.Evidence[LWrite].Contributions, LSpan.Contributions,
+      Result.Evidence[LWrite].Count);
+    Inc(Result.Evidence[LWrite].Count, LSpan.Count);
+  end;
+  SetLength(Result.Evidence, LWrite + 1);
+  LWrite := -1;
+  for LLink in LLinks do
+  begin
+    if (LWrite < 0) or (CompareLink(Result.LinkEvidence[LWrite], LLink) <> 0) then
+    begin
+      Inc(LWrite);
+      if LWrite >= Length(Result.LinkEvidence) then
+      begin
+        raise EInvalidOperation.Create('Merge exceeds global link budget. Rebuild selection');
+      end;
+      Result.LinkEvidence[LWrite].Cue := LLink.Cue;
+      Result.LinkEvidence[LWrite].Given := LLink.Given;
+      Result.LinkEvidence[LWrite].Value := LLink.Value;
+    end;
+    AppendTrace(Result.LinkEvidence[LWrite].Contributions, LLink.Contributions,
+      Result.LinkEvidence[LWrite].Support);
+    Inc(Result.LinkEvidence[LWrite].Support, LLink.Support);
+    Inc(Result.LinkEvidence[LWrite].Stops, LLink.Stops);
+  end;
+  SetLength(Result.LinkEvidence, LWrite + 1);
+  LIndex := 0;
+  while LIndex <= LWrite do
+  begin
+    LEnd := LIndex;
+    LTotal := 0;
+    while (LEnd <= LWrite) and
+      (Result.LinkEvidence[LEnd].Cue = Result.LinkEvidence[LIndex].Cue) and
+      (Result.LinkEvidence[LEnd].Given = Result.LinkEvidence[LIndex].Given) do
+    begin
+      if Length(Result.LinkEvidence[LEnd].Value) <= 1 then
+      begin
+        Inc(LTotal, Result.LinkEvidence[LEnd].Support);
+      end;
+      Inc(LEnd);
+    end;
+    while LIndex < LEnd do
+    begin
+      Result.LinkEvidence[LIndex].Trials := LTotal;
+      Inc(LIndex);
+    end;
+  end;
+  Materialize(Result);
 end;
 
 function FindSpanEvidence(const AResult: TLearningResult;
@@ -784,6 +1227,7 @@ begin
   AIslands[AIslandIndex].Links := Copy(AIslands[AIslandIndex].Links);
   Result := Default(TLinkIntervention);
   Result.Active := True;
+  Result.IslandId := AIslands[AIslandIndex].Id;
   Result.IslandIndex := AIslandIndex;
   Result.LinkIndex := ALinkIndex;
   Result.Link := AIslands[AIslandIndex].Links[ALinkIndex];
@@ -807,6 +1251,22 @@ begin
   begin
     raise EInvalidOperation.Create('Link intervention target changed');
   end;
+  if (AIslands[AIntervention.IslandIndex].Id <> AIntervention.IslandId) or
+    (AIslands[AIntervention.IslandIndex].Links[AIntervention.LinkIndex].Support <> 0) or
+    (AIslands[AIntervention.IslandIndex].Links[AIntervention.LinkIndex].Cue <>
+      AIntervention.Link.Cue) or
+    (AIslands[AIntervention.IslandIndex].Links[AIntervention.LinkIndex].Given <>
+      AIntervention.Link.Given) or
+    (AIslands[AIntervention.IslandIndex].Links[AIntervention.LinkIndex].Value <>
+      AIntervention.Link.Value) or
+    (AIslands[AIntervention.IslandIndex].Links[AIntervention.LinkIndex].Target <>
+      AIntervention.Link.Target) then
+  begin
+    raise EInvalidOperation.Create('Mismatched ablation identity');
+  end;
+  AIslands := Copy(AIslands);
+  AIslands[AIntervention.IslandIndex].Links :=
+    Copy(AIslands[AIntervention.IslandIndex].Links);
   AIslands[AIntervention.IslandIndex].Links[AIntervention.LinkIndex] :=
     AIntervention.Link;
   AIntervention.Active := False;

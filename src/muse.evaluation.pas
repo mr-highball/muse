@@ -20,12 +20,14 @@ type
     Link: TIslandLink;
     Probability: Double;
     StopChance: Double;
+    Preference: Double;
   end;
   TPredictions = array of TPrediction;
   TExtents = array of Integer;
   TRanking = record
     Winner: Integer;
     Scores: array of Double;
+    LogScores: array of Double;
     Uncertainty: Double;
     Evidence: TPredictions;
   end;
@@ -35,6 +37,8 @@ function Strength(const ALink: TIslandLink): Double;
 function SegmentScore(const AProbability, AStopChance: Double; const AStop: Boolean): Double;
 function Predict(const AIslands: TMuseIslands; const APrompt: RawByteString;
   const AContext: TMuseSpans): TPredictions;
+function PredictWithBackoff(const AIslands: TMuseIslands; const APrompt: RawByteString;
+  const AContext: TMuseSpans): TPredictions;
 function ProposeLengths(const APredictions: TPredictions; const AMaximum: Integer): TExtents;
 function RankCandidates(const AIslands: TMuseIslands; const APrompt: RawByteString;
   const AContext, ACandidates: TMuseSpans): TRanking;
@@ -42,7 +46,8 @@ function RankCandidates(const AIslands: TMuseIslands; const APrompt: RawByteStri
 implementation
 
 uses
-  SysUtils;
+  SysUtils,
+  Math;
 
 function Observed(const ASpan, APrompt: RawByteString; const AContext: TMuseSpans): Boolean;
 var
@@ -64,7 +69,8 @@ end;
 
 function Strength(const ALink: TIslandLink): Double;
 begin
-  if ALink.Support <= 0 then
+  if (ALink.Support <= 0) or (ALink.Conflict < 0) or (ALink.Stops < 0) or
+    (ALink.Stops > ALink.Support) then
   begin
     Exit(0);
   end;
@@ -83,8 +89,61 @@ begin
   end;
 end;
 
-function Better(const ALeft, ARight: TPrediction): Boolean;
+function MatchWeight(const ALink: TIslandLink; const APrompt: RawByteString;
+  const AContext: TMuseSpans): Double;
+var
+  LEnd: Integer;
+  LStart: Integer;
+  LPosition: Integer;
+  LFrame: Integer;
 begin
+  Result := 0;
+  LEnd := Length(APrompt) - Length(ALink.Cue);
+  if (LEnd < 0) or (Copy(APrompt, LEnd + 1, Length(ALink.Cue)) <> ALink.Cue) then
+  begin
+    Exit;
+  end;
+  if ALink.Given = '' then
+  begin
+    Exit(1);
+  end;
+  { The cue cannot also be its own preceding condition. Allow one extra
+    intervening byte at inference for a previously unseen separator. }
+  LStart := 1;
+  if ALink.MaxDistance > 0 then
+  begin
+    LStart := Max(1, LEnd - ALink.MaxDistance);
+  end;
+  for LPosition := LEnd - Length(ALink.Given) + 1 downto LStart do
+  begin
+    if Copy(APrompt, LPosition, Length(ALink.Given)) = ALink.Given then
+    begin
+      Exit(1 / (1 + 0.005 * (LEnd - LPosition + 1)));
+    end;
+  end;
+  for LFrame := High(AContext) downto 0 do
+  begin
+    if Pos(ALink.Given, AContext[LFrame]) > 0 then
+    begin
+      Exit(1 / (1 + 0.2 * (High(AContext) - LFrame)));
+    end;
+  end;
+end;
+
+function Preferred(const ALeft, ARight: TPrediction): Boolean;
+begin
+  if ALeft.Preference <> ARight.Preference then
+  begin
+    Exit(ALeft.Preference > ARight.Preference);
+  end;
+  if ALeft.Link.Cue <> ARight.Link.Cue then
+  begin
+    Exit(ALeft.Link.Cue < ARight.Link.Cue);
+  end;
+  if ALeft.Link.Given <> ARight.Link.Given then
+  begin
+    Exit(ALeft.Link.Given < ARight.Link.Given);
+  end;
   if ALeft.Probability <> ARight.Probability then
   begin
     Exit(ALeft.Probability > ARight.Probability);
@@ -93,77 +152,138 @@ begin
   begin
     Exit(ALeft.Link.Support > ARight.Link.Support);
   end;
+  if ALeft.StopChance <> ARight.StopChance then
+  begin
+    Exit(ALeft.StopChance > ARight.StopChance);
+  end;
   Result := ALeft.Link.Value < ARight.Link.Value;
 end;
 
-procedure InsertPrediction(var AList: TPredictions; const AItem: TPrediction);
+procedure OrderPredictions(var AItems: TPredictions; const AFirst, ALast: Integer);
 var
-  LIndex: Integer;
+  I: Integer;
+  J: Integer;
+  LPivot: TPrediction;
+  LSwap: TPrediction;
 begin
-  LIndex := 0;
-  while (LIndex < Length(AList)) and (AList[LIndex].Link.Value <> AItem.Link.Value) do
-  begin
-    Inc(LIndex);
-  end;
-  if LIndex = Length(AList) then
-  begin
-    SetLength(AList, LIndex + 1);
-  end
-  else if not Better(AItem, AList[LIndex]) then
+  if AFirst >= ALast then
   begin
     Exit;
   end;
-  while (LIndex > 0) and Better(AItem, AList[LIndex - 1]) do
+  I := AFirst;
+  J := ALast;
+  LPivot := AItems[(I + J) div 2];
+  repeat
+    while Preferred(AItems[I], LPivot) do
+    begin
+      Inc(I);
+    end;
+    while Preferred(LPivot, AItems[J]) do
+    begin
+      Dec(J);
+    end;
+    if I <= J then
+    begin
+      LSwap := AItems[I];
+      AItems[I] := AItems[J];
+      AItems[J] := LSwap;
+      Inc(I);
+      Dec(J);
+    end;
+  until I > J;
+  OrderPredictions(AItems, AFirst, J);
+  OrderPredictions(AItems, I, ALast);
+end;
+
+function PredictWithBackoff(const AIslands: TMuseIslands; const APrompt: RawByteString;
+  const AContext: TMuseSpans): TPredictions;
+var
+  LIsland: TMuseIsland;
+  LLink: TIslandLink;
+  LCount: Integer;
+  LStart: Integer;
+  LEnd: Integer;
+  LIndex: Integer;
+  LWeight: Double;
+  LConcentration: Double;
+  LOther: Double;
+  LProbability: Double;
+begin
+  Result := nil;
+  LCount := 0;
+  for LIsland in AIslands do
   begin
-    AList[LIndex] := AList[LIndex - 1];
-    Dec(LIndex);
+    for LLink in LIsland.Links do
+    begin
+      LProbability := Strength(LLink);
+      if (LProbability <= 0) or (MatchWeight(LLink, APrompt, AContext) <= 0) then
+      begin
+        Continue;
+      end;
+      if LCount = Length(Result) then
+      begin
+        SetLength(Result, Max(8, LCount * 2));
+      end;
+      Result[LCount].Source := LIsland.Id;
+      Result[LCount].Link := LLink;
+      Result[LCount].Probability := LProbability;
+      Result[LCount].StopChance := LLink.Stops / LLink.Support;
+      Inc(LCount);
+    end;
   end;
-  AList[LIndex] := AItem;
+  SetLength(Result, LCount);
+  { Compare distributions, not maxima pooled from incompatible conditions.
+    Collision probability sums p^2 over exclusive next-byte/EOF outcomes.
+    Longer values overlap those events and must not count twice. }
+  OrderPredictions(Result, 0, High(Result));
+  LStart := 0;
+  while LStart < LCount do
+  begin
+    LLink := Result[LStart].Link;
+    LEnd := LStart;
+    LConcentration := 0;
+    LOther := 0;
+    while (LEnd < LCount) and (Result[LEnd].Link.Cue = LLink.Cue) and
+      (Result[LEnd].Link.Given = LLink.Given) do
+    begin
+      if Length(Result[LEnd].Link.Value) <= 1 then
+      begin
+        LConcentration := LConcentration + Sqr(Result[LEnd].Probability);
+      end
+      else
+      begin
+        LOther := LOther + Sqr(Result[LEnd].Probability);
+      end;
+      Inc(LEnd);
+    end;
+    if LConcentration = 0 then
+    begin
+      LConcentration := Min(1.0, LOther);
+    end;
+    LWeight := MatchWeight(LLink, APrompt, AContext) * LConcentration *
+      (1 + 0.02 * (Length(LLink.Cue) + Length(LLink.Given)));
+    for LIndex := LStart to LEnd - 1 do
+    begin
+      Result[LIndex].Preference := LWeight;
+    end;
+    LStart := LEnd;
+  end;
+  OrderPredictions(Result, 0, High(Result));
 end;
 
 function Predict(const AIslands: TMuseIslands; const APrompt: RawByteString;
   const AContext: TMuseSpans): TPredictions;
 var
-  LIsland: TMuseIsland;
-  LLink: TIslandLink;
-  LPrediction: TPrediction;
-  LWidth: Integer;
-  LSpecificity: Integer;
-  LBest: Integer;
+  LCount: Integer;
 begin
-  { Variable-order backoff. Compare alternatives under the most specific
-    observed joint context. No reward depends on a task or on byte spelling. }
-  Result := nil;
-  LBest := -1;
-  LPrediction := Default(TPrediction);
-  for LIsland in AIslands do
+  Result := PredictWithBackoff(AIslands, APrompt, AContext);
+  LCount := 0;
+  while (LCount < Length(Result)) and (Result[LCount].Link.Cue = Result[0].Link.Cue)
+    and (Result[LCount].Link.Given = Result[0].Link.Given) do
   begin
-    for LLink in LIsland.Links do
-    begin
-      LWidth := Length(LLink.Cue);
-      if (LLink.Support <= 0) or (LWidth > Length(APrompt)) or
-        (Copy(APrompt, Length(APrompt) - LWidth + 1, LWidth) <> LLink.Cue) or
-        not Observed(LLink.Given, APrompt, AContext) then
-      begin
-        Continue;
-      end;
-      LSpecificity := LWidth + Length(LLink.Given);
-      if LSpecificity < LBest then
-      begin
-        Continue;
-      end;
-      if LSpecificity > LBest then
-      begin
-        Result := nil;
-        LBest := LSpecificity;
-      end;
-      LPrediction.Source := LIsland.Id;
-      LPrediction.Link := LLink;
-      LPrediction.Probability := Strength(LLink);
-      LPrediction.StopChance := LLink.Stops / LLink.Support;
-      InsertPrediction(Result, LPrediction);
-    end;
+    Inc(LCount);
   end;
+  SetLength(Result, LCount);
 end;
 
 function ProposeLengths(const APredictions: TPredictions; const AMaximum: Integer): TExtents;
@@ -205,12 +325,16 @@ var
 begin
   { Viterbi over complete segmentations. The last segment must have stop
     evidence. An impossible suffix contributes no successful completion. }
-  Result := 0;
+  Result := NegInfinity;
   SetLength(LBest, Length(ACandidate) + 1);
-  LBest[0] := 1;
+  for LIndex := 1 to High(LBest) do
+  begin
+    LBest[LIndex] := NegInfinity;
+  end;
+  LBest[0] := 0;
   for LIndex := 0 to Length(ACandidate) do
   begin
-    if LBest[LIndex] = 0 then
+    if LBest[LIndex] = NegInfinity then
     begin
       Continue;
     end;
@@ -230,8 +354,13 @@ begin
       begin
         Continue;
       end;
-      LScore := LBest[LIndex] * SegmentScore(LChoice.Probability,
-        LChoice.StopChance, LEnd = Length(ACandidate));
+      LScore := SegmentScore(LChoice.Probability, LChoice.StopChance,
+        LEnd = Length(ACandidate));
+      if LScore <= 0 then
+      begin
+        Continue;
+      end;
+      LScore := LBest[LIndex] + Ln(LScore);
       if LEnd = Length(ACandidate) then
       begin
         if LScore > Result then
@@ -263,13 +392,17 @@ begin
   Result.Uncertainty := 1;
   Result.Evidence := Predict(AIslands, APrompt, AContext);
   SetLength(Result.Scores, Length(ACandidates));
-  LBest := 0;
+  SetLength(Result.LogScores, Length(ACandidates));
+  LBest := NegInfinity;
   LTotal := 0;
   for LIndex := 0 to High(ACandidates) do
   begin
     LScore := CandidateScore(AIslands, APrompt, ACandidates[LIndex], AContext, Result.Evidence);
-    Result.Scores[LIndex] := LScore;
-    LTotal := LTotal + LScore;
+    Result.LogScores[LIndex] := LScore;
+    if LScore <> NegInfinity then
+    begin
+      Result.Scores[LIndex] := Exp(Max(-700.0, LScore));
+    end;
     if (LScore > LBest) or ((LScore = LBest) and (Result.Winner >= 0) and
       (ACandidates[LIndex] < ACandidates[Result.Winner])) then
     begin
@@ -277,9 +410,16 @@ begin
       Result.Winner := LIndex;
     end;
   end;
-  if LTotal > 0 then
+  if Result.Winner >= 0 then
   begin
-    Result.Uncertainty := 1 - LBest / LTotal;
+    for LScore in Result.LogScores do
+    begin
+      if LScore > LBest - 700 then
+      begin
+        LTotal := LTotal + Exp(LScore - LBest);
+      end;
+    end;
+    Result.Uncertainty := 1 - 1 / LTotal;
   end;
 end;
 

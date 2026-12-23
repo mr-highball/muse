@@ -10,6 +10,7 @@ program MuseRanking;
 {$H+}
 
 uses
+  Classes,
   SysUtils,
   muse.model,
   muse.learning,
@@ -27,6 +28,7 @@ begin
   LForward := RankCandidates(AIslands, APrompt, [AHistory], [AFirst, ASecond]);
   LReverse := RankCandidates(AIslands, APrompt, [AHistory], [ASecond, AFirst]);
   Check(LForward.Winner >= 0, 'No completion evidence');
+  Check(LForward.Scores[0] <> LForward.Scores[1], 'Expected a strict preference');
   Check(LForward.Winner + LReverse.Winner = 1, 'Option order affected ranking');
   Check(LForward.Scores[0] = LReverse.Scores[1], 'Scores changed during replay');
   LLengths := ProposeLengths(LForward.Evidence, 3);
@@ -76,6 +78,7 @@ begin
   LModel := Train(['1. A? 2. B?>' + CList, 'Q? A! Q?>' + CAnswer], 8, 14);
   LFirst := Choose(LModel, '1. When? 2. Where?', CQuestion, CList, CAnswer);
   LSecond := Choose(LModel, 'Q? A! Q? A!', CQuestion, CList, CAnswer);
+  Check((LFirst = CList) and (LSecond = CAnswer), 'Question form regression');
   WriteLn('question form=', Ord(LFirst = CList) + Ord(LSecond = CAnswer),
     '/2 factual match on answer turn=', Ord(LSecond = '4'), '/1 (fixed choices)');
 end;
@@ -126,12 +129,123 @@ begin
   Check(Choose(LModel, #1, #99#254, CLeft, CRight) = CLeft, 'Binary left cue failed');
   Check(Choose(LModel, #2, #99#254, CLeft, CRight) = CRight, 'Binary right cue failed');
   LLengths := ProposeLengths(Predict(LModel, #99#254, [#1]), 3);
-  Check((Length(LLengths) = 2) and (LLengths[1] = 2), 'Wrong observed binary lengths');
+  Check((Length(LLengths) = 2) and (LLengths[0] + LLengths[1] = 3) and
+    (LLengths[0] * LLengths[1] = 2), 'Wrong observed binary lengths');
   Check(RankCandidates(LModel, #99#254, [#2], [#254#255]).Winner = -1,
     'Unobserved output acquired a score');
 end;
 
+procedure CheckConditions;
+var
+  LModel: TMuseIslands;
+  LCopy: TMuseIslands;
+  LDisabled: TMuseIslands;
+  LRanking: TRanking;
+  LAlternate: TRanking;
+  LPredictions: TPredictions;
+  LChoices: array of RawByteString;
+  LMasked: TLinkIntervention;
+  LIndex: Integer;
+  LRejected: Boolean;
+  LBad: TIslandLink;
+  LLong: RawByteString;
 begin
+  LModel := Train(['a1aX', 'b1aY', 'c1aY', 'd1aY'], 1, 4);
+  LRanking := RankCandidates(LModel, 'z1a', nil, ['X', 'Y']);
+  Check((LRanking.Winner = 1) and (LRanking.Scores[1] = 0.75), 'Cue matched itself');
+  LModel := Train(['crane marsh wings', 'crane beam lifted'], 3, 3);
+  LRanking := RankCandidates(LModel, 'crane marsh ', nil, ['wings', 'lifted']);
+  Check((LRanking.Winner = 0) and (LRanking.Scores[0] > LRanking.Scores[1]),
+    'A stale given beat the immediate topic');
+  LModel := Train(['marsh crane>spread its wings', 'site crane>lifted the beam'], 16, 13);
+  LRanking := RankCandidates(LModel, 'A crane>', ['site', 'marsh'],
+    ['spread its wings', 'lifted the beam']);
+  LAlternate := RankCandidates(LModel, 'A crane>', ['marsh', 'site'],
+    ['spread its wings', 'lifted the beam']);
+  Check((LRanking.Winner = 0) and (LAlternate.Winner = 1),
+    'Reversing conflicting history did not affect the answer');
+
+  LModel := Train(['A1PX', 'B1PX!'], 1, 4);
+  LRanking := RankCandidates(LModel, 'ABP', nil, ['X', 'X!']);
+  LCopy := Train(['B1PX!', 'A1PX'], 1, 4);
+  LAlternate := RankCandidates(LCopy, 'ABP', nil, ['X', 'X!']);
+  Check((LRanking.Winner >= 0) and (LRanking.Winner = LAlternate.Winner) and
+    (LRanking.Scores[0] = LAlternate.Scores[0]) and
+    (LRanking.Scores[1] = LAlternate.Scores[1]), 'Source ordering changed stop evidence');
+
+  LModel := Train(['AB1PX', 'AC2PY', 'DB3PY', 'DC4PX'], 4, 4);
+  LRanking := RankCandidates(LModel, 'AB~P', nil, ['X', 'Y']);
+  Check((LRanking.Winner = 0) and (LRanking.Scores[0] > LRanking.Scores[1]),
+    'Two-byte conditioning missing');
+  LModel := Train(['a~4X', 'b~4Y', '1234X', '1234Y', '1234Y'], 4, 4);
+  LRanking := RankCandidates(LModel, 'a~1234', nil, ['X', 'Y']);
+  Check((LRanking.Winner = 0) and (LRanking.Scores[0] > LRanking.Scores[1]),
+    'Long ambiguous suffix displaced a discriminating condition');
+  LModel := Train(['APCD', 'BPCE'], 2, 4);
+  LRanking := RankCandidates(LModel, 'AP', nil, ['CD', 'CE']);
+  Check((LRanking.Scores[0] > 0) and (LRanking.Scores[1] = 0),
+    'Spliced incompatible partial matches');
+
+  LModel := Train(['A1PX', 'A1PY', 'A2QY', 'A2QX', 'B3PY', 'B3PX', 'B4QX', 'B4QY'], 1, 4);
+  LPredictions := Predict(LModel, 'A~P', nil);
+  LRanking := RankCandidates(LModel, 'A~P', nil, ['X', 'Y']);
+  Check((Length(LPredictions) = 2) and (LRanking.Scores[0] = 0.5) and
+    (LRanking.Scores[1] = 0.5), 'Balanced control acquired a preference');
+  LCopy := LModel;
+  LMasked := DisableLink(LCopy, 0, 0);
+  LDisabled := LCopy;
+  RestoreLink(LCopy, LMasked);
+  Check(LDisabled[0].Links[0].Support = 0, 'Restoration mutated a retained snapshot');
+  LMasked := DisableLink(LCopy, 0, 0);
+  LCopy[0].Links[0].Cue := 'changed';
+  LRejected := False;
+  try
+    RestoreLink(LCopy, LMasked);
+  except
+    on EInvalidOperation do
+    begin
+      LRejected := True;
+    end;
+  end;
+  Check(LRejected, 'Restoration accepted a mismatched link');
+  LBad := Default(TIslandLink);
+  LBad.Support := 1;
+  LBad.Conflict := -1;
+  Check(Strength(LBad) = 0, 'Accepted negative conflict');
+  LBad.Conflict := 0;
+  LBad.Stops := 2;
+  Check(Strength(LBad) = 0, 'Accepted impossible stop count');
+
+  LModel := Train([#0'a'#0'X', #1'b'#0'Y'], 1, 4);
+  LRanking := RankCandidates(LModel, #0'~'#0, nil, ['X', 'Y']);
+  Check((LRanking.Winner = 0) and (LRanking.Scores[1] = 0),
+    'NUL condition or cue was truncated');
+  SetLength(LChoices, 100);
+  for LIndex := 0 to 98 do
+  begin
+    LChoices[LIndex] := 'AB';
+  end;
+  LChoices[99] := 'ABC';
+  LModel := Train(LChoices, 2, 4);
+  LRanking := RankCandidates(LModel, 'AB', nil, ['', 'C']);
+  Check((LRanking.Winner = 0) and (Abs(LRanking.Scores[0] - 0.99) < 1e-9) and
+    (Abs(LRanking.Scores[1] - 0.01) < 1e-9), 'Lost immediate end probability');
+
+  LModel := Train(['ABABA', 'ACACA', 'ABACA', 'ACABA'], 1, 0);
+  LLong := '';
+  for LIndex := 1 to 550 do
+  begin
+    LLong := LLong + 'BA';
+  end;
+  LRanking := RankCandidates(LModel, 'A', nil, [LLong, LLong + 'Z']);
+  Check((LRanking.Winner = 0) and (LRanking.LogScores[0] < -745) and
+    (LRanking.Scores[0] > 0) and (LRanking.Scores[1] = 0),
+    'Log-domain comparison lost a supported long segmentation');
+  WriteLn('long-candidate log score=', LRanking.LogScores[0]:0:3);
+end;
+
+begin
+  CheckConditions;
   CheckJointInfluence;
   CheckCrane;
   CheckQuestion;

@@ -301,8 +301,8 @@ begin
       [LResult.Islands[LIsland].Links[LLink].Support,
        LResult.Islands[LIsland].Links[LLink].Conflict]));
   Check(FindIsland(LResult.Islands, 'MARSH', LIsland) and
-    FindIsland(LResult.Islands, 'MAR', LOther) and (LIsland <> LOther),
-    'Span membership collapsed to a shared first-byte bucket');
+    FindIsland(LResult.Islands, 'FIELD', LOther) and (LIsland <> LOther),
+    'Unrelated training contexts collapsed into one island');
 end;
 
 procedure CheckSplitAndCollision;
@@ -312,7 +312,7 @@ var
   LTarget: Integer;
   LLink: Integer;
 begin
-  { The contexts (A, space) and (B, #1) share a lookup bucket. }
+  { Keep two contexts distinct even if their index hashes collide. }
   LModel := Train([' AX', ' AX', #1'BY', #1'BY'], 1, 3);
   Check(FindIsland(LModel, 'A', LSource) and FindIsland(LModel, 'X', LTarget)
     and (LSource = LTarget), 'Strong recurrent transition did not join spans');
@@ -419,6 +419,152 @@ begin
     'Balanced control retained a false joint preference');
 end;
 
+function LearnExamples(const AValues: array of RawByteString;
+  const ALimits: TLearningLimits): TLearningResult;
+var
+  LSources: array of TLearningSource;
+  I: Integer;
+begin
+  SetLength(LSources, Length(AValues));
+  try
+    for I := 0 to High(AValues) do
+    begin
+      LSources[I].Stream := TShortStream.Create(BytesOf(AValues[I]), 2);
+      LSources[I].Selected := True;
+    end;
+    Result := LearnIslands(LSources, ALimits);
+  finally
+    for I := 0 to High(LSources) do
+    begin
+      LSources[I].Stream.Free;
+    end;
+  end;
+end;
+
+procedure CheckLimits;
+var
+  LData: TLearningResult;
+  LLimits: TLearningLimits;
+  LSpan: TSpanEvidence;
+  LParts: array[0..1] of TLearningResult;
+  LIndex: Integer;
+  LLink: Integer;
+  LRejected: Boolean;
+  LItem: TLinkEvidence;
+begin
+  LLimits := DefaultLearningLimits;
+  LLimits.MaxSpan := 1;
+  LLimits.MaxDistance := 0;
+  LLimits.MaxProvenance := 2;
+  LData := LearnExamples(['abc', 'aaaa'], LLimits);
+  Check((LData.SourceDigests[0] =
+    'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad') and
+    (LData.JointObservations = 0), 'Digest or local-only control failed');
+  Check(FindSpanEvidence(LData, 'a', LSpan) and (LSpan.Count = 5) and
+    (Length(LSpan.Contributions) = 2) and (LData.DroppedProvenance > 0),
+    'Bounded provenance changed counts');
+  LLimits.MaxLinks := 2;
+  LData := LearnExamples(['AX', 'AY', 'AZ', 'AZ', 'AZ', 'AZ'], LLimits);
+  Check((LData.PrunedLinks >= 4) and (Length(LData.LinkEvidence) <= 2) and
+    FindLink(LData.Islands, 'A', '', 'X', LIndex, LLink) and
+    (LData.Islands[LIndex].Links[LLink].Conflict = 5), 'Pruning inflated support');
+  LRejected := False;
+  try
+    MergeLearningResults([LData]);
+  except
+    on EInvalidOperation do
+    begin
+      LRejected := True;
+    end;
+  end;
+  Check(LRejected, 'Accepted an inexact merge');
+  LLimits.MaxLinks := 100;
+  LLimits.MaxEvidence := 3;
+  LData := LearnExamples(['AX', 'AY', 'AZ'], LLimits);
+  Check((LData.PrunedEvidence = 1) and (LData.PrunedLinks > 0) and
+    FindLink(LData.Islands, 'A', '', 'X', LIndex, LLink) and
+    (LData.Islands[LIndex].Links[LLink].Conflict = 1), 'Ghost span conflict');
+  for LItem in LData.LinkEvidence do
+  begin
+    Check((LItem.Value <> 'Z') and (LItem.Cue <> 'Z'), 'Pruned endpoint leaked');
+  end;
+  LParts[0] := LearnExamples(['AB'], LLimits);
+  LParts[1] := LearnExamples(['CD'], LLimits);
+  LRejected := False;
+  try
+    MergeLearningResults(LParts);
+  except
+    on EInvalidOperation do
+    begin
+      LRejected := True;
+    end;
+  end;
+  Check(LRejected, 'Merge bypassed aggregate span budget');
+  LLimits.MaxEvidence := 100;
+  LLimits.MaxDistance := 4;
+  LData := LearnExamples([#0#0#0#0'PX', #0#1#2#3'PY'], LLimits);
+  Check(FindLink(LData.Islands, 'P', #0, 'X', LIndex, LLink) and
+    (LData.Islands[LIndex].Links[LLink].Support = 1) and
+    (LData.Islands[LIndex].Links[LLink].Conflict = 1), 'Repeated condition voted twice');
+  for LItem in LData.LinkEvidence do
+  begin
+    if (LItem.Cue = 'P') and (LItem.Given = #0) and (LItem.Value = 'Y') then
+    begin
+      Check((Length(LItem.Contributions) = 1) and
+        (LItem.Contributions[0].SourceDigest = LData.SourceDigests[1]) and
+        (LItem.Contributions[0].Offset = 5), 'Wrong conditional provenance');
+      Exit;
+    end;
+  end;
+  Check(False, 'Conditional link evidence missing');
+end;
+
+procedure CheckConsolidation;
+var
+  LBefore: TLearningResult;
+  LAfter: TLearningResult;
+  LAdded: TLearningResult;
+  LLimits: TLearningLimits;
+  LA: Integer;
+  LB: Integer;
+  LC: Integer;
+  LD: Integer;
+  LIndex: Integer;
+  LLink: Integer;
+begin
+  LLimits := DefaultLearningLimits;
+  LLimits.MaxSpan := 1;
+  LLimits.MaxDistance := 4;
+  LBefore := LearnExamples(['AB', 'AB', 'CD', 'CD', 'EF', 'EF'], LLimits);
+  Check(FindIsland(LBefore.Islands, 'A', LA) and FindIsland(LBefore.Islands, 'B', LB)
+    and FindIsland(LBefore.Islands, 'C', LC) and FindIsland(LBefore.Islands, 'D', LD)
+    and (LA = LB) and (LC = LD) and (LA <> LC), 'Missing initial communities');
+  LAdded := LearnExamples(['ABCD'], LLimits);
+  LAfter := MergeLearningResults([LBefore, LAdded]);
+  Check(Length(LAfter.Islands) = 3, 'Incidental contact joined independent groups');
+  LAdded := LearnExamples(['ABCD', 'ABCD', 'ABCD', 'ABCD', 'ABCD', 'ABCD'], LLimits);
+  LAfter := MergeLearningResults([LBefore, LAdded]);
+  Check((Length(LBefore.Islands) = 3) and (Length(LAfter.Islands) = 2) and
+    (LAfter.LargestIsland = 4) and (LAfter.ConsolidationRounds >= 2),
+    'Reinforced connections failed to join independent groups');
+  Check(FindLink(LAfter.Islands, 'A', '', 'B', LA, LLink) and
+    (LAfter.Islands[LA].Links[LLink].Support = 8) and
+    FindLink(LAfter.Islands, 'C', '', 'D', LC, LLink) and (LC = LA) and
+    (LAfter.Islands[LC].Links[LLink].Support = 8) and
+    FindLink(LAfter.Islands, 'C', 'A', 'D', LIndex, LLink) and
+    (LAfter.Islands[LIndex].Links[LLink].Target = LAfter.Islands[LA].Id),
+    'Union lost constraints or retained a stale destination');
+  WriteLn('groups before=3 after=', Length(LAfter.Islands),
+    ' largest=', LAfter.LargestIsland, ' rounds=', LAfter.ConsolidationRounds);
+  LLimits.MaxSpan := 5;
+  LAfter := LearnExamples(['mars ', 'mars ', 'site ', 'site '], LLimits);
+  Check(FindIsland(LAfter.Islands, 'mars', LA) and FindIsland(LAfter.Islands, 'site', LB)
+    and (LA <> LB), 'Shared separator joined unrelated topics');
+  LAfter := LearnExamples(['abc', 'abc', 'DEF', 'DEF'], LLimits);
+  Check(FindIsland(LAfter.Islands, 'abc', LC) and FindIsland(LAfter.Islands, 'ab', LD)
+    and (LC = LD), 'Multi-byte evidence cannot consolidate');
+end;
+
 procedure MeasurePrefix(const APath: String);
 const
   PrefixSize = 512;
@@ -464,6 +610,8 @@ begin
   CheckSplitAndCollision;
   CheckSpanGroupsAndJointContext;
   CheckMerge;
+  CheckLimits;
+  CheckConsolidation;
   if ParamCount = 1 then
   begin
     MeasurePrefix(ParamStr(1));
