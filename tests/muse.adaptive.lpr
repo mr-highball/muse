@@ -16,6 +16,7 @@ uses
   Classes,
   SysUtils,
   muse.learning,
+  muse.spatial,
   muse.model;
 
 const
@@ -207,6 +208,9 @@ begin
     'Worker count changed materialized islands');
   for I := 0 to High(ALeft.Islands) do
   begin
+    Check(ALeft.Islands[I].Position.Placed and ARight.Islands[I].Position.Placed and
+      (IslandDistance(ALeft.Islands[I].Position, ARight.Islands[I].Position) = 0),
+      'Parallel recount changed the embedding');
     Check((ALeft.Islands[I].Id = ARight.Islands[I].Id) and
       (Length(ALeft.Islands[I].Spans) = Length(ARight.Islands[I].Spans)) and
       (Length(ALeft.Islands[I].Links) = Length(ARight.Islands[I].Links)),
@@ -297,6 +301,38 @@ begin
   Result := False;
 end;
 
+procedure CheckEndBudget;
+var
+  LSource: TLearningSource;
+  LLimits: TLearningLimits;
+  LResult: TLearningResult;
+  LEdge: TLinkEvidence;
+begin
+  LSource := Default(TLearningSource);
+  LSource.Selected := True;
+  LSource.Stream := TStringStream.Create(StringOfChar('A', 4096) + 'B');
+  try
+    LLimits := DefaultLearningLimits;
+    LLimits.MaxDistance := 0;
+    LLimits.MaxEvidence := 3;
+    LLimits.MaxLinks := 3;
+    LLimits.MaxProvenance := 0;
+    LResult := LearnIslands([LSource], LLimits);
+    Check(LResult.Adaptive and FindLinkEvidence(LResult, 'B', '', '', LEdge) and
+      (LEdge.Trials = 1) and (LEdge.Support = 1) and (LEdge.Stops = 1),
+      'Adaptive recount omitted the final one-byte cue despite spare capacity');
+    LSource.Stream.Position := 0;
+    LLimits.MaxLinks := 2;
+    LResult := LearnIslands([LSource], LLimits);
+    Check(LResult.Adaptive and FindLinkEvidence(LResult, 'A', '', 'B', LEdge) and
+      (LEdge.Support = 1) and (LEdge.Stops = 1) and (LEdge.Trials = 4096) and
+      not FindLinkEvidence(LResult, 'B', '', '', LEdge),
+      'An immediate stop evicted a retained continuation');
+  finally
+    LSource.Stream.Free;
+  end;
+end;
+
 procedure CheckAdaptive;
 var
   LExcluded: Integer;
@@ -368,6 +404,7 @@ begin
 end;
 
 begin
+  CheckEndBudget;
   CheckAdaptive;
   WriteLn('PASS Muse adaptive corpus');
 end.

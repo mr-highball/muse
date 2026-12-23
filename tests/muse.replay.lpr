@@ -317,6 +317,19 @@ begin
   FillByte(LRequest.Training[0][0], Length(LRequest.Training[0]), Ord('A'));
   Check(RunLocalBaseline(LRequest).Status = bsInvalidRequest,
     'Oversized training corpus was accepted');
+  LRequest := Request(['AB'], '', 2);
+  Check(RunLocalBaseline(LRequest).Status = bsInvalidRequest,
+    'Empty visible prefix was accepted');
+  LRequest := Request(['AB'], 'A', 2);
+  SetLength(LRequest.VisiblePrefix, MaximumBaselinePrefixBytes + 1);
+  FillByte(LRequest.VisiblePrefix[0], Length(LRequest.VisiblePrefix), Ord('A'));
+  Check(RunLocalBaseline(LRequest).Status = bsInvalidRequest,
+    'Oversized visible prefix was accepted');
+  LRequest := Request(['AB'], 'A', 2);
+  SetLength(LRequest.Training, 2);
+  SetLength(LRequest.Training[1], 0);
+  Check(RunLocalBaseline(LRequest).Status = bsInvalidRequest,
+    'Trailing empty training sample was accepted');
   try
     ReadWithChunks(BytesOf('unsafe'), 17);
     Check(False, 'Oversized chunk was accepted');
@@ -335,6 +348,9 @@ var
   LSeed: Cardinal;
   LShuffled: TMuseByteSamples;
   LShort: TMuseByteSamples;
+  LNul: TMuseByteSamples;
+  LPrevious: TMuseByteSamples;
+  LDistinct: Integer;
 begin
   SetLength(LOriginal, 20);
   for LIndex := 0 to High(LOriginal) do
@@ -371,6 +387,39 @@ begin
     'Short unequal contexts were mixed');
   CheckSameBytes(LShort[1], LShuffled[1],
     'Short unequal contexts were mixed');
+  SetLength(LNul, 6);
+  for LIndex := 0 to High(LNul) do
+  begin
+    if LIndex < 3 then
+    begin
+      LNul[LIndex] := BytesOf(#0'aX');
+    end
+    else
+    begin
+      LNul[LIndex] := BytesOf(#0'aY');
+    end;
+  end;
+  LPrevious := nil;
+  LDistinct := 0;
+  for LSeed := 1 to 10 do
+  begin
+    LShuffled := ShuffleSampleOutcomes(LNul, 3, LSeed);
+    CheckSameBytes(ByteHistogram(LNul), ByteHistogram(LShuffled),
+      'NUL-context shuffle changed byte counts');
+    for LIndex := 0 to High(LShuffled) do
+    begin
+      Check((LShuffled[LIndex][0] = 0) and
+        (LShuffled[LIndex][1] = Ord('a')),
+        'NUL-context shuffle changed local history');
+    end;
+    if (Length(LPrevious) = 0) or
+      not CompareMem(@LPrevious[0][0], @LShuffled[0][0], 3) then
+    begin
+      Inc(LDistinct);
+    end;
+    LPrevious := LShuffled;
+  end;
+  Check(LDistinct > 1, 'Multiple shuffle seeds produced one permutation');
 end;
 
 procedure RunSelfTest;

@@ -197,6 +197,17 @@ begin
   LRanking := RankCandidates(LModel, 'BP', nil, ['X', 'Y']);
   Check((LRanking.Winner = 0) and (LRanking.Scores[0] > LRanking.Scores[1]),
     'Position bias displaced a stronger learned connection');
+
+  SetLength(LModel[2].Links, 3);
+  LModel[2].Links[2] := LModel[2].Links[1];
+  LModel[2].Links[2].Conflict := 0;
+  LModel[2].Links[2].Given := 'B';
+  LModel[2].Links[2].ExactDistance := True;
+  LModel[2].Links[2].MaxDistance := 2;
+  Check((Predict(LModel, 'B.P', nil)[0].Link.Given = 'B') and
+    (Predict(LModel, 'B..P', nil)[0].Link.Given = '') and
+    (Predict(LModel, 'P', ['B'])[0].Link.Given = ''),
+    'Fixed-lag condition matched a shifted or cross-frame occurrence');
 end;
 
 procedure CheckConditions;

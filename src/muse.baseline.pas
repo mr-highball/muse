@@ -278,7 +278,7 @@ begin
   end;
   if (ARequest.Order < 1) or (ARequest.Order > MaximumBaselineOrder) then
   begin
-    AMessage := 'Sequence order is outside the WFC limit';
+    AMessage := 'Sequence order is outside the baseline limit';
     Exit;
   end;
   if ARequest.MaxBacktracks < 0 then

@@ -9,9 +9,11 @@ param(
   [string] $Compiler = $(if ($env:FPC) { $env:FPC } else { 'fpc' }),
   [switch] $Rebuild,
   [switch] $Win64,
+  [switch] $CompileScaleProbes,
   [string[]] $Tests = @(
-    'boundary', 'smoke', 'replay', 'benchmark', 'evidence', 'ranking', 'argo', 'routing', 'collapse',
-    'sessions', 'pipeline', 'lifecycle', 'remote'
+    'boundary', 'smoke', 'replay', 'benchmark', 'evidence', 'adaptive', 'ranking',
+    'argo', 'routing', 'collapse', 'sessions', 'pipeline', 'lifecycle',
+    'remote'
   )
 )
 
@@ -53,8 +55,9 @@ try {
   $os = Get-MuseCompilerInfo '-iTO'
   Write-Host "FPC $($fpc.Source) ($version, $cpu-$os)"
   $output = "build/native/$version/$cpu-$os"
-  $units = "$output/units"
   $bin = "$output/bin"
+  $run = "$output/checks/$([guid]::NewGuid().ToString('N').Substring(0,12))"
+  $units = if ($Rebuild) { "$run/units" } else { "$output/units" }
   New-Item -ItemType Directory -Force -Path $units, $bin | Out-Null
   $options = $target + @(
     '-Mdelphi', '-Sa', '-Cr', '-Co', '-Ci', '-gl',
@@ -62,11 +65,7 @@ try {
     "-FU$units", "-FE$bin"
   )
   $suffix = if ($os -in 'win32', 'win64') { '.exe' } else { '' }
-  if ($Rebuild) {
-    $options += '-B'
-  }
-  $run = "$output/checks/$([guid]::NewGuid().ToString('N').Substring(0,12))"
-  New-Item -ItemType Directory -Path $run | Out-Null
+  New-Item -ItemType Directory -Force -Path $run | Out-Null
   foreach ($test in $Tests) {
     if ($test -cnotmatch '^[a-z]+$' -or -not (Test-Path -LiteralPath "tests/muse.$test.lpr")) {
       throw "Invalid test name '$test'."
@@ -126,6 +125,19 @@ try {
     }
     if ($LASTEXITCODE -ne 0) {
       throw "Native $test test failed with exit code $LASTEXITCODE."
+    }
+  }
+  $tools = @()
+  if (Test-Path -LiteralPath 'tools/muse.atlas.lpr' -PathType Leaf) {
+    $tools += 'muse.atlas'
+  }
+  if ($CompileScaleProbes) {
+    $tools += 'muse.scale', 'muse.stage-scale', 'argo.scale'
+  }
+  foreach ($tool in $tools) {
+    & $fpc.Source @options "tools/$tool.lpr"
+    if ($LASTEXITCODE -ne 0) {
+      throw "Compilation of $tool failed."
     }
   }
 }
