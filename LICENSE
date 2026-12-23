@@ -1,0 +1,73 @@
+Muse Noncommercial Research and Use License 1.0
+SPDX identifier: LicenseRef-Muse-NC-1.0
+
+Copyright (c) 2026 mr-highball
+
+1. Scope and permission
+
+This license covers the Muse code, examples, tests, tools, interfaces
+and documentation supplied under it ("Muse"). Subject to the conditions
+below, mr-highball, the copyright holder and grantor, grants you a
+worldwide, royalty-free, nonexclusive license to run, study, copy,
+modify and distribute Muse in source or binary form for noncommercial
+purposes.
+
+2. Research and other noncommercial use
+
+Independent and academic research, teaching, peer review, reproducibility
+studies, personal experimentation and noncommercial creative projects are
+welcome. You may publish noncommercial research results, including in
+a journal that charges readers. A research grant or a researcher's salary
+alone does not make the research commercial.
+
+A noncommercial purpose is one that is not directed toward commercial
+advantage or monetary compensation. The purpose of the activity controls,
+regardless of the type of organization conducting it.
+
+3. Commercial exceptions
+
+Commercial use requires prior, express written permission from the Muse
+repository owner, mr-highball. This includes developing or operating a
+commercial product, providing a paid service, commissioned production,
+or using Muse to create outputs, models or other material for sale or
+other monetization. Contact the owner through
+https://github.com/mr-highball/muse and describe the proposed use. A request
+alone grants no permission. An exception applies only within the scope of
+the written grant.
+
+4. Attribution and sharing
+
+When you share copies or substantial parts of Muse, including modified
+versions or binaries, include this license, the copyright notices and
+NOTICE.md. Clearly identify your modifications. Preserve these conditions
+for the Muse portions. You may not grant broader rights to them.
+
+When you distribute Muse or publicly present work made using it, including
+publications, software, demonstrations and generated output, give the
+following credit in a reasonably visible place such as the credits,
+documentation, acknowledgments or accompanying description:
+
+    Muse by mr-highball — https://github.com/mr-highball/muse
+
+An equivalent citation including the project, author and link is sufficient.
+No endorsement is implied.
+
+5. Other rights
+
+This license does not claim ownership of your outputs, models, datasets,
+software or research results. The conditions above govern use of Muse.
+You remain responsible for permissions for any inputs or other material.
+Separately licensed components and previously granted licenses retain
+their own terms. See NOTICE.md. This license does not limit rights you
+have independently under applicable law.
+
+6. Termination and disclaimer
+
+The permissions under this license end if you breach its conditions.
+Compliant recipients retain their own rights.
+
+To the extent permitted by law, Muse is provided "as is", without
+warranties of any kind, including merchantability, fitness for a particular
+purpose and noninfringement. The authors and copyright holders are not
+liable for any claim, damages or other liability arising from Muse or
+its use, whether in contract, tort or otherwise.

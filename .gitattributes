@@ -1,0 +1,6 @@
+*.pas text eol=lf
+*.lpr text eol=lf
+*.inc text eol=lf
+*.ps1 text eol=lf
+*.md text eol=lf
+/LICENSE text eol=lf
