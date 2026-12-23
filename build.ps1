@@ -6,7 +6,8 @@ Commercial use requires written permission. See LICENSE and NOTICE.md.
 #>
 [CmdletBinding()]
 param(
-  [string] $Compiler = $(if ($env:FPC) { $env:FPC } else { 'fpc' })
+  [string] $Compiler = $(if ($env:FPC) { $env:FPC } else { 'fpc' }),
+  [string[]] $Tests = @('smoke', 'replay')
 )
 
 $ErrorActionPreference = 'Stop'
@@ -46,18 +47,35 @@ try {
   $bin = "$output/bin"
   New-Item -ItemType Directory -Force -Path $units, $bin | Out-Null
   $options = @(
-    '-B', '-Mdelphi', '-Sa', '-Cr', '-Co', '-Ci', '-gl',
+    '-Mdelphi', '-Sa', '-Cr', '-Co', '-Ci', '-gl',
     '-Fusrc', '-Fusrc/internal', '-Futests/fixtures', '-Fuvendor/wfc/src',
     "-FU$units", "-FE$bin"
   )
-  & $fpc.Source @options 'tests/muse.smoke.lpr'
-  if ($LASTEXITCODE -ne 0) {
-    throw "Native compilation failed with exit code $LASTEXITCODE."
-  }
   $suffix = if ($os -in 'win32', 'win64') { '.exe' } else { '' }
-  & "./$bin/muse.smoke$suffix"
-  if ($LASTEXITCODE -ne 0) {
-    throw "Native smoke test failed with exit code $LASTEXITCODE."
+  $rebuild = @('-B')
+  foreach ($test in $Tests) {
+    if ($test -notmatch '^[a-z]+$') {
+      throw "Invalid test name '$test'."
+    }
+    & $fpc.Source @options @rebuild "tests/muse.$test.lpr"
+    if ($LASTEXITCODE -ne 0) {
+      throw "Native compilation of $test failed with exit code $LASTEXITCODE."
+    }
+    $rebuild = @()
+    $executable = "./$bin/muse.$test$suffix"
+    if ($test -eq 'replay') {
+      & $executable emit "$output/replay.txt" > "$output/replay-run.txt"
+      if ($LASTEXITCODE -ne 0) {
+        throw "Failed to produce replay receipt."
+      }
+      & $executable verify "$output/replay.txt"
+    }
+    else {
+      & $executable
+    }
+    if ($LASTEXITCODE -ne 0) {
+      throw "Native $test test failed with exit code $LASTEXITCODE."
+    }
   }
 }
 finally {
