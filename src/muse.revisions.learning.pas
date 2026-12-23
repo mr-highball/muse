@@ -21,6 +21,7 @@ type
   private
     FLimits: TLearningLimits;
     FCacheIds: array of String;
+    FCacheDigests: array of String;
     FCacheResult: TLearningResult;
     FCacheValid: Boolean;
     function CachedPrefix(const ASources: TRevisionSources): Integer;
@@ -37,11 +38,12 @@ type
 implementation
 
 uses
+  argo.hash,
   Classes,
   SysUtils;
 
 const
-  MaximumCachedSelectionBytes = 8 * 1024 * 1024;
+  CMaximumCachedSelectionBytes = 8 * 1024 * 1024;
 
 constructor TLearningRevisionBuilder.Create(const ALimits: TLearningLimits);
 begin
@@ -72,6 +74,10 @@ begin
     begin
       Exit(0);
     end;
+    if FCacheDigests[LIndex] <> ArgoSha256(ASources[LIndex].Bytes) then
+    begin
+      Exit(0);
+    end;
   end;
   Result := Length(FCacheIds);
 end;
@@ -84,7 +90,9 @@ var
 begin
   FCacheValid := False;
   FCacheIds := nil;
-  if (AResult.PrunedEvidence <> 0) or (AResult.PrunedLinks <> 0) then
+  FCacheDigests := nil;
+  if AResult.Adaptive or (AResult.PrunedEvidence <> 0) or
+      (AResult.PrunedLinks <> 0) then
   begin
     Exit;
   end;
@@ -92,15 +100,17 @@ begin
   for LIndex := 0 to High(ASources) do
   begin
     Inc(LBytes, Length(ASources[LIndex].Bytes));
-    if LBytes > MaximumCachedSelectionBytes then
+    if LBytes > CMaximumCachedSelectionBytes then
     begin
       Exit;
     end;
   end;
   SetLength(FCacheIds, Length(ASources));
+  SetLength(FCacheDigests, Length(ASources));
   for LIndex := 0 to High(ASources) do
   begin
     FCacheIds[LIndex] := ASources[LIndex].ContentId;
+    FCacheDigests[LIndex] := ArgoSha256(ASources[LIndex].Bytes);
   end;
   FCacheResult := AResult;
   FCacheValid := True;

@@ -109,13 +109,25 @@ type
     Frame: Integer;
     Last: Integer;
     Width: Integer;
+    Remaining: Int64;
   end;
+  TFailedIsland = record
+    Id: Cardinal;
+    Status: TReadStatus;
+  end;
+  TLinkIndexEntry = record
+    Cue: RawByteString;
+    Index: Integer;
+  end;
+  TLinkIndex = array of TLinkIndexEntry;
 var
   LGraph: TActivation;
   LQueue: TReadEvents;
   LExpanded: TReadEvents;
   LSeen: TMuseSpans;
   LRaw: TMuseIslands;
+  LFailed: array of TFailedIsland;
+  LIndexes: array of TLinkIndex;
   LEventCount: Integer;
   LMaxWidth: Integer;
   LScanCap: Int64;
@@ -208,6 +220,7 @@ var
     const AFrames: TMuseSpans): Boolean;
   var
     LEvent: TReadEvent;
+    LDuplicate: Boolean;
     I: Integer;
   begin
     Result := False;
@@ -233,17 +246,30 @@ var
         Continue;
       end;
       Inc(ACursor.Width);
+      Dec(ACursor.Remaining);
       LEvent.Frame := ACursor.Frame;
       LEvent.Offset := ACursor.Last - ACursor.Width;
       LEvent.Span := Copy(AFrames[ACursor.Frame], LEvent.Offset + 1, ACursor.Width);
-      Result := True;
+      LDuplicate := False;
       for I := 0 to LGraph.Probes - 1 do
       begin
         if LSeen[I] = LEvent.Span then
         begin
-          Exit;
+          LDuplicate := True;
+          Break;
         end;
       end;
+      if LDuplicate then
+      begin
+        if ACursor.Remaining <= 0 then
+        begin
+          LogEvent(LEvent, raPruned);
+          ACursor.Frame := -1;
+          Exit(False);
+        end;
+        Continue;
+      end;
+      Result := True;
       if LGraph.Probes >= ALimits.Probes then
       begin
         LEvent.Span := '';
@@ -280,9 +306,7 @@ var
     LCursors: array[0..2] of TCursor;
     LPrompt: TMuseSpans;
     LWork: Boolean;
-    LRemaining: Int64;
     I: Integer;
-    LEvent: TReadEvent;
   begin
     SetLength(LPrompt, 1);
     LPrompt[0] := APrompt;
@@ -290,20 +314,74 @@ var
     begin
       LCursors[I] := Default(TCursor);
       LCursors[I].Last := -1;
+      LCursors[I].Remaining := Int64(ALimits.Probes) * LMaxWidth + LMaxWidth;
     end;
     LCursors[1].Frame := High(APartial);
     LCursors[2].Frame := High(AHistory);
-    LRemaining := Int64(ALimits.Probes) * 8 + 16;
     repeat
       LWork := NextMatch(LCursors[0], rcPrompt, LPrompt);
       LWork := NextMatch(LCursors[1], rcOutput, APartial) or LWork;
       LWork := NextMatch(LCursors[2], rcHistory, AHistory) or LWork;
-      Dec(LRemaining);
-    until not LWork or (LRemaining <= 0);
-    if LWork then
+    until not LWork;
+  end;
+
+  procedure SortLinkIndex(var AIndex: TLinkIndex;
+    const AFirst, ALast: Integer);
+  var
+    LLeft: Integer;
+    LPivot: TLinkIndexEntry;
+    LRight: Integer;
+    LSwap: TLinkIndexEntry;
+  begin
+    LLeft := AFirst;
+    LRight := ALast;
+    LPivot := AIndex[(AFirst + ALast) div 2];
+    repeat
+      while (AIndex[LLeft].Cue < LPivot.Cue) or
+          ((AIndex[LLeft].Cue = LPivot.Cue) and
+          (AIndex[LLeft].Index < LPivot.Index)) do
+      begin
+        Inc(LLeft);
+      end;
+      while (AIndex[LRight].Cue > LPivot.Cue) or
+          ((AIndex[LRight].Cue = LPivot.Cue) and
+          (AIndex[LRight].Index > LPivot.Index)) do
+      begin
+        Dec(LRight);
+      end;
+      if LLeft <= LRight then
+      begin
+        LSwap := AIndex[LLeft];
+        AIndex[LLeft] := AIndex[LRight];
+        AIndex[LRight] := LSwap;
+        Inc(LLeft);
+        Dec(LRight);
+      end;
+    until LLeft > LRight;
+    if AFirst < LRight then
     begin
-      LEvent := Default(TReadEvent);
-      LogEvent(LEvent, raPruned);
+      SortLinkIndex(AIndex, AFirst, LRight);
+    end;
+    if LLeft < ALast then
+    begin
+      SortLinkIndex(AIndex, LLeft, ALast);
+    end;
+  end;
+
+  procedure BuildLinkIndex(const AIsland: TMuseIsland;
+    out AIndex: TLinkIndex);
+  var
+    LIndex: Integer;
+  begin
+    SetLength(AIndex, Length(AIsland.Links));
+    for LIndex := 0 to High(AIsland.Links) do
+    begin
+      AIndex[LIndex].Cue := AIsland.Links[LIndex].Cue;
+      AIndex[LIndex].Index := LIndex;
+    end;
+    if Length(AIndex) > 1 then
+    begin
+      SortLinkIndex(AIndex, 0, High(AIndex));
     end;
   end;
 
@@ -319,6 +397,15 @@ var
       begin
         LogEvent(AEvent, raReused);
         Exit(I);
+      end;
+    end;
+    for I := 0 to High(LFailed) do
+    begin
+      if LFailed[I].Id = AEvent.Island then
+      begin
+        AEvent.Status := LFailed[I].Status;
+        LogEvent(AEvent, raUnavailable);
+        Exit(-1);
       end;
     end;
     if LGraph.Reads >= ALimits.Islands then
@@ -341,6 +428,9 @@ var
       AEvent.Status := AReader.ReadIsland(AEvent.Island, LIsland);
       if AEvent.Status <> rsReady then
       begin
+        SetLength(LFailed, Length(LFailed) + 1);
+        LFailed[High(LFailed)].Id := AEvent.Island;
+        LFailed[High(LFailed)].Status := AEvent.Status;
         LogEvent(AEvent, raUnavailable);
         Exit(-1);
       end;
@@ -355,6 +445,8 @@ var
     Result := Length(LRaw);
     SetLength(LRaw, Result + 1);
     LRaw[Result] := LIsland;
+    SetLength(LIndexes, Result + 1);
+    BuildLinkIndex(LIsland, LIndexes[Result]);
     SetLength(LGraph.Islands, Result + 1);
     LGraph.Islands[Result] := LIsland;
     LGraph.Islands[Result].Links := nil;
@@ -390,12 +482,32 @@ var
     LNext: TReadEvent;
     LLink: TIslandLink;
     LCount: Integer;
+    LFirst: Integer;
+    LLast: Integer;
+    LMiddle: Integer;
+    LPosition: Integer;
   begin
     LNext := Default(TReadEvent);
     LNext.Cause := rcBridge;
     LNext.Parent := AEvent.Island;
     LNext.Depth := AEvent.Depth + 1;
-    for LLink in LRaw[AIndex].Links do
+    LFirst := 0;
+    LLast := Length(LIndexes[AIndex]);
+    while LFirst < LLast do
+    begin
+      LMiddle := LFirst + (LLast - LFirst) div 2;
+      if LIndexes[AIndex][LMiddle].Cue < AEvent.Span then
+      begin
+        LFirst := LMiddle + 1;
+      end
+      else
+      begin
+        LLast := LMiddle;
+      end;
+    end;
+    LPosition := LFirst;
+    while (LPosition < Length(LIndexes[AIndex])) and
+        (LIndexes[AIndex][LPosition].Cue = AEvent.Span) do
     begin
       if LGraph.Scanned >= LScanCap then
       begin
@@ -403,10 +515,8 @@ var
         Exit;
       end;
       Inc(LGraph.Scanned);
-      if LLink.Cue <> AEvent.Span then
-      begin
-        Continue;
-      end;
+      LLink := LRaw[AIndex].Links[LIndexes[AIndex][LPosition].Index];
+      Inc(LPosition);
       LNext.Island := LLink.Target;
       LNext.Span := LLink.Value;
       LNext.Weight := AEvent.Weight * Strength(LLink);
@@ -458,6 +568,8 @@ begin
   LExpanded := nil;
   LSeen := nil;
   LRaw := nil;
+  LFailed := nil;
+  LIndexes := nil;
   MatchFrames;
   while Length(LQueue) > 0 do
   begin

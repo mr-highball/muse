@@ -46,12 +46,13 @@ implementation
 uses
   Classes,
   argo.hash,
-  argo.identifiers;
+  argo.identifiers,
+  muse.lifecycle.lock;
 
 constructor TFileRevisionSourceStore.Create(const ARoot: String);
 begin
   inherited Create;
-  FRoot := ExcludeTrailingPathDelimiter(ExpandFileName(ARoot));
+  FRoot := ExcludeTrailingPathDelimiter(NativePath(ARoot));
   if not ForceDirectories(FRoot) then
   begin
     raise EInOutError.Create('Cannot create revision source store');
@@ -76,6 +77,8 @@ var
   LPath: String;
   LStream: TFileStream;
   LTemporary: String;
+  LGuid: TGuid;
+  LToken: String;
 begin
   AContentId := Identity(ABytes);
   AError := '';
@@ -94,23 +97,48 @@ begin
     end;
     Exit;
   end;
-  LTemporary := LPath + '.pending';
+  CreateGUID(LGuid);
+  LToken := LowerCase(GUIDToString(LGuid));
+  LToken := StringReplace(LToken, '{', '', [rfReplaceAll]);
+  LToken := StringReplace(LToken, '}', '', [rfReplaceAll]);
+  LTemporary := LPath + '.pending-' + LToken;
   try
-    LStream := TFileStream.Create(LTemporary, fmCreate);
     try
-      if Length(ABytes) > 0 then
-      begin
-        LStream.WriteBuffer(ABytes[0], Length(ABytes));
+      LStream := TFileStream.Create(LTemporary, fmCreate);
+      try
+        if Length(ABytes) > 0 then
+        begin
+          LStream.WriteBuffer(ABytes[0], Length(ABytes));
+        end;
+        if not FileFlush(LStream.Handle) then
+        begin
+          raise EWriteError.Create('Cannot flush revision source content');
+        end;
+      finally
+        LStream.Free;
       end;
+      if not RenameFile(LTemporary, LPath) then
+      begin
+        if FileExists(LPath) and Read(AContentId, LExisting, AError) and
+            (Length(LExisting) = Length(ABytes)) and
+            ((Length(ABytes) = 0) or
+            CompareMem(@LExisting[0], @ABytes[0], Length(ABytes))) then
+        begin
+          Exit(True);
+        end;
+        if AError = '' then
+        begin
+          AError := 'Cannot publish revision source content';
+        end;
+        Exit(False);
+      end;
+      Result := True;
     finally
-      LStream.Free;
+      if FileExists(LTemporary) then
+      begin
+        SysUtils.DeleteFile(LTemporary);
+      end;
     end;
-    if not RenameFile(LTemporary, LPath) then
-    begin
-      AError := 'Cannot publish revision source content';
-      Exit(False);
-    end;
-    Result := True;
   except
     on LException: Exception do
     begin
@@ -199,12 +227,15 @@ begin
     if FindFirst(IncludeTrailingPathDelimiter(FRoot) + '*.source', faAnyFile,
         LSearch) = 0 then
     begin
-      repeat
-        LIndex := Length(AContentIds);
-        SetLength(AContentIds, LIndex + 1);
-        AContentIds[LIndex] := ChangeFileExt(LSearch.Name, '');
-      until FindNext(LSearch) <> 0;
-      FindClose(LSearch);
+      try
+        repeat
+          LIndex := Length(AContentIds);
+          SetLength(AContentIds, LIndex + 1);
+          AContentIds[LIndex] := ChangeFileExt(LSearch.Name, '');
+        until FindNext(LSearch) <> 0;
+      finally
+        FindClose(LSearch);
+      end;
     end;
     Result := True;
   except

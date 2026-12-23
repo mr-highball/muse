@@ -25,6 +25,7 @@ type
   TUnavailableReader = class(TMuseReader)
   private
     FInner: TMuseReader;
+    FReadAttempts: Integer;
     FUnavailable: Cardinal;
     FStatus: TReadStatus;
   public
@@ -35,6 +36,7 @@ type
     function MaxSpan: Integer; override;
     function FindSpan(const ASpan: RawByteString; out AId: Cardinal): TReadStatus; override;
     function ReadIsland(const AId: Cardinal; out AIsland: TMuseIsland): TReadStatus; override;
+    property ReadAttempts: Integer read FReadAttempts;
   end;
 
 function FileDigest(const APath: String): String;
@@ -74,9 +76,10 @@ end;
 
 function ArtifactsDigest(const ARoot: String): String;
 const
-  CRevisions: array[0..7] of String =
+  CRevisions: array[0..9] of String =
     ('small', 'large', 'huge', 'singletons', 'one', 'learned',
-    'learned-grouped', 'learned-flat');
+    'learned-grouped', 'learned-flat', 'locality-grouped',
+    'locality-singletons');
 var
   LBytes: TBytes;
   LItems: TStringList;
@@ -140,6 +143,7 @@ function TUnavailableReader.ReadIsland(const AId: Cardinal;
 begin
   if AId = FUnavailable then
   begin
+    Inc(FReadAttempts);
     AIsland := Default(TMuseIsland);
     Exit(FStatus);
   end;
@@ -209,9 +213,11 @@ begin
   AddSpan(Result[0], '0123456789abcdef');
   AddLink(Result[0], 2, 'crane', 'marsh', 'reeds', 9, 1);
   AddLink(Result[0], 3, 'crane', 'site', 'beam', 8, 2);
+  AddLink(Result[0], 3, 'crane', 'site', 'girder', 7, 2);
   AddSpan(Result[1], 'reeds');
   AddLink(Result[1], 5, 'reeds', 'water', 'heron', 7, 1);
   AddSpan(Result[2], 'beam');
+  AddSpan(Result[2], 'girder');
   AddSpan(Result[3], 'marsh');
   AddSpan(Result[4], 'heron');
   AddSpan(Result[5], 'loopa');
@@ -221,6 +227,9 @@ begin
   for LIndex := 0 to AExtras - 1 do
   begin
     AddSpan(Result[7 + LIndex], RawByteString(Format('unique%.3d', [LIndex])));
+    AddLink(Result[7 + LIndex], 8 + LIndex,
+      RawByteString(Format('unique%.3d', [LIndex])), '',
+      RawByteString(Format('unique%.3d', [LIndex])), 1, 0);
   end;
 end;
 
@@ -400,6 +409,11 @@ begin
       Check(LRank[LIndex].Winner = 0,
         'Topology changed the M06 winning alternative at ' +
         LRevisions[LIndex] + ': ' + IntToStr(LRank[LIndex].Winner));
+      if LIndex = 2 then
+      begin
+        Check(LActivation[LIndex].Scanned <= 8,
+          'One-island hub scanned links for unrelated cues');
+      end;
     end;
     for LIndex := 1 to High(LReaders) do
     begin
@@ -486,6 +500,81 @@ begin
   end;
 end;
 
+procedure CheckTightBudgetLocality(const ARoot: String);
+const
+  CValues: array[0..5] of String =
+    ('marsh crane>wings', 'marsh crane>wings', 'marsh crane>wings',
+    'site crane>beam', 'site crane>beam', 'site crane>beam');
+var
+  LActivation: TActivation;
+  LCandidates: TMuseSpans;
+  LEmpty: TMuseSpans;
+  LError: String;
+  LGrouped: TLearningResult;
+  LIndex: Integer;
+  LLimits: TLearningLimits;
+  LLookup: TLookupLimits;
+  LMask: TBridgeMask;
+  LRank: TRanking;
+  LReader: TArgoStore;
+  LSources: array[0..5] of TLearningSource;
+  LStreams: array[0..5] of TStringStream;
+begin
+  LEmpty := nil;
+  for LIndex := 0 to High(CValues) do
+  begin
+    LStreams[LIndex] := TStringStream.Create(CValues[LIndex]);
+  end;
+  try
+    for LIndex := 0 to High(LSources) do
+    begin
+      LSources[LIndex].ContentId := 'locality-' + IntToStr(LIndex);
+      LSources[LIndex].Stream := LStreams[LIndex];
+      LSources[LIndex].Selected := True;
+    end;
+    LLimits := DefaultLearningLimits;
+    LGrouped := LearnIslands(LSources, LLimits);
+  finally
+    for LIndex := 0 to High(LStreams) do
+    begin
+      LStreams[LIndex].Free;
+    end;
+  end;
+  Check(TArgoWriter.WriteModel(ARoot, 'routing', 'locality-grouped',
+    LGrouped.Islands, LError), 'Could not persist locality groups: ' + LError);
+  Check(TArgoWriter.WriteModel(ARoot, 'routing', 'locality-singletons',
+    FlattenModel(LGrouped.Islands), LError),
+    'Could not persist locality singletons: ' + LError);
+  SetLength(LCandidates, 2);
+  LCandidates[0] := 'wings';
+  LCandidates[1] := 'beam';
+  LLookup := DefaultLookupLimits;
+  LLookup.Islands := 64;
+  LMask := Default(TBridgeMask);
+  LReader := TArgoStore.Create(ARoot, 'locality-grouped', 64);
+  try
+    LActivation := Explore(LReader, 'marsh crane>', LEmpty, LEmpty,
+      LLookup, LMask);
+    LRank := RankCandidates(LActivation.Islands, 'marsh crane>', LEmpty,
+      LCandidates);
+    Check((LRank.Winner = 0) and (LActivation.Reads <= LLookup.Islands),
+      'Consolidated locality failed within the tight island budget');
+  finally
+    LReader.Free;
+  end;
+  LReader := TArgoStore.Create(ARoot, 'locality-singletons', 64);
+  try
+    LActivation := Explore(LReader, 'marsh crane>', LEmpty, LEmpty,
+      LLookup, LMask);
+    LRank := RankCandidates(LActivation.Islands, 'marsh crane>', LEmpty,
+      LCandidates);
+    Check(LActivation.Limited and (LRank.Winner < 0),
+      'Singleton topology unexpectedly fit the same tight island budget');
+  finally
+    LReader.Free;
+  end;
+end;
+
 procedure WriteModels(const ARoot: String);
 var
   LError: String;
@@ -507,7 +596,7 @@ begin
   LSingletons := AllSingletonsModel(0);
   Check(TArgoWriter.WriteModel(ARoot, 'routing', 'singletons',
     LSingletons, LError), 'Could not write singleton routing model: ' + LError);
-  LOne := AllInOneModel(0);
+  LOne := AllInOneModel(160);
   Check(TArgoWriter.WriteModel(ARoot, 'routing', 'one', LOne, LError),
     'Could not write one-island routing model: ' + LError);
 end;
@@ -614,6 +703,16 @@ begin
     LMarsh := Explore(LReader, LLongPrompt, LHistory, LEmpty, LLimits, LMask);
     Check(HasIsland(LMarsh, 2) and not LMarsh.Limited,
       'Long prompt starved independent history evidence');
+    LLongPrompt := 'marsh crane' + RawByteString(StringOfChar('a', 530));
+    LMarsh := Explore(LReader, LLongPrompt, LEmpty, LEmpty, LLimits, LMask);
+    Check(HasIsland(LMarsh, 2) and not LMarsh.Limited,
+      'Repetitive prompt exhausted lookup before distinct cues');
+    SetLength(LHistory, 2);
+    LHistory[0] := 'marsh';
+    LHistory[1] := RawByteString(StringOfChar('a', 530));
+    LMarsh := Explore(LReader, 'crane', LHistory, LEmpty, LLimits, LMask);
+    Check(HasIsland(LMarsh, 2) and not LMarsh.Limited,
+      'Repetitive recent history starved an earlier distinct frame');
 
     LMask.FromId := 1;
     LMask.ToId := 2;
@@ -639,6 +738,8 @@ begin
         LEmpty, LLimits, LMask);
       Check(LFailed.Unavailable and HasEvent(LFailed, raUnavailable, 3),
         'Unavailable island was not distinguished from missing evidence');
+      Check(LFailing.ReadAttempts = 1,
+        'Unavailable island was read repeatedly for queued spans');
     finally
       LFailing.Free;
     end;
@@ -776,6 +877,7 @@ begin
   WriteModels(LRoot);
   CheckLearnedStorage(LRoot);
   CheckLearnedGrouping(LRoot);
+  CheckTightBudgetLocality(LRoot);
   LHashBefore := ArtifactsDigest(LRoot);
   CheckTopologyInvariance(LRoot);
   CheckRouting(LRoot);

@@ -29,7 +29,11 @@ version and every effective limit. A retry must match all durable inputs.
 Receipts persist source, observation, island, link, pruning and dropped-
 provenance counts, so restart-safe retries report the original build facts.
 This store is the boundary where a deployment can substitute encrypted or
-remote source storage.
+remote source storage. Raw payloads are rebuild material, not part of revision
+availability: publish, rollback, listing, retention and collection read only
+stage metadata plus immutable Argo artifacts. `Selection` and a new incremental
+build still report a useful error if required source content was purged or
+damaged.
 
 `smIncremental` begins with the base revision's selection and adds contributions.
 `smRebuild` uses only the supplied complete selection and always submits it in
@@ -38,7 +42,10 @@ selection whose source bytes total at most 8 MiB. An incremental extension can
 merge those sufficient statistics with its suffix. If either side was pruned
 or the merge would exceed a corpus-global evidence/link limit, it falls back to
 one whole-selection learner call. Thus bounded builds report deterministic
-global pruning without an unbounded in-memory cache.
+global pruning without an unbounded in-memory cache. Cache keys verify source
+byte digests as well as caller content IDs, and adaptive results are never
+cached as exact sufficient statistics. The worker count affects performance
+only and is intentionally absent from the semantic builder fingerprint.
 
 An optional build control reports preparation and learning progress and can
 request cancellation. Cancellation before the Argo write creates no revision.
@@ -54,7 +61,12 @@ there is no stale lock directory to repair. Atomic `MoveFileEx`/`rename`
 replacement leaves the prior default or reference file intact if replacement
 fails. Publish reopens stage metadata and fully validates the Argo candidate
 while holding the lease, then performs compare-and-swap against the caller's
-expected default.
+expected default. Rollback uses the same switch but records a distinct
+`rollback` audit operation. Temporary metadata and source files use unique
+names, are flushed before atomic publication and are removed after failures.
+Windows filesystem calls use extended-length native paths, so canonical
+128-character model and revision IDs remain usable beneath realistic service
+roots.
 
 Argo readers acquire a revision pin before reading the manifest and retain it
 for their lifetime. Local collection takes the lifecycle lease and then Argo's
@@ -66,7 +78,9 @@ and its immutable objects until release. An abandoned pin requires
 The manager exposes revision, retention and audit enumeration. Audit entries
 record actor, operation, source revision, target revision and outcome. The
 rough-draft audit is an append-by-atomic-replacement text log, not yet a
-tamper-evident security journal.
+tamper-evident security journal. Audit append is best effort after a durable
+operation; an audit I/O failure never changes a successful commit into a
+reported failure.
 
 Collection removes unreferenced revision manifests and stage files, asks Argo
 to sweep unreachable immutable objects, then removes source payloads not named

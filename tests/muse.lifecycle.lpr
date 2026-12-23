@@ -13,6 +13,7 @@ uses
   Classes,
   Process,
   SysUtils,
+  argo.hash,
   argo.store,
   muse.learning,
   muse.evaluation,
@@ -174,6 +175,60 @@ begin
     'P-L4 source multiset order changed exact model ranking');
 end;
 
+procedure CheckBuilderCacheControls;
+var
+  LBuilder: TLearningRevisionBuilder;
+  LIslands: TMuseIslands;
+  LError: String;
+  LFirstLimits: TLearningLimits;
+  LFirstFingerprint: String;
+  LSecondBuilder: TLearningRevisionBuilder;
+  LAdaptiveBuilder: TLearningRevisionBuilder;
+  LSecondLimits: TLearningLimits;
+  LSources: TRevisionSources;
+  LStats: TRevisionBuildStats;
+begin
+  LFirstLimits := DefaultLearningLimits;
+  LFirstLimits.Workers := 1;
+  LSecondLimits := LFirstLimits;
+  LSecondLimits.Workers := 2;
+  LBuilder := TLearningRevisionBuilder.Create(LFirstLimits);
+  LSecondBuilder := TLearningRevisionBuilder.Create(LSecondLimits);
+  LSecondLimits.MaxEvidence := 8;
+  LSecondLimits.MaxLinks := 8;
+  LAdaptiveBuilder := TLearningRevisionBuilder.Create(LSecondLimits);
+  try
+    LFirstFingerprint := LBuilder.Fingerprint;
+    Check(LSecondBuilder.Fingerprint = LFirstFingerprint,
+      'Performance-only worker count changed the semantic fingerprint');
+    SetLength(LSources, 1);
+    LSources[0] := Source('cache-source', 'AAAA');
+    LSources[0].ContentId := 'caller-content-id';
+    Check(LBuilder.Build(LSources, smRebuild, nil, LIslands, LStats, LError),
+      'Could not prepare cache identity control: ' + LError);
+    LSources[0].Bytes := RawBytes('BBBB');
+    Check(LBuilder.Build(LSources, smIncremental, nil, LIslands, LStats,
+      LError), 'Could not run cache identity control: ' + LError);
+    Check(LStats.ReusedSourceCount = 0,
+      'Builder cache trusted caller ContentId over changed bytes');
+    SetLength(LSources, 1);
+    LSources[0] := Source('adaptive-source',
+      RawByteString(StringOfChar('a', 2200) + StringOfChar('b', 200)));
+    Check(LAdaptiveBuilder.Build(LSources, smRebuild, nil, LIslands, LStats,
+      LError), 'Could not prepare adaptive cache control: ' + LError);
+    SetLength(LSources, 2);
+    LSources[1] := Source('adaptive-suffix', 'suffix');
+    Check(LAdaptiveBuilder.Build(LSources, smIncremental, nil, LIslands,
+      LStats, LError), 'Could not run adaptive cache control: ' + LError);
+    Check(LStats.ReusedSourceCount = 0,
+      'Adaptive learning result was reused as exact sufficient statistics');
+  finally
+    LAdaptiveBuilder.Free;
+    LSecondBuilder.Free;
+    LBuilder.Free;
+  end;
+end;
+
 function ModelRoot(const ARoot, AModelId: String): String;
 begin
   Result := IncludeTrailingPathDelimiter(ARoot) + 'models' + PathDelim + AModelId;
@@ -189,6 +244,25 @@ function ManifestPath(const ARoot, AModelId, ARevisionId: String): String;
 begin
   Result := IncludeTrailingPathDelimiter(ModelRoot(ARoot, AModelId)) +
     'revisions' + PathDelim + ARevisionId + PathDelim + 'manifest.argo';
+end;
+
+function SourceFilePath(const ARoot, AModelId, AContentId: String): String;
+begin
+  Result := NativePath(IncludeTrailingPathDelimiter(ModelRoot(ARoot, AModelId)) +
+    'lifecycle' + PathDelim + 'sources' + PathDelim + AContentId + '.source');
+end;
+
+procedure ReplaceWithDamage(const APath: String);
+var
+  LStream: TFileStream;
+begin
+  LStream := TFileStream.Create(APath, fmCreate);
+  try
+    LStream.WriteByte($a5);
+    Check(FileFlush(LStream.Handle), 'Could not flush damaged source fixture');
+  finally
+    LStream.Free;
+  end;
 end;
 
 procedure CorruptFirstByte(const APath: String);
@@ -450,6 +524,8 @@ var
   LSecondResult: String;
   LFirstText: String;
   LSecondText: String;
+  LDeletedSourcePath: String;
+  LDamagedSourcePath: String;
   LIndex: Integer;
   LControlObject: TTestBuildControl;
   LControl: IRevisionBuildControl;
@@ -535,6 +611,10 @@ begin
     Check(not LManager.Stage(Request('unsafe.id', 'v1', 'v1', smIncremental),
       [], LRetry) and (LRetry.Status = ssInvalid),
       'non-canonical revision identifier was accepted');
+    Check(not LManager.Retain('unsafe.id', rkBranch, 'owner', LError) and
+      (LError <> ''), 'invalid retain identifier raised or lacked an error');
+    Check(not LManager.Release('v1', rkBranch, 'unsafe.owner', LError) and
+      (LError <> ''), 'invalid release identifier raised or lacked an error');
 
     LControlObject := TTestBuildControl.Create;
     LControl := LControlObject;
@@ -663,6 +743,61 @@ begin
     Check(TArgoWriter.RevisionExists(LManager.ModelRoot, 'v1'),
       'collection removed the published default');
 
+    Check(LManager.Selection('v1', LSelection, LError),
+      'Could not capture source identities for loss fixture: ' + LError);
+    Check(Length(LSelection) = 2, 'Source loss fixture selection changed');
+    LDeletedSourcePath := SourceFilePath(ARoot, 'muse-test',
+      LSelection[0].ContentId);
+    LDamagedSourcePath := SourceFilePath(ARoot, 'muse-test',
+      LSelection[1].ContentId);
+    SetLength(LSources, 1);
+    LSources[0] := Source('raw-v2-source', 'raw source decoupling');
+    Check(LManager.Stage(Request('raw-v2', 'v1', 'v1', smIncremental),
+      LSources, LReceipt), 'Could not stage raw-v2: ' + LReceipt.Message);
+    Check(LManager.Publish('raw-v2', 'v1', LPublication, 'tester'),
+      'Could not publish raw-v2');
+    LSources[0] := Source('child-source', 'base collected retry');
+    Check(LManager.Stage(Request('orphan-child', 'raw-v2', 'raw-v2',
+      smIncremental), LSources, LReceipt),
+      'Could not stage child retry fixture: ' + LReceipt.Message);
+    Check(LManager.Retain('orphan-child', rkLearningJob, 'retry-owner', LError),
+      LError);
+    Check(SysUtils.DeleteFile(LDeletedSourcePath),
+      'Could not delete raw source fixture');
+    ReplaceWithDamage(LDamagedSourcePath);
+    Check(not LManager.Selection('v1', LSelection, LError) and
+      (LError <> ''), 'Damaged raw source did not produce a selection error');
+    LReader := TArgoStore.Create(LManager.ModelRoot, 'v1', 2);
+    try
+      Check(LReader.FullValidation(LError) = rsReady,
+        'Raw source damage affected immutable Argo validation: ' + LError);
+    finally
+      LReader.Free;
+    end;
+    Check(LManager.Rollback('v1', 'raw-v2', LPublication, 'tester'),
+      'Raw source loss blocked rollback: ' + LPublication.Message);
+    Check(LManager.Publish('v1', 'v1', LPublication, 'tester') and
+      (LPublication.Status = psAlreadyPublished),
+      'Raw source loss blocked idempotent publish: ' + LPublication.Message);
+    Check(LManager.ListAudit(LAudit, LError) and (Length(LAudit) > 0) and
+      (LAudit[High(LAudit)].Operation = 'rollback') and
+      (LAudit[High(LAudit)].Outcome = 'rolled-back'),
+      'Rollback audit did not distinguish the operation');
+    Check(LManager.ListRevisions(LInfos, LError),
+      'Raw source loss blocked revision listing: ' + LError);
+    Check(LManager.Collect(LCollection, LError),
+      'Raw source loss blocked collection: ' + LError);
+    Check(not TArgoWriter.RevisionExists(LManager.ModelRoot, 'raw-v2'),
+      'Collection retained an unreferenced base revision');
+    Check(LManager.Stage(Request('orphan-child', 'raw-v2', 'v1',
+      smIncremental), LSources, LRetry) and
+      (LRetry.Status = ssAlreadyStaged),
+      'Idempotent retry required its collected base sources: ' + LRetry.Message);
+    Check(LManager.Release('orphan-child', rkLearningJob, 'retry-owner',
+      LError), LError);
+    Check(LManager.Collect(LCollection, LError),
+      'Post-retry collection failed: ' + LError);
+
     LOtherBuilder := NewBuilder(True);
     LOtherManager := TRevisionManager.Create(ARoot, 'pruned-model',
       LOtherBuilder, LArtifacts);
@@ -716,6 +851,45 @@ begin
   end;
 end;
 
+procedure CheckLongPaths(const ARoot: String);
+var
+  LArtifacts: TArgoRevisionArtifacts;
+  LBuilder: TLearningRevisionBuilder;
+  LInfos: TRevisionInfos;
+  LManager: TRevisionManager;
+  LModelId: String;
+  LPublication: TPublicationReceipt;
+  LReceipt: TStageReceipt;
+  LRequest: TStageRequest;
+  LRevisionId: String;
+  LSources: TRevisionSources;
+  LError: String;
+begin
+  Check(not DirectoryExists(ARoot), 'Long-path state directory must be fresh');
+  LModelId := 'm' + StringOfChar('a', 127);
+  LRevisionId := 'r' + StringOfChar('b', 127);
+  LBuilder := NewBuilder;
+  LArtifacts := TArgoRevisionArtifacts.Create;
+  LManager := TRevisionManager.Create(ARoot, LModelId, LBuilder, LArtifacts);
+  try
+    SetLength(LSources, 1);
+    LSources[0] := Source('long-path-source', 'long path payload');
+    LRequest := Request(LRevisionId, '', '', smRebuild);
+    LRequest.ModelId := LModelId;
+    Check(LManager.Stage(LRequest, LSources, LReceipt),
+      'Maximum identifier stage failed: ' + LReceipt.Message);
+    Check(LManager.Publish(LRevisionId, '', LPublication, 'tester'),
+      'Maximum identifier publish failed: ' + LPublication.Message);
+    Check(LManager.ListRevisions(LInfos, LError) and
+      (Length(LInfos) = 1) and (LInfos[0].RevisionId = LRevisionId),
+      'Maximum identifier listing failed: ' + LError);
+  finally
+    LManager.Free;
+    LArtifacts.Free;
+    LBuilder.Free;
+  end;
+end;
+
 begin
   if (ParamCount > 0) and (ParamStr(1) = '--hold-lock') then
   begin
@@ -736,7 +910,9 @@ begin
   end;
   Check(ParamCount = 1, 'Usage: muse.lifecycle <fresh-state-directory>');
   CheckRankingRegressions;
+  CheckBuilderCacheControls;
   CheckConsolidatedRevision(ParamStr(1) + '-groups');
   RunLifecycle(ParamStr(1));
+  CheckLongPaths(ParamStr(1) + '-long');
   WriteLn('PASS Muse revision lifecycle');
 end.
