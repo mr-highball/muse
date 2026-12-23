@@ -108,11 +108,13 @@ end;
 
 function TShortReadStream.Seek(const AOffset: Int64; AOrigin: TSeekOrigin): Int64;
 begin
+  Result := -1;
   raise EStreamError.Create('Test stream cannot seek');
 end;
 
 function TShortReadStream.Write(const ABuffer; ACount: Integer): Integer;
 begin
+  Result := 0;
   raise EWriteError.Create('Test stream is read-only');
 end;
 

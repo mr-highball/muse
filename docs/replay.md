@@ -1,7 +1,7 @@
 # Local byte prediction
 
 Run `./build.ps1 -Tests replay`. The first process writes `replay.txt` under
-the target build directory and records elapsed milliseconds in `replay-run.txt`.
+the unique target check directory and prints its timing on stdout.
 The next process repeats the experiment and compares the deterministic receipt.
 The digests are short non-security fingerprints for fixture replay.
 
@@ -42,16 +42,29 @@ failure until a learned multi-cue representation solves it.
 ## Matched benchmark
 
 `muse.benchmark` evaluates the same training streams, visible prefixes and
-expected bytes through M03 sampling, M03 maximum-likelihood output, M06
-fixed-candidate ranking and M09 generation. It writes each learned model to a
+expected bytes through M03 sampling, M03 maximum-likelihood output, M06 open
+next-byte prediction, M06 closed two-candidate complete ranking and M09
+generation. It writes each learned model to a
 separate Argo revision and reports completion reasons instead of treating a
 limited result as complete.
 
-M03 ties mean two or more bytes share maximum observed support. M06 ties mean
-the two fixed candidates have equal scores, including equal zero scores that
-are also counted as missing. M09 exposes no per-alternative score list, so its
-tie count uses reported local uncertainty equal to `0.5`; missing and partial
-counts remain separate.
+M03 ties mean two or more bytes share maximum observed support. M06 open ties
+mean two or more one-byte predictions share the greatest probability; missing
+means no one-byte prediction was returned, and uncertainty is one minus that
+greatest probability (or one when missing). M06 closed ties mean the two fixed
+candidates have equal supported scores. Equal zero scores are reported only as
+missing, not as ties. M09 exposes no per-alternative score list, so the report
+does not claim a tie count. It separately counts results whose reported
+uncertainty is one half, plus missing and partial results.
+
+On the five controlled fixtures, M03 sampled **2/5** correctly and its
+maximum-likelihood byte matched **1/5**; it had 0 missing predictions, 5 ties
+and mean uncertainty `0.585714`. M06 open next-byte prediction included the
+expected byte among the maximum-probability answers in **5/5**, with 0 missing,
+1 tie and mean uncertainty `0.100000`. The separate closed two-candidate
+complete ranking matched **4/5**, with 0 missing, 1 supported tie and mean
+uncertainty `0.100000`. M09 generation matched **5/5** first bytes, with 0
+missing, 0 partial, 1 half-uncertainty result and mean uncertainty `0.100000`.
 
 An optional second argument reads enwik8 outside source control. It learns one
 model from bytes `[0, 1024)`, then predicts 32 deterministic, evenly spaced
@@ -62,15 +75,22 @@ never overlap. The model is learned and staged once. This is a predictive
 smoke case, not a scaling result.
 
 ```powershell
-muse.benchmark.exe build/benchmark E:\muse-data\enwik8\enwik8
+./build/native/3.3.1/i386-win32/bin/muse.benchmark.exe build/bench-$PID E:\muse-data\enwik8\enwik8
 ```
 
-On the first 32-sample checked run, M03 sampling and maximum likelihood each
-matched 4 of 32 with 3 ties and mean uncertainty `0.293070`. M06 had no
-supported candidate in all 32 cases. M09 matched 5 of 32 first bytes, returned
-no missing answer, marked 25 answers partial, counted 6 local ties and reported
-mean uncertainty `0.284330`. The preserved first sample expected `64`. M03
-returned `63`, M06 had no candidate and M09 began with `61`. These negative
-results establish a repeatable corpus comparison without claiming useful
-Wikipedia prediction. On the checked i386-win32 machine, the optional run took
-roughly two minutes; it stays outside the ordinary test gate.
+On the checked 32-sample run, M03 sampling and maximum likelihood each matched
+**4/32**, with 0 missing, 3 ties and mean uncertainty `0.293070`. M06 open
+next-byte prediction included the expected byte among the maximum-probability
+answers in **5/32**, with 0 missing, 1 tie and mean uncertainty `0.069771`.
+The closed two-candidate complete ranking matched **0/32**, with all 32
+reported missing, 0 supported ties and mean uncertainty `1.000000`. M09
+generation matched **5/32** first bytes, with 0 missing, 25 partial, 6
+half-uncertainty results and mean uncertainty `0.284330`. The preserved first
+sample expected `64`; M03 returned `63`, M06 open gave best probability
+`0.777778` to another byte, M06 closed was missing and M09 began with `61`.
+
+The report labels open next-byte and closed complete ranking separately so a
+closed alternative chosen by the harness cannot be mistaken for open
+predictive accuracy. These are predictive smoke results, not claims of useful
+Wikipedia prediction. On the checked i386-win32 machine, the optional run
+takes several minutes and stays outside the ordinary test gate.

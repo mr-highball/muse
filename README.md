@@ -7,15 +7,15 @@ native draft through M12. The browser service and Nyx harness are future work.
 ## Where to start a review
 
 [The pipeline test](tests/muse.pipeline.lpr) is the shortest end-to-end example.
-It learns from four independent streams, writes an Argo revision and saves
-two reply graphs. A second process opens the manifest, reads a linked pair of
-islands and continues the same prompt on each branch. The expected replies
-are one byte each, `00` and `FF`. The process that answers has no training input.
+It saves a shared parent, forks the conversation with two prompts and stages
+two Argo revisions with different learned memberships. After restart, the
+same follow-up returns `00` on one branch and `FF` on the other. The second
+process has no training input.
 
 | Stage | Implementation and review notes | Test selection |
 | --- | --- | --- |
-| M01–02 | [Path and byte boundary](src/muse.core.pas) | `smoke` |
-| M03 | [Held-out local WFC comparison](docs/replay.md) | `replay` |
+| M01–02 | [Path and byte boundary](src/muse.core.pas) | `boundary,smoke` |
+| M03 | [Held-out local WFC comparison](docs/replay.md) | `replay,benchmark` |
 | M04–06 | [Source evidence, discovery and learned scores](docs/learning.md) | `evidence,ranking` |
 | M07 | [Versioned Argo manifests and cache](docs/argo.md) | `argo` |
 | M08 | [Adaptive graph retrieval](docs/lookup.md) | `routing` |
@@ -24,15 +24,18 @@ are one byte each, `00` and `FF`. The process that answers has no training input
 | M11 | [Incremental learning, publication and retention](docs/revisions.md) | `lifecycle` |
 | M12 | [Authenticated peer transport](docs/remote.md) | `remote` |
 
-The learning fixtures are small controlled experiments. Learning buffers
-source bytes and preserves evidence for audit. Disk-first access applies to
-a staged model during inference. The tests do not establish large-corpus
-throughput, general question answering or deployment readiness.
+The learner streams independent byte sources with bounded evidence tables.
+Explicit learning can consolidate or split islands as relationships change.
+A revision retains every surviving constraint and remaps the target IDs.
+Argo loads the active islands on demand. The revision manager also holds
+source payloads during staging. Its memory cost differs from direct learning.
+Review [limits and controls](docs/learning.md) before interpreting results.
+General question answering and distributed deployment remain unproven.
 
 ## Build and run the native checks
 
 Use Git, PowerShell and an installed Free Pascal compiler with its standard units.
-The initial verified target is FPC 3.3.1 on Windows, targeting i386-win32.
+The development targets are FPC 3.3.1 on Windows, i386-win32 and x86_64-win64.
 From the repository root on a fresh checkout, run
 
 ```powershell
@@ -44,11 +47,14 @@ The script resolves `fpc` from PATH. Set `FPC` or supply `-Compiler` to select
 another executable. The explicit parameter takes precedence. In a Git checkout
 the build checks the WFC revision against the repository's gitlink.
 
-The default build runs all eleven native test programs with assertions, range,
-overflow and I/O checks. Run a subset during iteration from PowerShell.
+The default build runs all thirteen native test programs with assertions, range,
+overflow and I/O checks. Use `-Rebuild` to recompile every program and its
+units from source. `-Win64` requires an installed Windows x64 FPC target.
+Run a subset during iteration from PowerShell.
 
 ```powershell
-./build.ps1 -Tests smoke,replay
+./build.ps1 -Rebuild -Win64
+./build.ps1 -Tests boundary,smoke,replay,benchmark
 ./build.ps1 -Tests sessions,pipeline
 ./build.ps1 -Tests remote
 ```
@@ -57,11 +63,12 @@ The remote check starts and stops a loopback Argo peer on this machine.
 The native build needs the FPC units for hashing, file access and HTTP.
 A failed compile or test stops the command. Generated units, executables
 and replay receipts go under `build/native/<compiler-version>/<cpu>-<os>/`.
-Test stores and snapshots stay under `build/`. No external corpus is needed.
+Each run has its own `checks/<id>/` subdirectory. No external corpus is needed.
 
 ## Native interface
 
-For prediction, pass a revision-pinned [reader](src/muse.model.pas) to
+The future service contract uses `muse.model`, `muse.generation` and
+`muse.context`. For prediction, pass a revision-pinned [reader](src/muse.model.pas) to
 [Generate](src/muse.generation.pas), [StartContext](src/muse.context.pas) or
 [ContinueContext](src/muse.context.pas). Use `DefaultGenerationOptions` to set
 the initial work limits. The byte strings in those APIs are length-delimited
@@ -69,7 +76,9 @@ the initial work limits. The byte strings in those APIs are length-delimited
 can still have useful bytes. Only explicit learning creates model evidence.
 
 The [muse.core](src/muse.core.pas) probes below check byte handling and solver
-wiring independently of inference. Public types are independent of WFC.
+wiring independently of inference. The probe's search-limit status is a
+defensive mapping. Its fully constrained fixtures do not force that branch.
+Public types are independent of WFC.
 
 ### Round-trip an ordered set of byte streams
 
@@ -106,7 +115,8 @@ end;
 - This in-memory probe accepts up to 64 sources and 4,096 bytes **in total**.
   `Limits.MaxOutputBytes` can lower the cap. Zero uses the full cap.
   `Limits.MaxBacktracks` applies per sample and defaults to zero. Both limits
-  must be nonnegative. Streams stay advanced on failure. `msByteLimit` consumes
+  must be nonnegative. Requests above the cap fail before reading.
+  Streams stay advanced on failure. `msByteLimit` consumes
   one extra byte to detect overflow, so reset or replace streams before retrying.
 - A diverse input can hit the pinned WFC limit of 1,024 distinct states before
   the byte cap. This returns `msModelRejected`. All probe failures leave both

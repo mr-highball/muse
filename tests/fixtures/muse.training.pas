@@ -14,7 +14,8 @@ interface
 uses
   muse.model;
 
-function Train(const AExamples: array of RawByteString; const ASpan, ADistance: Integer): TMuseIslands;
+function Train(const AExamples: array of RawByteString;
+  const ASpan, ADistance: Integer): TMuseIslands;
 
 implementation
 
@@ -23,7 +24,8 @@ uses
   SysUtils,
   muse.learning;
 
-function Train(const AExamples: array of RawByteString; const ASpan, ADistance: Integer): TMuseIslands;
+function Train(const AExamples: array of RawByteString;
+  const ASpan, ADistance: Integer): TMuseIslands;
 var
   LSources: array of TLearningSource;
   LIndex: Integer;

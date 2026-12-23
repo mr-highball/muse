@@ -7,8 +7,10 @@ Commercial use requires written permission. See LICENSE and NOTICE.md.
 [CmdletBinding()]
 param(
   [string] $Compiler = $(if ($env:FPC) { $env:FPC } else { 'fpc' }),
+  [switch] $Rebuild,
+  [switch] $Win64,
   [string[]] $Tests = @(
-    'smoke', 'replay', 'evidence', 'ranking', 'argo', 'routing', 'collapse',
+    'boundary', 'smoke', 'replay', 'benchmark', 'evidence', 'ranking', 'argo', 'routing', 'collapse',
     'sessions', 'pipeline', 'lifecycle', 'remote'
   )
 )
@@ -20,8 +22,13 @@ if (-not $fpc) {
   throw "Free Pascal compiler '$Compiler' was not found. Set FPC or pass -Compiler <path>."
 }
 
+$target = @()
+if ($Win64) {
+  $target = @('-Px86_64', '-Twin64')
+}
+
 function Get-MuseCompilerInfo([string] $Option) {
-  $value = & $fpc.Source $Option
+  $value = & $fpc.Source @target $Option
   if ($LASTEXITCODE -ne 0 -or -not $value) {
     throw "Compiler probe $Option failed with exit code $LASTEXITCODE."
   }
@@ -34,8 +41,8 @@ try {
     throw 'Missing WFC source. Run git submodule update --init --recursive -- vendor/wfc'
   }
   if (Test-Path -LiteralPath '.git') {
-    $pin = git submodule status -- vendor/wfc
-    if ($LASTEXITCODE -ne 0 -or -not $pin -or $pin[0] -ne ' ') {
+    $pin = @(git submodule status -- vendor/wfc)
+    if ($LASTEXITCODE -ne 0 -or $pin.Count -ne 1 -or -not $pin[0].StartsWith(' ')) {
       throw 'Check vendor/wfc against the pinned gitlink using git submodule status -- vendor/wfc'
     }
     Write-Host "WFC$pin"
@@ -49,32 +56,39 @@ try {
   $units = "$output/units"
   $bin = "$output/bin"
   New-Item -ItemType Directory -Force -Path $units, $bin | Out-Null
-  $options = @(
+  $options = $target + @(
     '-Mdelphi', '-Sa', '-Cr', '-Co', '-Ci', '-gl',
     '-Fusrc', '-Fusrc/internal', '-Futests/fixtures', '-Fuvendor/wfc/src',
     "-FU$units", "-FE$bin"
   )
   $suffix = if ($os -in 'win32', 'win64') { '.exe' } else { '' }
-  $rebuild = @('-B')
-  $run = "$output/checks/$([guid]::NewGuid().ToString('N'))"
-  New-Item -ItemType Directory -Force -Path $run | Out-Null
+  if ($Rebuild) {
+    $options += '-B'
+  }
+  $run = "$output/checks/$([guid]::NewGuid().ToString('N').Substring(0,12))"
+  New-Item -ItemType Directory -Path $run | Out-Null
   foreach ($test in $Tests) {
-    if ($test -notmatch '^[a-z]+$') {
+    if ($test -cnotmatch '^[a-z]+$' -or -not (Test-Path -LiteralPath "tests/muse.$test.lpr")) {
       throw "Invalid test name '$test'."
     }
-    & $fpc.Source @options @rebuild "tests/muse.$test.lpr"
+  }
+  Write-Host "Checks $run"
+  foreach ($test in $Tests) {
+    & $fpc.Source @options "tests/muse.$test.lpr"
     if ($LASTEXITCODE -ne 0) {
       throw "Native compilation of $test failed with exit code $LASTEXITCODE."
     }
-    $rebuild = @()
     $executable = "./$bin/muse.$test$suffix"
     switch ($test) {
       'replay' {
-        & $executable emit "$output/replay.txt" > "$output/replay-run.txt"
+        & $executable emit "$run/replay.txt"
         if ($LASTEXITCODE -ne 0) {
           throw "Failed to produce replay receipt."
         }
-        & $executable verify "$output/replay.txt"
+        & $executable verify "$run/replay.txt"
+      }
+      { $_ -in 'argo', 'routing', 'collapse', 'benchmark' } {
+        & $executable "$run/$test"
       }
       'sessions' {
         & $executable
@@ -98,9 +112,11 @@ try {
         & $executable "$run/revisions"
       }
       'remote' {
-        & $fpc.Source @options 'tools/argo.peer.lpr'
-        if ($LASTEXITCODE -ne 0) {
-          throw "Peer compilation failed."
+        foreach ($tool in 'argo.peer', 'argo.export-peer') {
+          & $fpc.Source @options "tools/$tool.lpr"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Compilation of $tool failed."
+          }
         }
         & $executable "$run/remote" "./$bin/argo.peer$suffix"
       }
