@@ -16,7 +16,7 @@ uses
   muse.model;
 
 const
-  LearningVersion = 'muse.learn.v3';
+  LearningVersion = 'muse.learn.v4';
   DefaultMaximumSpan = 16;
   DefaultMaximumDistance = 16;
   DefaultMaximumEvidence = 65536;
@@ -723,23 +723,24 @@ type
   TAttraction = record
     Left: Integer;
     Right: Integer;
-    Weight: Double;
+    Weight: Int64;
   end;
 
 procedure Consolidate(var AData: TLearningResult; const ASources, ATargets: TIndices;
   out AGroup: TIndices);
 const
-  CMinimumEdge = 0.35;
-  CMinimumAffinity = 0.7;
+  CScale = 1000000;
+  CMinimumEdge = 350000;
+  CMinimumAffinity = 700000;
 var
   LEdges: array of TAttraction;
   LPairs: TIndex;
-  LMass: array of Double;
+  LMass: array of Int64;
   LPair: Integer;
-  LScore: Double;
+  LScore: Int64;
   LSize: TIndices;
   LChoice: TIndices;
-  LBest: array of Double;
+  LBest: array of Int64;
   LEdgeCount: Integer;
   LLimit: Integer;
   LIndex: Integer;
@@ -752,7 +753,9 @@ var
   procedure Attract(const ALeft, ARight: Integer; const ASupport: Int64;
     const AContainment: Boolean);
   var
-    LWeight: Double;
+    LWeight: Int64;
+    LSupport: Int64;
+    LScale: Int64;
     LMaximum: Int64;
   begin
     if (ALeft < 0) or (ARight < 0) or (ALeft = ARight) then
@@ -760,20 +763,28 @@ var
       Exit;
     end;
     LMaximum := Max(AData.Evidence[ALeft].Count, AData.Evidence[ARight].Count);
-    { Discount common hubs using both endpoint frequencies. }
-    LWeight := ASupport / LMaximum;
+    { Fixed-point comparison keeps membership independent of x87 vs SSE
+      intermediate rounding. Both endpoint frequencies discount hubs. }
+    LScale := CScale;
     if AContainment then
     begin
       if (ASupport = 1) and (Length(AData.Evidence[ARight].Span) < 2) then
       begin
         Exit;
       end;
-      LWeight := LWeight * 0.9;
+      LScale := 900000;
     end
     else if ASupport < 2 then
     begin
       Exit;
     end;
+    LSupport := ASupport;
+    while LMaximum > High(Int64) div CScale do
+    begin
+      LMaximum := LMaximum div 10;
+      LSupport := LSupport div 10;
+    end;
+    LWeight := (LSupport * LScale) div LMaximum;
     if LWeight < CMinimumEdge then
     begin
       Exit;
@@ -788,7 +799,7 @@ var
     Inc(LEdgeCount);
   end;
 
-  procedure Consider(const ALeft, ARight: Integer; const AStrength: Double);
+  procedure Consider(const ALeft, ARight: Integer; const AStrength: Int64);
   begin
     if (AStrength > LBest[ALeft]) or
       ((AStrength = LBest[ALeft]) and (ARight < LChoice[ALeft])) then
@@ -863,7 +874,7 @@ begin
       LRight := LPairs.Keys[LPair].Right;
       { Several moderate connections can reinforce one another. A lone
         bridge cannot keep absorbing an arbitrarily long chain. }
-      LScore := LMass[LPair] / Max(1.0, 0.5 * Max(LSize[LLeft], LSize[LRight]));
+      LScore := 2 * LMass[LPair] div Max(2, Max(LSize[LLeft], LSize[LRight]));
       LMass[LPair] := 0;
       if LScore >= CMinimumAffinity then
       begin

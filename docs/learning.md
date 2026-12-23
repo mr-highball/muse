@@ -7,7 +7,7 @@ without producing observations. SHA-256 uses FPC's streaming implementation.
 
 Use `DefaultLearningLimits` and set `MaxDistance := 0` for a local-only control.
 A completely zero-initialized limits record keeps the original defaults.
-The learner version is `muse.learn.v3`.
+The learner version is `muse.learn.v4`.
 
 | Limit | Default | Meaning |
 | --- | ---: | --- |
@@ -65,7 +65,9 @@ scores. Under a read budget, placement determines which evidence is available.
 2. Weight containment by 0.9. Singleton extensions can share a longer rare
    span but cannot attach to a single byte solely through containment.
    For grouping, keep connections with weight at least 0.35. All learned
-   transitions remain available for prediction.
+   transitions remain available for prediction. The learner represents
+   weights as integer millionths, truncating fractions before comparisons
+   so a threshold tie has the same result on Win32 and Win64.
 3. In each round sum the surviving weights between each pair of distinct
    communities. Divide this mass by half the larger membership, with a
    minimum divisor of one. Require affinity of at least 0.70 and merge
