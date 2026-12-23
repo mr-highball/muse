@@ -15,10 +15,10 @@ The trace records why each lookup occurred and distinguishes matches, opened
 islands, absent spans, reused islands, inactive links, unavailable reads and
 budget pruning. `Limited` means a probe, island, link or depth budget prevented
 further exploration. `Unavailable` means indexed evidence existed but could not
-be read; it is not a learned contradiction or an absent span.
+be read. An absent span produces a separate event.
 
 Probe, island, link and depth budgets bound common spans, fanout and cycles.
-Visited and queued island IDs are reused rather than opened twice. Added
+Visited and queued island IDs are opened at most once per exploration. Added
 unrelated islands may enlarge index pages, but they must not increase decoded
 islands in proportion to total model size. `TArgoReadStats` reports physical
 manifest/page/artifact reads, bytes, decoded islands, cache hits, evictions and

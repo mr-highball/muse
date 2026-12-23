@@ -1,10 +1,33 @@
 # Muse
 
-Muse is a native Free Pascal experiment in learning structure from byte streams
-and resolving linked graphs with Wave Function Collapse. The native library
-can solve a directed path and round-trip arbitrary byte values through a
-temporary WFC sequence model. Persistent learning, Argo storage and the Nyx
-browser interface are planned work.
+Muse is a native Free Pascal experiment in learning structure from raw bytes
+and resolving linked graphs with Wave Function Collapse. This is the first
+native draft through M12. The browser service and Nyx harness are future work.
+
+## Where to start a review
+
+[The pipeline test](tests/muse.pipeline.lpr) is the shortest end-to-end example.
+It learns from four independent streams, writes an Argo revision and saves
+two reply graphs. A second process opens the manifest, reads a linked pair of
+islands and continues the same prompt on each branch. The expected replies
+are one byte each, `00` and `FF`. The process that answers has no training input.
+
+| Stage | Implementation and review notes | Test selection |
+| --- | --- | --- |
+| M01–02 | [Path and byte boundary](src/muse.core.pas) | `smoke` |
+| M03 | [Held-out local WFC comparison](docs/replay.md) | `replay` |
+| M04–06 | [Source evidence, discovery and learned scores](docs/learning.md) | `evidence,ranking` |
+| M07 | [Versioned Argo manifests and cache](docs/argo.md) | `argo` |
+| M08 | [Adaptive graph retrieval](docs/lookup.md) | `routing` |
+| M09 | [Iterative collapse and partial replies](docs/generation.md) | `collapse` |
+| M10 | [Explicit snapshots and sessions](docs/context.md) | `sessions,pipeline` |
+| M11 | [Incremental learning, publication and retention](docs/revisions.md) | `lifecycle` |
+| M12 | [Authenticated peer transport](docs/remote.md) | `remote` |
+
+The learning fixtures are small controlled experiments. Learning buffers
+source bytes and preserves evidence for audit. Disk-first access applies to
+a staged model during inference. The tests do not establish large-corpus
+throughput, general question answering or deployment readiness.
 
 ## Build and run the native checks
 
@@ -21,26 +44,32 @@ The script resolves `fpc` from PATH. Set `FPC` or supply `-Compiler` to select
 another executable. The explicit parameter takes precedence. In a Git checkout
 the build checks the WFC revision against the repository's gitlink.
 
-The command rebuilds the Pascal units with assertions, range, overflow and I/O
-checks, then runs the path and byte tests. A failed build or test exits unsuccessfully.
-The final lines for the pinned WFC version should be
+The default build runs all eleven native test programs with assertions, range,
+overflow and I/O checks. Run a subset during iteration from PowerShell.
 
-```text
-seed=42 path=0 1 3
-PASS Muse native smoke
-bytes=267 vocabulary=256 states=265
-PASS Muse byte contract
+```powershell
+./build.ps1 -Tests smoke,replay
+./build.ps1 -Tests sessions,pipeline
+./build.ps1 -Tests remote
 ```
 
-Generated units and executables go under
-`build/native/<compiler-version>/<cpu>-<os>/units` and `bin`.
-The native test is self-contained. It needs no IDE, server or external corpus.
+The remote check starts and stops a loopback Argo peer on this machine.
+The native build needs the FPC units for hashing, file access and HTTP.
+A failed compile or test stops the command. Generated units, executables
+and replay receipts go under `build/native/<compiler-version>/<cpu>-<os>/`.
+Test stores and snapshots stay under `build/`. No external corpus is needed.
 
 ## Native interface
 
-Use [muse.core](src/muse.core.pas) from a Pascal program. Only the internal
-[byte](src/internal/muse.internal.bytes.pas) and [path](src/internal/muse.internal.solver.pas)
-adapters import WFC.
+For prediction, pass a revision-pinned [reader](src/muse.model.pas) to
+[Generate](src/muse.generation.pas), [StartContext](src/muse.context.pas) or
+[ContinueContext](src/muse.context.pas). Use `DefaultGenerationOptions` to set
+the initial work limits. The byte strings in those APIs are length-delimited
+`RawByteString` values. Check both `HasCandidate` and `Reason`. A limited reply
+can still have useful bytes. Only explicit learning creates model evidence.
+
+The [muse.core](src/muse.core.pas) probes below check byte handling and solver
+wiring independently of inference. Public types are independent of WFC.
 
 ### Round-trip an ordered set of byte streams
 

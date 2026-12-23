@@ -7,7 +7,10 @@ Commercial use requires written permission. See LICENSE and NOTICE.md.
 [CmdletBinding()]
 param(
   [string] $Compiler = $(if ($env:FPC) { $env:FPC } else { 'fpc' }),
-  [string[]] $Tests = @('smoke', 'replay', 'evidence', 'ranking', 'argo', 'routing', 'collapse')
+  [string[]] $Tests = @(
+    'smoke', 'replay', 'evidence', 'ranking', 'argo', 'routing', 'collapse',
+    'sessions', 'pipeline', 'lifecycle', 'remote'
+  )
 )
 
 $ErrorActionPreference = 'Stop'
@@ -53,6 +56,8 @@ try {
   )
   $suffix = if ($os -in 'win32', 'win64') { '.exe' } else { '' }
   $rebuild = @('-B')
+  $run = "$output/checks/$([guid]::NewGuid().ToString('N'))"
+  New-Item -ItemType Directory -Force -Path $run | Out-Null
   foreach ($test in $Tests) {
     if ($test -notmatch '^[a-z]+$') {
       throw "Invalid test name '$test'."
@@ -63,15 +68,45 @@ try {
     }
     $rebuild = @()
     $executable = "./$bin/muse.$test$suffix"
-    if ($test -eq 'replay') {
-      & $executable emit "$output/replay.txt" > "$output/replay-run.txt"
-      if ($LASTEXITCODE -ne 0) {
-        throw "Failed to produce replay receipt."
+    switch ($test) {
+      'replay' {
+        & $executable emit "$output/replay.txt" > "$output/replay-run.txt"
+        if ($LASTEXITCODE -ne 0) {
+          throw "Failed to produce replay receipt."
+        }
+        & $executable verify "$output/replay.txt"
       }
-      & $executable verify "$output/replay.txt"
-    }
-    else {
-      & $executable
+      'sessions' {
+        & $executable
+        if ($LASTEXITCODE -ne 0) {
+          throw "Session tests failed."
+        }
+        & $executable emit "$run/turn.ctx"
+        if ($LASTEXITCODE -ne 0) {
+          throw "Saving the context failed."
+        }
+        & $executable verify "$run/turn.ctx"
+      }
+      'pipeline' {
+        & $executable emit "$run/model"
+        if ($LASTEXITCODE -ne 0) {
+          throw "Pipeline training failed."
+        }
+        & $executable verify "$run/model"
+      }
+      'lifecycle' {
+        & $executable "$run/revisions"
+      }
+      'remote' {
+        & $fpc.Source @options 'tools/argo.peer.lpr'
+        if ($LASTEXITCODE -ne 0) {
+          throw "Peer compilation failed."
+        }
+        & $executable "$run/remote" "./$bin/argo.peer$suffix"
+      }
+      default {
+        & $executable
+      }
     }
     if ($LASTEXITCODE -ne 0) {
       throw "Native $test test failed with exit code $LASTEXITCODE."
