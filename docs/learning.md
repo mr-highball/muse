@@ -7,7 +7,7 @@ without producing observations. SHA-256 uses FPC's streaming implementation.
 
 Use `DefaultLearningLimits` and set `MaxDistance := 0` for a local-only control.
 A completely zero-initialized limits record keeps the original defaults.
-The learner version is `muse.learn.v2`.
+The learner version is `muse.learn.v3`.
 
 | Limit | Default | Meaning |
 | --- | ---: | --- |
@@ -64,10 +64,14 @@ scores. Under a read budget, placement determines which evidence is available.
    mutual attraction from a common separator alone.
 2. Weight containment by 0.9. Singleton extensions can share a longer rare
    span but cannot attach to a single byte solely through containment.
-   Keep affinities of at least 0.7 for grouping. Weaker predictive links
-   remain available as bridges.
-3. Each community chooses its strongest eligible neighbor. Merge mutual
-   choices in disjoint rounds and recompute the neighboring communities.
+   For grouping, keep connections with weight at least 0.35. All learned
+   transitions remain available for prediction.
+3. In each round sum the surviving weights between each pair of distinct
+   communities. Divide this mass by half the larger membership, with a
+   minimum divisor of one. Require affinity of at least 0.70 and merge
+   mutual strongest neighbors in disjoint pairs. Rebuild the sums after
+   every round. Two links of weight 3/8 can join two pairs. A single link
+   of weight one cannot pull a third pair into that four-member group.
    Bound a group to the square root of vocabulary size rounded up, clamped
    to 8–128 spans, with at least two groups for vocabularies over two spans.
    These are experimental locality policies.
@@ -78,8 +82,8 @@ scores. Under a read budget, placement determines which evidence is available.
 
 The evidence tests start with three recurrent pairs. One crossing sample
 leaves all three intact. Six crossing samples join two communities and retain
-both sets of constraints. Other tests cover splits and unrelated topics
-sharing a separator.
+both sets of constraints. The controls cover an exact reordered rebuild, combined moderate
+bridges, a single-link chain, splits and topics sharing a separator.
 
 ## Scoring
 
@@ -90,7 +94,9 @@ one extra intervening byte beyond the learned distance. Within the prompt
 the recency multiplier is `1 / (1 + 0.005 × distance)`. For prior frames
 it is `1 / (1 + 0.2 × newer frames)`. Width contributes a factor of
 `1 + 0.02 × (cue bytes + condition bytes)`. These are explicit policies.
-`Predict` returns one coherent distribution. Ties use canonical byte order.
+`Predict` returns one coherent distribution. Generation can try another
+tier when a hard constraint eliminates that entire distribution. Candidate
+ranking never switches tiers to accommodate an expected answer. Ties use canonical byte order.
 Ablating a link masks its evidence and preserves the original denominator of
 its siblings. Restoration checks identity and copies the modified arrays.
 

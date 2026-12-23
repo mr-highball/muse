@@ -152,7 +152,7 @@ var
 begin
   LModel := Train(['a1aX', 'b1aY', 'c1aY', 'd1aY'], 1, 4);
   LRanking := RankCandidates(LModel, 'z1a', nil, ['X', 'Y']);
-  Check((LRanking.Winner = 1) and (LRanking.Scores[1] = 0.75), 'Cue matched itself');
+  Check((LRanking.Winner = 1) and (Abs(LRanking.Scores[1] - 0.75) < 1e-9), 'Cue matched itself');
   LModel := Train(['crane marsh wings', 'crane beam lifted'], 3, 3);
   LRanking := RankCandidates(LModel, 'crane marsh ', nil, ['wings', 'lifted']);
   Check((LRanking.Winner = 0) and (LRanking.Scores[0] > LRanking.Scores[1]),
@@ -189,8 +189,11 @@ begin
   LModel := Train(['A1PX', 'A1PY', 'A2QY', 'A2QX', 'B3PY', 'B3PX', 'B4QX', 'B4QY'], 1, 4);
   LPredictions := Predict(LModel, 'A~P', nil);
   LRanking := RankCandidates(LModel, 'A~P', nil, ['X', 'Y']);
-  Check((Length(LPredictions) = 2) and (LRanking.Scores[0] = 0.5) and
-    (LRanking.Scores[1] = 0.5), 'Balanced control acquired a preference');
+  WriteLn('balanced n=', Length(LPredictions), ' scores=', LRanking.Scores[0]:0:16,
+    '/', LRanking.Scores[1]:0:16, ' logs=', LRanking.LogScores[0]:0:16);
+  Check((Length(LPredictions) = 2) and (LRanking.LogScores[0] = LRanking.LogScores[1]) and
+    (Abs(LRanking.Scores[0] - 0.5) < 1e-9) and
+    (Abs(LRanking.Scores[1] - 0.5) < 1e-9), 'Balanced control acquired a preference');
   LCopy := LModel;
   LMasked := DisableLink(LCopy, 0, 0);
   LDisabled := LCopy;

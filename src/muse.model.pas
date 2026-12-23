@@ -44,8 +44,10 @@ type
     function ModelId: String; virtual; abstract;
     function Revision: String; virtual; abstract;
     function MaxSpan: Integer; virtual; abstract;
-    function FindSpan(const ASpan: RawByteString; out AId: Cardinal): TReadStatus; virtual; abstract;
-    function ReadIsland(const AId: Cardinal; out AIsland: TMuseIsland): TReadStatus; virtual; abstract;
+    function FindSpan(const ASpan: RawByteString;
+      out AId: Cardinal): TReadStatus; virtual; abstract;
+    function ReadIsland(const AId: Cardinal;
+      out AIsland: TMuseIsland): TReadStatus; virtual; abstract;
   end;
 
 implementation

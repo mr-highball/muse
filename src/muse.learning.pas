@@ -16,7 +16,7 @@ uses
   muse.model;
 
 const
-  LearningVersion = 'muse.learn.v2';
+  LearningVersion = 'muse.learn.v3';
   DefaultMaximumSpan = 16;
   DefaultMaximumDistance = 16;
   DefaultMaximumEvidence = 65536;
@@ -728,8 +728,15 @@ type
 
 procedure Consolidate(var AData: TLearningResult; const ASources, ATargets: TIndices;
   out AGroup: TIndices);
+const
+  CMinimumEdge = 0.35;
+  CMinimumAffinity = 0.7;
 var
   LEdges: array of TAttraction;
+  LPairs: TIndex;
+  LMass: array of Double;
+  LPair: Integer;
+  LScore: Double;
   LSize: TIndices;
   LChoice: TIndices;
   LBest: array of Double;
@@ -753,9 +760,7 @@ var
       Exit;
     end;
     LMaximum := Max(AData.Evidence[ALeft].Count, AData.Evidence[ARight].Count);
-    { Every member must explain most of the other member's occurrences.
-      A popular separator thus remains a bridge. Unique extensions can
-      share storage when their two occurrence sets are identical. }
+    { Discount common hubs using both endpoint frequencies. }
     LWeight := ASupport / LMaximum;
     if AContainment then
     begin
@@ -769,7 +774,7 @@ var
     begin
       Exit;
     end;
-    if LWeight < 0.7 then
+    if LWeight < CMinimumEdge then
     begin
       Exit;
     end;
@@ -814,8 +819,11 @@ begin
     begin
       Attract(LIndex, EvidenceIndex(AData.Evidence, Copy(LSpan, 1, LWidth)),
         AData.Evidence[LIndex].Count, True);
-      Attract(LIndex, EvidenceIndex(AData.Evidence, Copy(LSpan, 2, LWidth)),
-        AData.Evidence[LIndex].Count, True);
+      if Copy(LSpan, 1, LWidth) <> Copy(LSpan, 2, LWidth) then
+      begin
+        Attract(LIndex, EvidenceIndex(AData.Evidence, Copy(LSpan, 2, LWidth)),
+          AData.Evidence[LIndex].Count, True);
+      end;
     end;
   end;
   for LIndex := 0 to High(AData.LinkEvidence) do
@@ -829,8 +837,10 @@ begin
   { Mutual best-neighbour agglomeration. Recompute neighbours after
     every disjoint round. Rebuild from counts on each new revision so
     contrary evidence can separate a previously joined community. }
+  SetLength(LMass, LEdgeCount);
   repeat
     LChanged := False;
+    LPairs := Default(TIndex);
     for LIndex := 0 to High(AGroup) do
     begin
       LBest[LIndex] := 0;
@@ -844,8 +854,22 @@ begin
       begin
         Continue;
       end;
-      Consider(LLeft, LRight, LEdges[LIndex].Weight);
-      Consider(LRight, LLeft, LEdges[LIndex].Weight);
+      LPair := LPairs.Locate(Min(LLeft, LRight), Max(LLeft, LRight), LEdgeCount);
+      LMass[LPair] := LMass[LPair] + LEdges[LIndex].Weight;
+    end;
+    for LPair := 0 to LPairs.Count - 1 do
+    begin
+      LLeft := LPairs.Keys[LPair].Left;
+      LRight := LPairs.Keys[LPair].Right;
+      { Several moderate connections can reinforce one another. A lone
+        bridge cannot keep absorbing an arbitrarily long chain. }
+      LScore := LMass[LPair] / Max(1.0, 0.5 * Max(LSize[LLeft], LSize[LRight]));
+      LMass[LPair] := 0;
+      if LScore >= CMinimumAffinity then
+      begin
+        Consider(LLeft, LRight, LScore);
+        Consider(LRight, LLeft, LScore);
+      end;
     end;
     for LLeft := 0 to High(AGroup) do
     begin

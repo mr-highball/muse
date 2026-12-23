@@ -556,6 +556,21 @@ begin
     'Union lost constraints or retained a stale destination');
   WriteLn('groups before=3 after=', Length(LAfter.Islands),
     ' largest=', LAfter.LargestIsland, ' rounds=', LAfter.ConsolidationRounds);
+  { Both cross-links have support 3/8. Neither is enough alone. }
+  LAdded := LearnExamples(['ABCD', 'CDAB', 'ABCD', 'CDAB', 'ABCD', 'CDAB'], LLimits);
+  LAfter := MergeLearningResults([LBefore, LAdded]);
+  Check((Length(LAfter.Islands) = 2) and (LAfter.LargestIsland = 4) and
+    FindIsland(LAfter.Islands, 'B', LB) and FindIsland(LAfter.Islands, 'D', LD)
+    and (LB = LD), 'Separate bridges failed to reinforce each other');
+  LBefore := LearnExamples(['EF', 'CDAB', 'ABCD', 'CDAB', 'AB', 'CD', 'CD',
+    'ABCD', 'AB', 'CDAB', 'ABCD', 'EF'], LLimits);
+  Check((Length(LBefore.Islands) = 2) and FindIsland(LBefore.Islands, 'B', LA)
+    and FindIsland(LBefore.Islands, 'D', LC) and (LA = LB) and (LC = LD),
+    'Reordered rebuild changed island membership');
+  LAfter := LearnExamples(['ABCDEFGHIJKL', 'ABCDEFGHIJKL'], LLimits);
+  Check((LAfter.LargestIsland <= 4) and (Length(LAfter.Islands) >= 3),
+    'One bridge kept absorbing the rest of a chain');
+  WriteLn('chain groups=', Length(LAfter.Islands), ' largest=', LAfter.LargestIsland);
   LLimits.MaxSpan := 5;
   LAfter := LearnExamples(['mars ', 'mars ', 'site ', 'site '], LLimits);
   Check(FindIsland(LAfter.Islands, 'mars', LA) and FindIsland(LAfter.Islands, 'site', LB)
