@@ -11,11 +11,52 @@ unit muse.core;
 
 interface
 
+uses
+  Classes,
+  SysUtils;
+
 const
   { Bound the native path probe before allocating WFC cells. }
   MaximumPathLength = 1024;
+  { Local bounds for the exact, in-memory sequence probe. }
+  ByteProbeRevision = 'muse.byte-probe.v1';
+  MaximumProbeBytes = 4096;
+  MaximumProbeSources = 64;
 
 type
+  TMuseLimits = record
+    MaxOutputBytes: Integer;
+    MaxBacktracks: Integer;
+  end;
+
+  TMuseRequest = record
+    Sources: array of TStream;
+    ModelRevision: String;
+    PriorGraph: String;
+    Seed: Cardinal;
+    Limits: TMuseLimits;
+  end;
+
+  TMuseStatus = (msInvalidRequest, msInputError, msByteLimit, msModelRejected,
+    msSearchLimit, msContradiction, msAdapterError, msComplete);
+
+  TMuseDiagnostics = record
+    Message: String;
+    SampleCount: Integer;
+    ObservationCount: Integer;
+    VocabularySize: Integer;
+    StateCount: Integer;
+  end;
+
+  TMuseResult = record
+    Status: TMuseStatus;
+    ModelRevision: String;
+    Seed: Cardinal;
+    Output: TBytes;
+    SourceLengths: array of Integer;
+    Diagnostics: TMuseDiagnostics;
+  end;
+
   TTransition = record
     Source: Cardinal;
     Target: Cardinal;
@@ -28,6 +69,14 @@ type
     States: array of Cardinal;
   end;
 
+{ Borrow streams from their current positions. Each nonempty stream is one
+  sample, even across short reads. A zero read ends the source. SourceLengths
+  frames Output, including empty sources. Failure publishes neither array.
+  Streams stay advanced, including one lookahead byte on byte limit failure.
+  Zero limits select MaximumProbeBytes and no backtracking per sample.
+  The probe accepts an empty revision or ByteProbeRevision and no prior graph. }
+function RoundTripBytes(const ARequest: TMuseRequest): TMuseResult;
+
 { Solve one directed path of 2..MaximumPathLength positions, endpoints included.
   State IDs are opaque. Only listed transitions are legal. Failed solves have
   no states. An invalid length raises EArgumentException before allocation. }
@@ -37,8 +86,13 @@ function ResolvePath(const ATransitions: array of TTransition;
 implementation
 
 uses
-  SysUtils,
+  muse.internal.bytes,
   muse.internal.solver;
+
+function RoundTripBytes(const ARequest: TMuseRequest): TMuseResult;
+begin
+  Result := ProbeSequence(ARequest);
+end;
 
 function ResolvePath(const ATransitions: array of TTransition;
   const AFirst, ALast: Cardinal; const ALength: Integer; const ASeed: Cardinal): TPathResult;

@@ -3,4 +3,5 @@
 *.inc text eol=lf
 *.ps1 text eol=lf
 *.md text eol=lf
+*.bin binary
 /LICENSE text eol=lf

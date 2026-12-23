@@ -11,16 +11,11 @@ program MuseSmoke;
 
 uses
   SysUtils,
+  muse.checks,
   muse.core,
-  muse.paths;
-
-procedure Check(const ACondition: Boolean; const AMessage: String);
-begin
-  if not ACondition then
-  begin
-    raise Exception.Create(AMessage);
-  end;
-end;
+  muse.paths,
+  muse.bytes,
+  muse.streams;
 
 procedure CheckReplay;
 const
@@ -88,4 +83,7 @@ begin
   CheckReplay;
   CheckBoundaries;
   WriteLn('PASS Muse native smoke');
+  CheckByteContract;
+  CheckStreamBoundaries;
+  WriteLn('PASS Muse byte contract');
 end.
