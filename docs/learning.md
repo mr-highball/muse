@@ -7,26 +7,35 @@ from their current position and leave the stream at end of input.
 
 `SourceDigests` identifies raw source bytes with SHA-256 independently of the caller’s source label.
 `LearnIslands` records every rolling span from one through `MaxSpan` bytes and
-retains its source index, content identity and 64-bit byte offset. This makes a
+retains its source index, caller identity, computed SHA-256 digest, occurrence
+ordinal and 64-bit byte offset. This makes a
 learned pattern auditable without replaying the collection. Unselected streams
 are read and length-framed but produce no observations. The implementation's
 first storage path buffers one source at a time. It supports sources beyond the
 4,096-byte probe but does not yet claim bounded memory for arbitrarily large
 files.
 
-An unconditioned link means that `Cue` immediately precedes `Value`. `Value` can
+An unconditioned link means that `Cue` immediately precedes `Value`. Cue and
+conditional-context candidates include bounded four-byte spans in addition to
+the one-byte sequence baseline. `Value` can
 contain one through `MaxSpan` bytes, so local alternatives can be passed to a
 sequence solver. A conditioned link keeps the same local edge and records an
-earlier one-byte `Given` within `MaxDistance`. `Support` counts that exact
+earlier one- or four-byte `Given` within `MaxDistance`. `Support` counts that exact
 observation. `Conflict` counts other values observed under the same cue and
 condition including shorter outcomes that end before this value could finish. `Stops` counts observations where the complete value ends its source.
 Distances within the configured window are currently aggregated.
 
-Islands are learned connected groups of recurrent byte spans. A repeated local
-transition joins groups only when it accounts for at least three quarters of
-the observed outgoing local support. Ambiguous and weaker relationships remain
-links. IDs begin at one, are local to the learned result and must not be reused
-across revisions. Every retained span belongs to exactly one island.
+Islands are learned connected groups of retained spans. A repeated local transition joins span groups
+only when it accounts for at least three quarters of the observed outgoing
+one-byte support. Ambiguous and weaker relationships remain links. IDs begin at
+one, are local to the learned result and must not be reused across revisions.
+Every retained span belongs to exactly one island.
+
+Two selected source occurrences with the same digest remain two explicit
+contributions, distinguished by source index, occurrence ordinal and offset.
+Collection review may reject a duplicate before learning. The learner counts
+every selected example. Ordinals count from zero within a span, including
+across a merge.
 
 The work is bounded by `MaxSpan`, `MaxDistance`, `MaxEvidence` and `MaxLinks`.
 Zero selects defaults of 16, 16, 65,536 and 65,536. The result reports selected

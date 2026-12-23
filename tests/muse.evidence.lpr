@@ -89,6 +89,8 @@ var
   LIsland: Integer;
   LLink: Integer;
   LWholeSupport: Int64;
+  LEvidence: TSpanEvidence;
+  LIndex: Integer;
 begin
   LLimits := Default(TLearningLimits);
   LLimits.MaxSpan := 3;
@@ -123,6 +125,16 @@ begin
     LSources[0].Stream.Free;
   end;
   LMerged := MergeLearningResults(LParts);
+  Check(FindSpanEvidence(LMerged, 'P', LEvidence) and
+    (Length(LEvidence.Contributions) = 2) and
+    (LEvidence.Contributions[1].OccurrenceOrdinal = 1) and
+    (LEvidence.Contributions[1].SourceIndex = 1),
+    'Merged occurrences must keep distinct ordinals and source frames');
+  for LIndex := 0 to High(LMerged.LinkEvidence) do
+  begin
+    Check(Length(LMerged.LinkEvidence[LIndex].Cue) <= LLimits.MaxSpan,
+      'A context exceeded the configured span bound');
+  end;
   Check((Length(LMerged.SourceLengths) = 2) and
     (LMerged.SourceLengths[0] = 5) and (LMerged.SourceLengths[1] = 5),
     'Merged source frames changed');
@@ -207,6 +219,11 @@ begin
     'Span contributions lost exact offsets');
   Check(LEvidence.Contributions[0].ContentId = 'same-content',
     'Contribution lost content identity');
+  Check((LEvidence.Contributions[0].SourceIndex = 0) and
+    (LEvidence.Contributions[0].SourceDigest = LFirst.SourceDigests[0]) and
+    (LEvidence.Contributions[0].OccurrenceOrdinal <>
+      LEvidence.Contributions[1].OccurrenceOrdinal),
+    'Repeated contributions lost digest or ordinal provenance');
   Check((Length(LFirst.SourceLengths) = 3) and
     (LFirst.SourceLengths[0] = 5005) and (LFirst.SourceLengths[1] = 3) and
     (LFirst.SourceLengths[2] = 0), 'Source lengths changed');
@@ -240,6 +257,51 @@ begin
   end;
   Check(not FindSpanEvidence(LSecond, 'XY', LEvidence),
     'A span crossed independent sources');
+end;
+
+procedure CheckSpanGroupsAndJointContext;
+const
+  CExamples: array[0..5] of RawByteString =
+    ('MARSH1PX', 'MARSH1PX', 'MARSH1PX',
+     'FIELD2PY', 'FIELD2PY', 'FIELD2PY');
+var
+  LSources: array of TLearningSource;
+  LLimits: TLearningLimits;
+  LResult: TLearningResult;
+  LIndex: Integer;
+  LIsland: Integer;
+  LOther: Integer;
+  LLink: Integer;
+begin
+  SetLength(LSources, Length(CExamples));
+  for LIndex := 0 to High(LSources) do
+  begin
+    LSources[LIndex].ContentId := 'span-' + IntToStr(LIndex);
+    LSources[LIndex].Selected := True;
+    LSources[LIndex].Stream := TShortStream.Create(BytesOf(CExamples[LIndex]), 2);
+  end;
+  LLimits := Default(TLearningLimits);
+  LLimits.MaxSpan := 5;
+  LLimits.MaxDistance := 8;
+  try
+    LResult := LearnIslands(LSources, LLimits);
+  finally
+    for LIndex := 0 to High(LSources) do
+    begin
+      LSources[LIndex].Stream.Free;
+    end;
+  end;
+  Check(FindLink(LResult.Islands, 'P', 'MARS', 'X', LIsland, LLink),
+    'Repeated multi-byte joint cue was not retained');
+  Check((LResult.Islands[LIsland].Links[LLink].Support >= 3) and
+    (LResult.Islands[LIsland].Links[LLink].Support >
+      LResult.Islands[LIsland].Links[LLink].Conflict),
+    Format('Multi-byte joint support=%d conflict=%d',
+      [LResult.Islands[LIsland].Links[LLink].Support,
+       LResult.Islands[LIsland].Links[LLink].Conflict]));
+  Check(FindIsland(LResult.Islands, 'MARSH', LIsland) and
+    FindIsland(LResult.Islands, 'MAR', LOther) and (LIsland <> LOther),
+    'Span membership collapsed to a shared first-byte bucket');
 end;
 
 procedure CheckConditionalLinks;
@@ -336,6 +398,7 @@ end;
 begin
   CheckRollingEvidence;
   CheckConditionalLinks;
+  CheckSpanGroupsAndJointContext;
   CheckMerge;
   WriteLn('PASS Muse source evidence and learned islands');
 end.

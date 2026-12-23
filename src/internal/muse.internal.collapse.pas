@@ -26,12 +26,15 @@ uses
   SysUtils,
   wfc;
 
+const
+  MaximumPieceStates = 256;
+
 function StateName(const AChoice, AOffset: Integer): String;
 begin
   Result := IntToStr(AChoice) + '/' + IntToStr(AOffset);
 end;
 
-function CollapseExtent(const AChoices: TPredictions; const AExtent: Integer;
+function SolvePiece(const AChoices: TPredictions; const AExtent: Integer;
   const ASeed: Cardinal; const ABacktracks: Integer; out ASelected: Integer): TCollapseState;
 var
   LGraph: TGraph;
@@ -123,6 +126,74 @@ begin
     end;
   finally
     LGraph.Free;
+  end;
+end;
+
+function CollapseExtent(const AChoices: TPredictions; const AExtent: Integer;
+  const ASeed: Cardinal; const ABacktracks: Integer; out ASelected: Integer): TCollapseState;
+var
+  LIndices: array of Integer;
+  LBlocks: TPredictions;
+  LPiece: TPredictions;
+  LCapacity: Integer;
+  LIndex: Integer;
+  LCount: Integer;
+  LBlock: Integer;
+  LLocal: Integer;
+begin
+  ASelected := -1;
+  if AExtent > MaximumPieceStates then
+  begin
+    Exit(csLimit);
+  end;
+  if (AExtent <= 0) or (Length(AChoices) <= MaximumPieceStates div AExtent) then
+  begin
+    Exit(SolvePiece(AChoices, AExtent, ASeed, ABacktracks, ASelected));
+  end;
+  { Partition whole paths, never the learned island. First choose a piece
+    by its aggregate support, then solve only its byte layers. }
+  LCapacity := MaximumPieceStates div AExtent;
+  SetLength(LIndices, Length(AChoices));
+  LCount := 0;
+  for LIndex := 0 to High(AChoices) do
+  begin
+    if Length(AChoices[LIndex].Link.Value) = AExtent then
+    begin
+      LIndices[LCount] := LIndex;
+      Inc(LCount);
+    end;
+  end;
+  if LCount = 0 then
+  begin
+    Exit(csContradiction);
+  end;
+  SetLength(LBlocks, (LCount - 1) div LCapacity + 1);
+  for LIndex := 0 to LCount - 1 do
+  begin
+    LBlock := LIndex div LCapacity;
+    LBlocks[LBlock].Link.Value := 'p';
+    LBlocks[LBlock].Probability := LBlocks[LBlock].Probability +
+      AChoices[LIndices[LIndex]].Probability / LCapacity;
+  end;
+  Result := CollapseExtent(LBlocks, 1, ASeed, ABacktracks, LBlock);
+  if Result <> csResolved then
+  begin
+    Exit;
+  end;
+  LIndex := LBlock * LCapacity;
+  if LCapacity > LCount - LIndex then
+  begin
+    LCapacity := LCount - LIndex;
+  end;
+  SetLength(LPiece, LCapacity);
+  for LLocal := 0 to High(LPiece) do
+  begin
+    LPiece[LLocal] := AChoices[LIndices[LIndex + LLocal]];
+  end;
+  Result := SolvePiece(LPiece, AExtent, ASeed xor Cardinal(LBlock + 1), ABacktracks, LLocal);
+  if Result = csResolved then
+  begin
+    ASelected := LIndices[LIndex + LLocal];
   end;
 end;
 

@@ -22,6 +22,9 @@ edge. It cannot add a transition absent from that domain. When the cue
 changes, the new cue supplies its own domain. Stable selections stay fixed.
 WFC operates on one fixed byte extent per attempt. Each state retains the
 choice and byte offset so coincident bytes cannot join unrelated paths.
+Large sets of equal-length alternatives are split into pieces of up to
+256 states. WFC selects a piece by aggregate weight, then resolves the path
+inside it. The original island ID and complete domain remain intact.
 Alternatives compete by learned conditional frequency and stopping evidence.
 An exact score tie favors a longer observed span, then uses seeded WFC.
 This tie policy and the finite context window are experimental assumptions.

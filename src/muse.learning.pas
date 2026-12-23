@@ -38,6 +38,8 @@ type
   TSourceContribution = record
     SourceIndex: Integer;
     ContentId: String;
+    SourceDigest: String;
+    OccurrenceOrdinal: Int64;
     Offset: Int64;
   end;
   TSourceContributions = array of TSourceContribution;
@@ -148,10 +150,6 @@ begin
     begin
       raise EReadError.Create('Invalid source byte count');
     end;
-    if (LRead < 0) or (LRead > SizeOf(LBuffer)) then
-    begin
-      raise EReadError.Create('Invalid stream read count');
-    end;
     if LRead > 0 then
     begin
       LOffset := Length(Result);
@@ -186,8 +184,8 @@ begin
 end;
 
 procedure AddEvidence(var AResult: TLearningResult; const ASpan: RawByteString;
-  const ASourceIndex: Integer; const AContentId: String; const AOffset: Int64;
-  const AMaximum: Integer);
+  const ASourceIndex: Integer; const AContentId, ASourceDigest: String;
+  const AOffset: Int64; const AMaximum: Integer);
 var
   LIndex: Integer;
   LContribution: Integer;
@@ -210,12 +208,16 @@ begin
   SetLength(AResult.Evidence[LIndex].Contributions, LContribution + 1);
   AResult.Evidence[LIndex].Contributions[LContribution].SourceIndex := ASourceIndex;
   AResult.Evidence[LIndex].Contributions[LContribution].ContentId := AContentId;
+  AResult.Evidence[LIndex].Contributions[LContribution].SourceDigest :=
+    ASourceDigest;
+  AResult.Evidence[LIndex].Contributions[LContribution].OccurrenceOrdinal :=
+    LContribution;
   AResult.Evidence[LIndex].Contributions[LContribution].Offset := AOffset;
 end;
 
 procedure ObserveSpans(var AResult: TLearningResult; const ABytes: TBytes;
-  const ASourceIndex: Integer; const AContentId: String; const AMaximumSpan,
-  AMaximumEvidence: Integer);
+  const ASourceIndex: Integer; const AContentId, ASourceDigest: String;
+  const AMaximumSpan, AMaximumEvidence: Integer);
 var
   LOffset: Integer;
   LLength: Integer;
@@ -231,7 +233,7 @@ begin
     for LLength := 1 to LAvailable do
     begin
       AddEvidence(AResult, MakeSpan(ABytes, LOffset, LLength), ASourceIndex,
-        AContentId, LOffset, AMaximumEvidence);
+        AContentId, ASourceDigest, LOffset, AMaximumEvidence);
     end;
   end;
 end;
@@ -285,8 +287,14 @@ procedure ObserveLinks(var ACounts: TLinkEvidenceList; var AResult: TLearningRes
 var
   I: Integer;
   K: Integer;
+  LCueIndex: Integer;
+  LGivenIndex: Integer;
   LLength: Integer;
   LLast: Integer;
+  LCueStart: Integer;
+  LMaximum: Integer;
+  LCues: array[0..1] of RawByteString;
+  LGivens: array[0..1] of RawByteString;
   LCue: RawByteString;
   LGiven: RawByteString;
   LValue: RawByteString;
@@ -296,29 +304,67 @@ begin
   begin
     { An empty Given is a local WFC alternative: Cue immediately precedes
       Value. A nonempty Given is bounded earlier context for that same edge. }
-    LCue := MakeSpan(ABytes, K - 1, 1);
-    for LLength := 1 to AMaximumSpan do
+    LCues[0] := MakeSpan(ABytes, K - 1, 1);
+    if (K >= 4) and (AMaximumSpan >= 4) then
     begin
-      if K + LLength - 1 > LLast then
+      LCues[1] := MakeSpan(ABytes, K - 4, 4);
+    end
+    else
+    begin
+      LCues[1] := '';
+    end;
+    for LCueIndex := 0 to High(LCues) do
+    begin
+      LCue := LCues[LCueIndex];
+      if LCue = '' then
       begin
-        Break;
+        Continue;
       end;
-      LValue := MakeSpan(ABytes, K, LLength);
-      AddLinkCount(ACounts, AResult, LCue, '', LValue,
-        K + LLength - 1 = LLast,
-        AMaximumLinks);
-      Inc(AResult.PairObservations);
-      for I := K - 2 downto 0 do
+      LCueStart := K - Length(LCue);
+      for LLength := 1 to AMaximumSpan do
       begin
-        if K - I > AMaximumDistance then
+        if K + LLength - 1 > LLast then
         begin
           Break;
         end;
-        LGiven := MakeSpan(ABytes, I, 1);
-        AddLinkCount(ACounts, AResult, LCue, LGiven, LValue,
+        LValue := MakeSpan(ABytes, K, LLength);
+        AddLinkCount(ACounts, AResult, LCue, '', LValue,
           K + LLength - 1 = LLast,
           AMaximumLinks);
-        Inc(AResult.JointObservations);
+        Inc(AResult.PairObservations);
+        for I := LCueStart - 1 downto 0 do
+        begin
+          if LCueStart - I > AMaximumDistance then
+          begin
+            Break;
+          end;
+          LGivens[0] := MakeSpan(ABytes, I, 1);
+          LMaximum := LCueStart - I;
+          if LMaximum > AMaximumSpan then
+          begin
+            LMaximum := AMaximumSpan;
+          end;
+          if LMaximum >= 4 then
+          begin
+            LGivens[1] := MakeSpan(ABytes, I, 4);
+          end
+          else
+          begin
+            LGivens[1] := '';
+          end;
+          for LGivenIndex := 0 to High(LGivens) do
+          begin
+            LGiven := LGivens[LGivenIndex];
+            if (LGiven = '') or ((LGivenIndex > 0) and
+              (LGiven = LGivens[0])) then
+            begin
+              Continue;
+            end;
+            AddLinkCount(ACounts, AResult, LCue, LGiven, LValue,
+              K + LLength - 1 = LLast, AMaximumLinks);
+            Inc(AResult.JointObservations);
+          end;
+        end;
       end;
     end;
   end;
@@ -364,26 +410,13 @@ begin
   end;
 end;
 
-function ByteOf(const ASpan: RawByteString): Integer;
-begin
-  if Length(ASpan) = 0 then
-  begin
-    Result := -1;
-  end
-  else
-  begin
-    Result := Byte(ASpan[1]);
-  end;
-end;
-
 procedure BuildGroups(const AEvidence: TSpanEvidenceList;
   const ACounts: TLinkEvidenceList; var AIslands: TMuseIslands;
-  var AByteIsland: array of Integer);
+  var AEvidenceIsland: array of Integer);
 var
-  LParents: array[0..255] of Integer;
-  LSeen: array[0..255] of Boolean;
-  LRootIsland: array[0..255] of Integer;
-  LOutgoing: array[0..255] of Int64;
+  LParents: array of Integer;
+  LRootIsland: array of Integer;
+  LTotals: array of Int64;
   LIndex: Integer;
   LCue: Integer;
   LValue: Integer;
@@ -391,51 +424,48 @@ var
   LIsland: Integer;
   LSpan: Integer;
 begin
-  FillChar(LSeen, SizeOf(LSeen), 0);
-  FillChar(LOutgoing, SizeOf(LOutgoing), 0);
-  for LIndex := 0 to 255 do
+  SetLength(LParents, Length(AEvidence));
+  SetLength(LRootIsland, Length(AEvidence));
+  SetLength(LTotals, Length(AEvidence));
+  for LIndex := 0 to High(AEvidence) do
   begin
     LParents[LIndex] := LIndex;
     LRootIsland[LIndex] := -1;
-    AByteIsland[LIndex] := -1;
-  end;
-  for LIndex := 0 to High(AEvidence) do
-  begin
-    if Length(AEvidence[LIndex].Span) = 1 then
-    begin
-      LSeen[ByteOf(AEvidence[LIndex].Span)] := True;
-    end;
+    AEvidenceIsland[LIndex] := -1;
   end;
   for LIndex := 0 to High(ACounts) do
   begin
-    if (ACounts[LIndex].Given = '') and (Length(ACounts[LIndex].Value) = 1) then
+    if (ACounts[LIndex].Given = '') and
+      (Length(ACounts[LIndex].Value) = 1) then
     begin
-      LCue := ByteOf(ACounts[LIndex].Cue);
-      Inc(LOutgoing[LCue], ACounts[LIndex].Support);
+      LCue := EvidenceIndex(AEvidence, ACounts[LIndex].Cue);
+      if LCue >= 0 then
+      begin
+        Inc(LTotals[LCue], ACounts[LIndex].Support);
+      end;
     end;
   end;
-  { A high-confidence repeated local transition is evidence for one group.
-    Weak and ambiguous transitions remain links between groups. }
+  { Strong recurrent span-to-span predictions form groups. Weak and ambiguous
+    observations remain links and never inherit a file or chunk boundary. }
   for LIndex := 0 to High(ACounts) do
   begin
-    if (ACounts[LIndex].Given <> '') or (Length(ACounts[LIndex].Value) <> 1) then
+    if (ACounts[LIndex].Given <> '') or
+      (Length(ACounts[LIndex].Value) <> 1) then
     begin
       Continue;
     end;
-    LCue := ByteOf(ACounts[LIndex].Cue);
-    LValue := ByteOf(ACounts[LIndex].Value);
-    if (ACounts[LIndex].Support >= 2) and
-      (ACounts[LIndex].Support * 4 >= LOutgoing[LCue] * 3) then
+    LCue := EvidenceIndex(AEvidence, ACounts[LIndex].Cue);
+    LValue := EvidenceIndex(AEvidence, ACounts[LIndex].Value);
+    if (LCue >= 0) and (LValue >= 0) and
+      (AEvidence[LCue].Count >= 2) and (AEvidence[LValue].Count >= 2) and
+      (ACounts[LIndex].Support >= 2) and (LTotals[LCue] > 0) and
+      (ACounts[LIndex].Support * 4 >= LTotals[LCue] * 3) then
     begin
       Join(LParents, LCue, LValue);
     end;
   end;
-  for LIndex := 0 to 255 do
+  for LIndex := 0 to High(AEvidence) do
   begin
-    if not LSeen[LIndex] then
-    begin
-      Continue;
-    end;
     LRoot := FindRoot(LParents, LIndex);
     if LRootIsland[LRoot] < 0 then
     begin
@@ -444,55 +474,55 @@ begin
       AIslands[LIsland].Id := LIsland + 1;
       LRootIsland[LRoot] := LIsland;
     end;
-    AByteIsland[LIndex] := LRootIsland[LRoot];
+    AEvidenceIsland[LIndex] := LRootIsland[LRoot];
   end;
   for LIndex := 0 to High(AEvidence) do
   begin
-    LIsland := AByteIsland[ByteOf(AEvidence[LIndex].Span)];
-    if LIsland < 0 then
-    begin
-      Continue;
-    end;
+    LIsland := AEvidenceIsland[LIndex];
     LSpan := Length(AIslands[LIsland].Spans);
     SetLength(AIslands[LIsland].Spans, LSpan + 1);
     AIslands[LIsland].Spans[LSpan] := AEvidence[LIndex].Span;
   end;
 end;
 
-function ContextIndex(const ACue, AGiven: RawByteString): Integer;
+function ContextTotal(const ACounts: TLinkEvidenceList; const ACue,
+  AGiven: RawByteString): Int64;
+var
+  LIndex: Integer;
 begin
-  Result := ByteOf(ACue) * 257;
-  if AGiven <> '' then
+  Result := 0;
+  for LIndex := 0 to High(ACounts) do
   begin
-    Inc(Result, ByteOf(AGiven) + 1);
+    if (Length(ACounts[LIndex].Value) = 1) and
+      (ACounts[LIndex].Cue = ACue) and (ACounts[LIndex].Given = AGiven) then
+    begin
+      Inc(Result, ACounts[LIndex].Support);
+    end;
   end;
 end;
 
-procedure BuildLinks(const ACounts: TLinkEvidenceList; var AIslands: TMuseIslands;
-  const AByteIsland: array of Integer);
+procedure BuildLinks(const AEvidence: TSpanEvidenceList;
+  const ACounts: TLinkEvidenceList; var AIslands: TMuseIslands;
+  const AEvidenceIsland: array of Integer);
 var
   LIndex: Integer;
   LSource: Integer;
   LTarget: Integer;
   LLink: Integer;
   LTotal: Int64;
-  LTotals: array of Int64;
+  LCue: Integer;
+  LValue: Integer;
 begin
-  { Every prediction site contributes once to the one-byte total. A longer
-    observation that would cross EOF is also a competing stopping outcome. }
-  SetLength(LTotals, 256 * 257);
   for LIndex := 0 to High(ACounts) do
   begin
-    if Length(ACounts[LIndex].Value) = 1 then
+    LCue := EvidenceIndex(AEvidence, ACounts[LIndex].Cue);
+    LValue := EvidenceIndex(AEvidence, ACounts[LIndex].Value);
+    if (LCue < 0) or (LValue < 0) then
     begin
-      Inc(LTotals[ContextIndex(ACounts[LIndex].Cue, ACounts[LIndex].Given)],
-        ACounts[LIndex].Support);
+      Continue;
     end;
-  end;
-  for LIndex := 0 to High(ACounts) do
-  begin
-    LSource := AByteIsland[ByteOf(ACounts[LIndex].Cue)];
-    LTarget := AByteIsland[ByteOf(ACounts[LIndex].Value)];
+    LSource := AEvidenceIsland[LCue];
+    LTarget := AEvidenceIsland[LValue];
     if (LSource < 0) or (LTarget < 0) then
     begin
       Continue;
@@ -504,7 +534,8 @@ begin
     AIslands[LSource].Links[LLink].Given := ACounts[LIndex].Given;
     AIslands[LSource].Links[LLink].Value := ACounts[LIndex].Value;
     AIslands[LSource].Links[LLink].Support := ACounts[LIndex].Support;
-    LTotal := LTotals[ContextIndex(ACounts[LIndex].Cue, ACounts[LIndex].Given)];
+    LTotal := ContextTotal(ACounts, ACounts[LIndex].Cue,
+      ACounts[LIndex].Given);
     AIslands[LSource].Links[LLink].Conflict := LTotal - ACounts[LIndex].Support;
     AIslands[LSource].Links[LLink].Stops := ACounts[LIndex].Stops;
   end;
@@ -516,7 +547,7 @@ var
   LBytes: TSourceBytes;
   LDigest: AnsiString;
   LCounts: TLinkEvidenceList;
-  LByteIsland: array[0..255] of Integer;
+  LEvidenceIsland: array of Integer;
   LMaximumSpan: Integer;
   LMaximumDistance: Integer;
   LMaximumEvidence: Integer;
@@ -550,18 +581,20 @@ begin
     end;
     Inc(Result.SelectedBytes, Length(LBytes));
     ObserveSpans(Result, LBytes, LSource,
-      ASources[LSource].ContentId, LMaximumSpan, LMaximumEvidence);
+      ASources[LSource].ContentId, Result.SourceDigests[LSource],
+      LMaximumSpan, LMaximumEvidence);
     ObserveLinks(LCounts, Result, LBytes, LMaximumSpan,
       LMaximumDistance, LMaximumLinks);
   end;
-  BuildGroups(Result.Evidence, LCounts, Result.Islands, LByteIsland);
-  BuildLinks(LCounts, Result.Islands, LByteIsland);
+  SetLength(LEvidenceIsland, Length(Result.Evidence));
+  BuildGroups(Result.Evidence, LCounts, Result.Islands, LEvidenceIsland);
+  BuildLinks(Result.Evidence, LCounts, Result.Islands, LEvidenceIsland);
   Result.LinkEvidence := LCounts;
 end;
 
 function MergeLearningResults(const AResults: array of TLearningResult): TLearningResult;
 var
-  LByteIsland: array[0..255] of Integer;
+  LEvidenceIsland: array of Integer;
   LResultIndex: Integer;
   LSourceBase: Integer;
   LSource: Integer;
@@ -621,6 +654,8 @@ begin
           AResults[LResultIndex].Evidence[LEvidence].Contributions[LContribution];
         Inc(Result.Evidence[LTargetEvidence].Contributions[
           LTargetContribution].SourceIndex, LSourceBase);
+        Result.Evidence[LTargetEvidence].Contributions[
+          LTargetContribution].OccurrenceOrdinal := LTargetContribution;
       end;
     end;
     for LLink := 0 to High(AResults[LResultIndex].LinkEvidence) do
@@ -647,9 +682,11 @@ begin
     end;
     Inc(LSourceBase, Length(AResults[LResultIndex].SourceLengths));
   end;
+  SetLength(LEvidenceIsland, Length(Result.Evidence));
   BuildGroups(Result.Evidence, Result.LinkEvidence, Result.Islands,
-    LByteIsland);
-  BuildLinks(Result.LinkEvidence, Result.Islands, LByteIsland);
+    LEvidenceIsland);
+  BuildLinks(Result.Evidence, Result.LinkEvidence, Result.Islands,
+    LEvidenceIsland);
 end;
 
 function FindSpanEvidence(const AResult: TLearningResult;

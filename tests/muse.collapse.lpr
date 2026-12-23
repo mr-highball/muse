@@ -139,6 +139,44 @@ begin
   end;
 end;
 
+procedure CheckWideIsland(const ARoot: String);
+const
+  CPaths = 70;
+var
+  LModel: TMuseIslands;
+  LIndex: Integer;
+  LStore: TArgoStore;
+  LReply: TReplyGraph;
+begin
+  SetLength(LModel, 1);
+  LModel[0].Id := 1;
+  SetLength(LModel[0].Spans, CPaths + 1);
+  SetLength(LModel[0].Links, CPaths);
+  LModel[0].Spans[CPaths] := '?';
+  for LIndex := 0 to CPaths - 1 do
+  begin
+    LModel[0].Spans[LIndex] := IntToHex(LIndex, 4);
+    LModel[0].Links[LIndex].Cue := '?';
+    LModel[0].Links[LIndex].Target := 1;
+    LModel[0].Links[LIndex].Value := LModel[0].Spans[LIndex];
+    LModel[0].Links[LIndex].Support := 1;
+    LModel[0].Links[LIndex].Conflict := CPaths - 1;
+    LModel[0].Links[LIndex].Stops := 1;
+  end;
+  LStore := Stage(ARoot, 'wide', LModel);
+  try
+    LReply := Generate(LStore, '?', nil, DefaultGenerationOptions);
+    Check((LReply.Reason = grComplete) and (Length(LReply.Output) = 4),
+      'Failed to collapse a multi-piece island');
+    Check((LStore.IslandCount = 1) and (Length(LReply.Nodes[0].Domain) = CPaths),
+      'Solver pieces changed the learned domain');
+    LIndex := StrToInt('$' + String(LReply.Output));
+    Check((LIndex >= 0) and (LIndex < CPaths), 'Unexpected path after piece selection');
+  finally
+    LStore.Free;
+  end;
+end;
+
 procedure CheckEmpty(const ARoot: String);
 var
   LModel: TMuseIslands;
@@ -172,5 +210,6 @@ begin
   CheckContinuation(LRoot);
   CheckCycle(LRoot);
   CheckEmpty(LRoot);
+  CheckWideIsland(LRoot);
   WriteLn('PASS iterative WFC collapse');
 end.
