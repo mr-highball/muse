@@ -19,6 +19,7 @@ const
 
 function BaselineCase(const AIndex: Integer): TBaselineRequest;
 function BaselineExpectedByte(const AIndex: Integer): Byte;
+function BaselineAlternativeByte(const AIndex: Integer): Byte;
 
 implementation
 
@@ -118,6 +119,14 @@ const
     (Ord('s'), Ord('l'), Ord('a'), Ord('b'), $80);
 begin
   Result := CExpected[AIndex];
+end;
+
+function BaselineAlternativeByte(const AIndex: Integer): Byte;
+const
+  CAlternative: array[0..BaselineCaseCount - 1] of Byte =
+    (Ord('l'), Ord('s'), Ord('b'), Ord('a'), $7F);
+begin
+  Result := CAlternative[AIndex];
 end;
 
 end.

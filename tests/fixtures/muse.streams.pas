@@ -42,6 +42,16 @@ type
     function Read(var ABuffer; ACount: Integer): Integer; override;
   end;
 
+  THostileReadStream = class(TStream)
+  private
+    FExcess: Boolean;
+  public
+    constructor Create(const AExcess: Boolean);
+    function Read(var ABuffer; ACount: Integer): Integer; override;
+    function Seek(const AOffset: Int64; AOrigin: TSeekOrigin): Int64; override;
+    function Write(const ABuffer; ACount: Integer): Integer; override;
+  end;
+
 procedure CheckBytes(const AActual: TBytes; const AExpected: array of Byte;
   const AMessage: String);
 var
@@ -114,6 +124,37 @@ begin
   end;
   Result := inherited Read(ABuffer, ACount);
   Inc(FSuccessfulReads);
+end;
+
+constructor THostileReadStream.Create(const AExcess: Boolean);
+begin
+  inherited Create;
+  FExcess := AExcess;
+end;
+
+function THostileReadStream.Read(var ABuffer; ACount: Integer): Integer;
+begin
+  if FExcess then
+  begin
+    Result := ACount + 1;
+  end
+  else
+  begin
+    Result := -1;
+  end;
+end;
+
+function THostileReadStream.Seek(const AOffset: Int64;
+  AOrigin: TSeekOrigin): Int64;
+begin
+  Result := 0;
+  raise EStreamError.Create('Hostile stream cannot seek');
+end;
+
+function THostileReadStream.Write(const ABuffer; ACount: Integer): Integer;
+begin
+  Result := 0;
+  raise EWriteError.Create('Hostile stream is read-only');
 end;
 
 procedure CheckSplitMultilingualInput;
@@ -260,6 +301,30 @@ begin
   end;
 end;
 
+procedure CheckInvalidReadCounts;
+var
+  LExcess: THostileReadStream;
+  LNegative: THostileReadStream;
+  LRequest: TMuseRequest;
+  LResult: TMuseResult;
+begin
+  LExcess := THostileReadStream.Create(True);
+  LNegative := THostileReadStream.Create(False);
+  try
+    LRequest := Default(TMuseRequest);
+    SetLength(LRequest.Sources, 1);
+    LRequest.Sources[0] := LNegative;
+    LResult := RoundTripBytes(LRequest);
+    Check(LResult.Status = msInputError, 'Negative read count was accepted');
+    LRequest.Sources[0] := LExcess;
+    LResult := RoundTripBytes(LRequest);
+    Check(LResult.Status = msInputError, 'Excess read count was accepted');
+  finally
+    LNegative.Free;
+    LExcess.Free;
+  end;
+end;
+
 procedure CheckStreamBoundaries;
 begin
   CheckSplitMultilingualInput;
@@ -267,6 +332,7 @@ begin
   CheckSourceOrder(2);
   CheckSourceOrder(3);
   CheckReadFailure;
+  CheckInvalidReadCounts;
 end;
 
 end.

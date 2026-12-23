@@ -15,16 +15,17 @@ uses
   SysUtils;
 
 const
-  BaselineRevision = 'muse.local-sequence-baseline.v1';
+  BaselineRevision = 'muse.local-sequence-baseline.v2';
   MaximumBaselineSamples = 256;
   MaximumBaselineBytes = 65536;
   MaximumBaselinePrefixBytes = 4095;
+  MaximumBaselineOrder = 16;
 
 type
   TMuseByteSample = TBytes;
   TMuseByteSamples = array of TMuseByteSample;
 
-  TBaselineStatus = (bsInvalidRequest, bsModelRejected, bsSearchLimit,
+  TBaselineStatus = (bsInvalidRequest, bsModelRejected, bsNoEvidence, bsSearchLimit,
     bsContradiction, bsAdapterError, bsComplete);
 
   TBaselineRequest = record
@@ -52,15 +53,21 @@ type
     VocabularySize: Integer;
     StateCount: Integer;
     DecisionCount: Integer;
+    BackoffLength: Integer;
+    MatchedObservationCount: Integer;
+    SelectedSupport: Integer;
+    BestSupport: Integer;
+    BestTied: Boolean;
     VisiblePrefix: TBytes;
     Output: TBytes;
+    BestOutput: TBytes;
     CompletionReason: String;
     ElapsedMilliseconds: QWord;
   end;
 
 function RunLocalBaseline(const ARequest: TBaselineRequest): TBaselineReceipt;
 function ShuffleSampleOutcomes(const ASamples: TMuseByteSamples;
-  const ASeed: Cardinal): TMuseByteSamples;
+  const AOrder: Integer; const ASeed: Cardinal): TMuseByteSamples;
 function BaselineBytesDigest(const ABytes: TBytes): String;
 function BaselineSamplesDigest(const ASamples: TMuseByteSamples): String;
 function EncodeBaselineReceipt(const AReceipt: TBaselineReceipt;
@@ -69,48 +76,7 @@ function EncodeBaselineReceipt(const AReceipt: TBaselineReceipt;
 implementation
 
 uses
-  wfc,
-  wfc_model,
-  wfc_sequence,
-  wfc_sequence_graph,
-  wfc_sequence_learn;
-
-function ByteToken(const AValue: Byte): TWfcModelToken;
-const
-  CHex: array[0..15] of AnsiChar = '0123456789ABCDEF';
-begin
-  SetLength(Result, 3);
-  Result[1] := 'b';
-  Result[2] := CHex[AValue shr 4];
-  Result[3] := CHex[AValue and $0F];
-end;
-
-function TokenByte(const AToken: TWfcModelToken): Byte;
-var
-  LCode: Integer;
-begin
-  if Length(AToken) <> 3 then
-  begin
-    raise EConvertError.Create('Baseline token length is invalid');
-  end;
-  Val('$' + Copy(String(AToken), 2, 2), Result, LCode);
-  if (LCode <> 0) or (AToken[1] <> 'b') then
-  begin
-    raise EConvertError.Create('Baseline token is invalid');
-  end;
-end;
-
-function TokensForBytes(const ABytes: TBytes): TWfcModelTokens;
-var
-  LIndex: Integer;
-begin
-  Result := nil;
-  SetLength(Result, Length(ABytes));
-  for LIndex := 0 to High(ABytes) do
-  begin
-    Result[LIndex] := ByteToken(ABytes[LIndex]);
-  end;
-end;
+  muse.internal.baseline;
 
 procedure DigestByte(var AFirst, ASecond: Cardinal; const AValue: Byte);
 begin
@@ -187,47 +153,101 @@ begin
   end;
 end;
 
-function ShuffleSampleOutcomes(const ASamples: TMuseByteSamples;
-  const ASeed: Cardinal): TMuseByteSamples;
+function SameOutcomeContext(const ALeft, ARight: TBytes;
+  const AOrder: Integer): Boolean;
 var
+  LContextLength: Integer;
   LIndex: Integer;
-  LOutcomes: TBytes;
-  LTemporary: Byte;
+  LRightContextLength: Integer;
 begin
+  LContextLength := AOrder - 1;
+  if LContextLength > Length(ALeft) - 1 then
+  begin
+    LContextLength := Length(ALeft) - 1;
+  end;
+  LRightContextLength := AOrder - 1;
+  if LRightContextLength > Length(ARight) - 1 then
+  begin
+    LRightContextLength := Length(ARight) - 1;
+  end;
+  if LContextLength <> LRightContextLength then
+  begin
+    Exit(False);
+  end;
+  for LIndex := 0 to LContextLength - 1 do
+  begin
+    if ALeft[Length(ALeft) - LContextLength + LIndex - 1] <>
+        ARight[Length(ARight) - LContextLength + LIndex - 1] then
+    begin
+      Exit(False);
+    end;
+  end;
+  Result := True;
+end;
+
+function NextRandom(var AState: Cardinal): Cardinal;
+begin
+  if AState = 0 then
+  begin
+    AState := $9E3779B9;
+  end;
+  AState := AState xor (AState shl 13);
+  AState := AState xor (AState shr 17);
+  AState := AState xor (AState shl 5);
+  Result := AState;
+end;
+
+function ShuffleSampleOutcomes(const ASamples: TMuseByteSamples;
+  const AOrder: Integer; const ASeed: Cardinal): TMuseByteSamples;
+var
+  LGroup: array of Integer;
+  LGroupIndex: Integer;
+  LIndex: Integer;
+  LOther: Integer;
+  LRandom: Cardinal;
+  LSelected: Integer;
+  LState: Cardinal;
+  LTemporary: Byte;
+  LVisited: array of Boolean;
+begin
+  if AOrder < 1 then
+  begin
+    raise EArgumentException.Create('Baseline shuffle order must be positive');
+  end;
   Result := CopySamples(ASamples);
-  SetLength(LOutcomes, Length(Result));
+  SetLength(LVisited, Length(Result));
+  LState := ASeed;
   for LIndex := 0 to High(Result) do
   begin
     if Length(Result[LIndex]) = 0 then
     begin
       raise EArgumentException.Create('Baseline shuffle samples cannot be empty');
     end;
-    LOutcomes[LIndex] := Result[LIndex][High(Result[LIndex])];
-  end;
-  if Length(LOutcomes) > 1 then
-  begin
-    if (ASeed and 1) = 0 then
+    if LVisited[LIndex] then
     begin
-      LTemporary := LOutcomes[0];
-      for LIndex := 0 to High(LOutcomes) - 1 do
-      begin
-        LOutcomes[LIndex] := LOutcomes[LIndex + 1];
-      end;
-      LOutcomes[High(LOutcomes)] := LTemporary;
-    end
-    else
-    begin
-      LTemporary := LOutcomes[High(LOutcomes)];
-      for LIndex := High(LOutcomes) downto 1 do
-      begin
-        LOutcomes[LIndex] := LOutcomes[LIndex - 1];
-      end;
-      LOutcomes[0] := LTemporary;
+      Continue;
     end;
-  end;
-  for LIndex := 0 to High(Result) do
-  begin
-    Result[LIndex][High(Result[LIndex])] := LOutcomes[LIndex];
+    LGroup := nil;
+    for LOther := LIndex to High(Result) do
+    begin
+      if not LVisited[LOther] and
+          SameOutcomeContext(Result[LIndex], Result[LOther], AOrder) then
+      begin
+        LGroupIndex := Length(LGroup);
+        SetLength(LGroup, LGroupIndex + 1);
+        LGroup[LGroupIndex] := LOther;
+        LVisited[LOther] := True;
+      end;
+    end;
+    for LGroupIndex := High(LGroup) downto 1 do
+    begin
+      LRandom := NextRandom(LState);
+      LSelected := LRandom mod Cardinal(LGroupIndex + 1);
+      LTemporary := Result[LGroup[LGroupIndex]][High(Result[LGroup[LGroupIndex]])];
+      Result[LGroup[LGroupIndex]][High(Result[LGroup[LGroupIndex]])] :=
+        Result[LGroup[LSelected]][High(Result[LGroup[LSelected]])];
+      Result[LGroup[LSelected]][High(Result[LGroup[LSelected]])] := LTemporary;
+    end;
   end;
 end;
 
@@ -256,7 +276,7 @@ begin
     AMessage := 'Visible prefix length is outside the baseline limit';
     Exit;
   end;
-  if (ARequest.Order < 1) or (ARequest.Order > WFC_SEQUENCE_MAX_ORDER) then
+  if (ARequest.Order < 1) or (ARequest.Order > MaximumBaselineOrder) then
   begin
     AMessage := 'Sequence order is outside the WFC limit';
     Exit;
@@ -284,23 +304,12 @@ begin
   Result := True;
 end;
 
-function MakeCorpus(const ASamples: TMuseByteSamples): TWfcSequenceSamples;
-var
-  LIndex: Integer;
-begin
-  Result := nil;
-  SetLength(Result, Length(ASamples));
-  for LIndex := 0 to High(ASamples) do
-  begin
-    Result[LIndex] := MakeWfcSequenceSample(TokensForBytes(ASamples[LIndex]));
-  end;
-end;
-
 function ReasonForStatus(const AStatus: TBaselineStatus): String;
 begin
   case AStatus of
     bsInvalidRequest: Result := 'invalid-request';
     bsModelRejected: Result := 'model-rejected';
+    bsNoEvidence: Result := 'no-evidence';
     bsSearchLimit: Result := 'search-limit';
     bsContradiction: Result := 'contradiction';
     bsAdapterError: Result := 'adapter-error';
@@ -310,17 +319,9 @@ end;
 
 function RunLocalBaseline(const ARequest: TBaselineRequest): TBaselineReceipt;
 var
-  LCorpus: TWfcSequenceSamples;
-  LHistory: TBytes;
-  LGenerated: TWfcGeneratedSequence;
-  LGraph: TGraph;
   LIndex: Integer;
-  LModel: TWfcSequenceModel;
   LObservationCount: Integer;
-  LOptions: TGraphSolveOptions;
-  LReport: TGraphSolveReport;
-  LStart: QWord;
-  LValidation: TWfcSequenceGraphValidationReport;
+  LSolved: TBaselineReceipt;
 begin
   Result := Default(TBaselineReceipt);
   Result.Revision := BaselineRevision;
@@ -343,84 +344,38 @@ begin
   begin
     Exit;
   end;
-  if Length(ARequest.VisiblePrefix) < ARequest.Order - 1 then
-  begin
-    Result.CompletionReason := 'Insufficient visible history';
-    Exit;
-  end;
-  LHistory := Copy(ARequest.VisiblePrefix, Length(ARequest.VisiblePrefix) -
-    (ARequest.Order - 1), ARequest.Order - 1);
-  LStart := GetTickCount64;
-  LModel := nil;
-  LGraph := nil;
   try
-    try
-      LCorpus := MakeCorpus(ARequest.Training);
-      LModel := LearnSequenceModelCorpus(LCorpus, ARequest.Order, wmbOpen);
-      Result.TrainingObservationCount := LModel.ObservationCount;
-      Result.VocabularySize := LModel.PublicTokenCount;
-      Result.StateCount := LModel.StateCount;
-      LGraph := TGraph.Create;
-      LGraph.Reshape(Length(LHistory) + 1, 1, 1);
-      LGraph.WrapNeighbors := False;
-      LGraph.Seed := ARequest.Seed;
-      ApplySequenceModelToGraph(LModel, LGraph, wseFragment);
-      if Length(LHistory) > 0 then
-      begin
-        IntersectSequencePrefix(LModel, LGraph, TokensForBytes(LHistory));
-      end;
-      LOptions := DefaultGraphSolveOptions;
-      LOptions.MaxBacktracks := ARequest.MaxBacktracks;
-      if not LGraph.TrySolve(LOptions, LReport) then
-      begin
-        if LReport.Status = gssBacktrackLimit then
-        begin
-          Result.Status := bsSearchLimit;
-        end
-        else
-        begin
-          Result.Status := bsContradiction;
-        end;
-        Result.CompletionReason := ReasonForStatus(Result.Status);
-        Exit;
-      end;
-      if Length(LReport.Passes) > 0 then
-      begin
-        Result.DecisionCount := LReport.Passes[High(LReport.Passes)].Decisions;
-      end;
-      LGenerated := Default(TWfcGeneratedSequence);
-      if not CaptureSolvedSequence(LModel, LGraph, wseFragment, LGenerated,
-          LValidation) then
-      begin
-        Result.Status := bsAdapterError;
-        Result.CompletionReason := DescribeSequenceGraphIssue(LValidation.Issue);
-        Exit;
-      end;
-      if Length(LGenerated.Tokens) <> Length(LHistory) + 1 then
-      begin
-        raise Exception.Create('WFC returned an unexpected baseline length');
-      end;
-      SetLength(Result.Output, 1);
-      Result.Output[0] := TokenByte(LGenerated.Tokens[High(LGenerated.Tokens)]);
-      Result.Status := bsComplete;
-      Result.CompletionReason := ReasonForStatus(Result.Status);
-    except
-      on LException: EWfcSequence do
-      begin
-        Result.Status := bsModelRejected;
-        Result.CompletionReason := LException.Message;
-      end;
-      on LException: Exception do
-      begin
-        Result.Status := bsAdapterError;
-        Result.CompletionReason := LException.Message;
-      end;
+    LSolved := SolveLocalBaseline(ARequest, LObservationCount);
+  except
+    on LException: EOutOfMemory do
+    begin
+      raise;
     end;
-  finally
-    LGraph.Free;
-    LModel.Free;
-    Result.ElapsedMilliseconds := GetTickCount64 - LStart;
+    on LException: EExternal do
+    begin
+      raise;
+    end;
+    on LException: Exception do
+    begin
+      Result.Status := bsAdapterError;
+      Result.CompletionReason := LException.Message;
+      Exit;
+    end;
   end;
+  Result.Status := LSolved.Status;
+  Result.TrainingObservationCount := LSolved.TrainingObservationCount;
+  Result.VocabularySize := LSolved.VocabularySize;
+  Result.StateCount := LSolved.StateCount;
+  Result.DecisionCount := LSolved.DecisionCount;
+  Result.BackoffLength := LSolved.BackoffLength;
+  Result.MatchedObservationCount := LSolved.MatchedObservationCount;
+  Result.SelectedSupport := LSolved.SelectedSupport;
+  Result.BestSupport := LSolved.BestSupport;
+  Result.BestTied := LSolved.BestTied;
+  Result.Output := LSolved.Output;
+  Result.BestOutput := LSolved.BestOutput;
+  Result.CompletionReason := LSolved.CompletionReason;
+  Result.ElapsedMilliseconds := LSolved.ElapsedMilliseconds;
 end;
 
 function HexBytes(const ABytes: TBytes): String;
@@ -434,31 +389,58 @@ begin
   end;
 end;
 
+function EscapeReceiptText(const AText: String): String;
+var
+  LByte: Byte;
+  LIndex: Integer;
+begin
+  Result := '';
+  for LIndex := 1 to Length(AText) do
+  begin
+    LByte := Ord(AText[LIndex]);
+    if (LByte >= 32) and (LByte <= 126) and
+        not (AText[LIndex] in ['%', '=', #92]) then
+    begin
+      Result := Result + AText[LIndex];
+    end
+    else
+    begin
+      Result := Result + '%' + IntToHex(LByte, 2);
+    end;
+  end;
+end;
+
 function EncodeBaselineReceipt(const AReceipt: TBaselineReceipt;
   const AIncludeTiming: Boolean): String;
 begin
   Result :=
-    'revision=' + AReceipt.Revision + LineEnding +
-    'fixture=' + AReceipt.FixtureId + LineEnding +
-    'model=' + AReceipt.ModelRevision + LineEnding +
-    'training-digest=' + AReceipt.TrainingDigest + LineEnding +
-    'prompt-digest=' + AReceipt.PromptDigest + LineEnding +
-    'status=' + ReasonForStatus(AReceipt.Status) + LineEnding +
-    'seed=' + UIntToStr(AReceipt.Seed) + LineEnding +
-    'order=' + IntToStr(AReceipt.Order) + LineEnding +
-    'max-backtracks=' + IntToStr(AReceipt.MaxBacktracks) + LineEnding +
-    'samples=' + IntToStr(AReceipt.TrainingSampleCount) + LineEnding +
-    'observations=' + IntToStr(AReceipt.TrainingObservationCount) + LineEnding +
-    'vocabulary=' + IntToStr(AReceipt.VocabularySize) + LineEnding +
-    'states=' + IntToStr(AReceipt.StateCount) + LineEnding +
-    'decisions=' + IntToStr(AReceipt.DecisionCount) + LineEnding +
-    'visible=' + HexBytes(AReceipt.VisiblePrefix) + LineEnding +
-    'output=' + HexBytes(AReceipt.Output) + LineEnding +
-    'reason=' + AReceipt.CompletionReason + LineEnding;
+    'revision=' + EscapeReceiptText(AReceipt.Revision) + #10 +
+    'fixture=' + EscapeReceiptText(AReceipt.FixtureId) + #10 +
+    'model=' + EscapeReceiptText(AReceipt.ModelRevision) + #10 +
+    'training-digest=' + AReceipt.TrainingDigest + #10 +
+    'prompt-digest=' + AReceipt.PromptDigest + #10 +
+    'status=' + ReasonForStatus(AReceipt.Status) + #10 +
+    'seed=' + UIntToStr(AReceipt.Seed) + #10 +
+    'order=' + IntToStr(AReceipt.Order) + #10 +
+    'max-backtracks=' + IntToStr(AReceipt.MaxBacktracks) + #10 +
+    'samples=' + IntToStr(AReceipt.TrainingSampleCount) + #10 +
+    'observations=' + IntToStr(AReceipt.TrainingObservationCount) + #10 +
+    'vocabulary=' + IntToStr(AReceipt.VocabularySize) + #10 +
+    'states=' + IntToStr(AReceipt.StateCount) + #10 +
+    'decisions=' + IntToStr(AReceipt.DecisionCount) + #10 +
+    'backoff-length=' + IntToStr(AReceipt.BackoffLength) + #10 +
+    'matched-observations=' + IntToStr(AReceipt.MatchedObservationCount) + #10 +
+    'selected-support=' + IntToStr(AReceipt.SelectedSupport) + #10 +
+    'best-support=' + IntToStr(AReceipt.BestSupport) + #10 +
+    'best-tied=' + IntToStr(Ord(AReceipt.BestTied)) + #10 +
+    'visible=' + HexBytes(AReceipt.VisiblePrefix) + #10 +
+    'output=' + HexBytes(AReceipt.Output) + #10 +
+    'best-output=' + HexBytes(AReceipt.BestOutput) + #10 +
+    'reason=' + EscapeReceiptText(AReceipt.CompletionReason) + #10;
   if AIncludeTiming then
   begin
     Result := Result + 'elapsed-ms=' + UIntToStr(AReceipt.ElapsedMilliseconds) +
-      LineEnding;
+      #10;
   end;
 end;
 

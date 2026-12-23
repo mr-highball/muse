@@ -143,7 +143,16 @@ begin
     Check(LSource.Position = 0, 'Invalid requests consumed input');
     LRequest.Limits.MaxBacktracks := 0;
     LRequest.Limits.MaxOutputBytes := -1;
-    CheckFailure(RoundTripBytes(LRequest), msInvalidRequest);
+    LResult := RoundTripBytes(LRequest);
+    CheckFailure(LResult, msInvalidRequest);
+    Check(LResult.ModelRevision = ByteProbeRevision,
+      'Invalid request omitted the probe revision');
+    LRequest.Limits.MaxOutputBytes := MaximumProbeBytes + 1;
+    LResult := RoundTripBytes(LRequest);
+    CheckFailure(LResult, msInvalidRequest);
+    Check(LResult.ModelRevision = ByteProbeRevision,
+      'Oversized request omitted the probe revision');
+    Check(LSource.Position = 0, 'Oversized request consumed input');
     LRequest.Limits.MaxOutputBytes := 5;
     CheckFailure(RoundTripBytes(LRequest), msByteLimit);
     Check(LSource.Position = 6, 'Budget rejection read past the lookahead byte');

@@ -64,8 +64,8 @@ var
 begin
   LResult := ResolvePath(Fork, 0, 1, 2, 42);
   Check(LResult.Status = psSolved, 'A listed edge must work');
-  LResult := ResolvePath(Fork, 3, 0, 2, 42);
-  Check(LResult.Status = psContradiction, 'A sink cannot point back to the start');
+  LResult := ResolvePath(Fork, 1, 0, 2, 42);
+  Check(LResult.Status = psContradiction, 'An inverse edge became legal');
   Check(Length(LResult.States) = 0, 'A failed solve returned stale states');
   LResult := ResolvePath(Fork, 0, 3, 2, 42);
   Check(LResult.Status = psContradiction, 'A missing edge became a shortcut');
@@ -77,6 +77,8 @@ begin
   Check(LResult.Status = psSolved, 'Self-loop at maximum length failed');
   Check(Length(LResult.States) = MaximumPathLength, 'Maximum length was truncated');
   Check(LResult.States[1] = High(Cardinal), 'Full-width state ID was truncated');
+  LResult := ResolvePath([Fork[0], Fork[0]], 0, 1, 2, 42);
+  Check(LResult.Status = psSolved, 'Duplicate transitions changed the path');
 end;
 
 begin

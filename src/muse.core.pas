@@ -16,6 +16,8 @@ uses
   SysUtils;
 
 const
+  { This standalone diagnostic boundary exercises byte transport and WFC
+    wiring. Muse inference uses muse.model and muse.generation instead. }
   { Bound the native path probe before allocating WFC cells. }
   MaximumPathLength = 1024;
   { Local bounds for the exact, in-memory sequence probe. }
@@ -73,7 +75,8 @@ type
   sample, even across short reads. A zero read ends the source. SourceLengths
   frames Output, including empty sources. Failure publishes neither array.
   Streams stay advanced, including one lookahead byte on byte limit failure.
-  Zero limits select MaximumProbeBytes and no backtracking per sample.
+  Zero limits select MaximumProbeBytes and no backtracking per sample. A
+  positive byte limit above MaximumProbeBytes is rejected before reading.
   The probe accepts an empty revision or ByteProbeRevision and no prior graph. }
 function RoundTripBytes(const ARequest: TMuseRequest): TMuseResult;
 
@@ -84,6 +87,10 @@ function ResolvePath(const ATransitions: array of TTransition;
   const AFirst, ALast: Cardinal; const ALength: Integer; const ASeed: Cardinal): TPathResult;
 
 implementation
+
+{ Search-limit values are defensive mappings of the shared WFC solver. The
+  current locked byte replay and one-dimensional path topology do not require
+  backtracking in their ordinary valid cases. }
 
 uses
   muse.internal.bytes,

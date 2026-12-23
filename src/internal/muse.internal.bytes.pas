@@ -15,6 +15,8 @@ uses
   muse.core;
 
 function ProbeSequence(const ARequest: TMuseRequest): TMuseResult;
+function EncodeByteToken(const AValue: Byte): AnsiString;
+function TryDecodeByteToken(const AToken: AnsiString; out AValue: Byte): Boolean;
 
 implementation
 
@@ -39,6 +41,39 @@ type
     property Status: TMuseStatus read FStatus;
   end;
 
+function EncodeByteToken(const AValue: Byte): AnsiString;
+const
+  CHex: array[0..15] of AnsiChar = '0123456789ABCDEF';
+begin
+  SetLength(Result, 3);
+  Result[1] := 'b';
+  Result[2] := CHex[AValue shr 4];
+  Result[3] := CHex[AValue and $0F];
+end;
+
+function TryDecodeByteToken(const AToken: AnsiString; out AValue: Byte): Boolean;
+const
+  CHex = '0123456789ABCDEF';
+var
+  LHigh: Integer;
+  LLow: Integer;
+begin
+  Result := False;
+  AValue := 0;
+  if (Length(AToken) <> 3) or (AToken[1] <> 'b') then
+  begin
+    Exit;
+  end;
+  LHigh := Pos(AToken[2], CHex) - 1;
+  LLow := Pos(AToken[3], CHex) - 1;
+  if (LHigh < 0) or (LLow < 0) then
+  begin
+    Exit;
+  end;
+  AValue := LHigh * 16 + LLow;
+  Result := True;
+end;
+
 constructor EProbeFailure.Create(const AStatus: TMuseStatus; const AMessage: String);
 begin
   inherited Create(AMessage);
@@ -60,6 +95,11 @@ begin
   if (ARequest.Limits.MaxOutputBytes < 0) or (ARequest.Limits.MaxBacktracks < 0) then
   begin
     raise EProbeFailure.Create(msInvalidRequest, 'Limits must be nonnegative');
+  end;
+  if ARequest.Limits.MaxOutputBytes > MaximumProbeBytes then
+  begin
+    raise EProbeFailure.Create(msInvalidRequest,
+      Format('The byte probe accepts at most %d output bytes', [MaximumProbeBytes]));
   end;
   if Length(ARequest.Sources) > MaximumProbeSources then
   begin
@@ -147,7 +187,7 @@ begin
       LByte := LBuffer[LIndex];
       if LVocabulary[LByte] = '' then
       begin
-        LVocabulary[LByte] := 'b' + IntToHex(LByte, 2);
+        LVocabulary[LByte] := EncodeByteToken(LByte);
       end;
       Result[LSample].Tokens[LIndex] := LVocabulary[LByte];
     end;
@@ -155,26 +195,6 @@ begin
     Inc(LSample);
   end;
   SetLength(Result, LSample);
-end;
-
-function DecodeByte(const AToken: TWfcModelToken): Byte;
-const
-  CHex = '0123456789ABCDEF';
-var
-  LHigh: Integer;
-  LLow: Integer;
-begin
-  if (Length(AToken) <> 3) or (AToken[1] <> 'b') then
-  begin
-    raise EProbeFailure.Create(msAdapterError, 'Invalid byte token');
-  end;
-  LHigh := Pos(AToken[2], CHex) - 1;
-  LLow := Pos(AToken[3], CHex) - 1;
-  if (LHigh < 0) or (LLow < 0) then
-  begin
-    raise EProbeFailure.Create(msAdapterError, 'Invalid byte token digits');
-  end;
-  Result := LHigh * 16 + LLow;
 end;
 
 procedure SolveSample(const AModel: TWfcSequenceModel; const ATokens: TWfcModelTokens;
@@ -186,6 +206,7 @@ var
   LSequence: TWfcGeneratedSequence;
   LValidation: TWfcSequenceGraphValidationReport;
   LIndex: Integer;
+  LByte: Byte;
 begin
   LSequence := Default(TWfcGeneratedSequence);
   LGraph := TGraph.Create;
@@ -216,7 +237,11 @@ begin
     end;
     for LIndex := 0 to High(LSequence.Tokens) do
     begin
-      AOutput[AOffset + LIndex] := DecodeByte(LSequence.Tokens[LIndex]);
+      if not TryDecodeByteToken(LSequence.Tokens[LIndex], LByte) then
+      begin
+        raise EProbeFailure.Create(msAdapterError, 'Invalid byte token');
+      end;
+      AOutput[AOffset + LIndex] := LByte;
     end;
   finally
     LGraph.Free;
@@ -267,9 +292,9 @@ var
 begin
   Result := Default(TMuseResult);
   Result.Seed := ARequest.Seed;
+  Result.ModelRevision := ByteProbeRevision;
   try
     ValidateRequest(ARequest);
-    Result.ModelRevision := ByteProbeRevision;
     LSamples := CollectSamples(ARequest, Result);
     ReplaySamples(LSamples, ARequest, Result);
     Result.Status := msComplete;

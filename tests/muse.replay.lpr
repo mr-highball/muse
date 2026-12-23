@@ -43,18 +43,42 @@ var
   LStream: TBytesStream;
 begin
   Result := nil;
+  if (AChunkSize < 1) or (AChunkSize > SizeOf(LBuffer)) then
+  begin
+    raise EArgumentException.Create('Chunk size is outside the test buffer');
+  end;
+  SetLength(Result, Length(ABytes));
+  LIndex := 0;
   LStream := TBytesStream.Create(ABytes);
   try
     repeat
       LCount := LStream.Read(LBuffer, AChunkSize);
-      for LIndex := 0 to LCount - 1 do
+      if LCount > 0 then
       begin
-        SetLength(Result, Length(Result) + 1);
-        Result[High(Result)] := LBuffer[LIndex];
+        Move(LBuffer[0], Result[LIndex], LCount);
+        Inc(LIndex, LCount);
       end;
     until LCount = 0;
   finally
     LStream.Free;
+  end;
+end;
+
+function ContainsBytes(const AHaystack, ANeedle: TBytes): Boolean;
+var
+  LIndex: Integer;
+begin
+  Result := False;
+  if (Length(ANeedle) = 0) or (Length(ANeedle) > Length(AHaystack)) then
+  begin
+    Exit;
+  end;
+  for LIndex := 0 to Length(AHaystack) - Length(ANeedle) do
+  begin
+    if CompareMem(@AHaystack[LIndex], @ANeedle[0], Length(ANeedle)) then
+    begin
+      Exit(True);
+    end;
   end;
 end;
 
@@ -128,9 +152,8 @@ begin
     for LSample := 0 to High(LRequest.Training) do
     begin
       Inc(LTrainingObservations, Length(LRequest.Training[LSample]));
-      Check((Length(LRequest.Training[LSample]) <> Length(LRequest.VisiblePrefix) + 1) or
-        not CompareMem(@LRequest.Training[LSample][0], @LRequest.VisiblePrefix[0],
-        Length(LRequest.VisiblePrefix)), 'Held-out prefix occurs in the training set');
+      Check(not ContainsBytes(LRequest.Training[LSample], LRequest.VisiblePrefix),
+        'Held-out prefix occurs in the training set');
       Check(Length(LRequest.Training[LSample]) >= 3,
         'Control sample is too short for local history');
       Check((LRequest.Training[LSample][High(LRequest.Training[LSample]) - 2] =
@@ -162,7 +185,8 @@ begin
 
     LControl := LRequest;
     LControl.FixtureId := LControl.FixtureId + '.shuffled';
-    LControl.Training := ShuffleSampleOutcomes(LRequest.Training, 7);
+    LControl.Training := ShuffleSampleOutcomes(LRequest.Training,
+      LRequest.Order, 8);
     Check(BaselineSamplesDigest(LControl.Training) <>
       BaselineSamplesDigest(LRequest.Training),
       'Shuffle did not break the association');
@@ -187,12 +211,162 @@ begin
     WriteLn('case=', LCase, ' elapsed-ms=', LReceipt.ElapsedMilliseconds,
       ' control-ms=', LControlReceipt.ElapsedMilliseconds);
     Result := Result + EncodeBaselineReceipt(LReceipt) +
-      'expected=' + IntToHex(LExpected, 2) + LineEnding +
-      'matched=' + IntToStr(Ord(LReceipt.Output[0] = LExpected)) + LineEnding +
-      'control-output=' + IntToHex(LControlReceipt.Output[0], 2) + LineEnding +
-      '--' + LineEnding;
+      'expected=' + IntToHex(LExpected, 2) + #10 +
+      'matched=' + IntToStr(Ord(LReceipt.Output[0] = LExpected)) + #10 +
+      'control-output=' + IntToHex(LControlReceipt.Output[0], 2) + #10 +
+      '--' + #10;
   end;
-  Result := Result + 'correct=' + IntToStr(LCorrect) + '/' + IntToStr(BaselineCaseCount) + LineEnding;
+  Result := Result + 'correct=' + IntToStr(LCorrect) + '/' +
+    IntToStr(BaselineCaseCount) + #10;
+end;
+
+function BytesOf(const AText: RawByteString): TBytes;
+begin
+  Result := nil;
+  SetLength(Result, Length(AText));
+  if Length(AText) > 0 then
+  begin
+    Move(AText[1], Result[0], Length(AText));
+  end;
+end;
+
+function Request(const ATraining: array of RawByteString;
+  const APrefix: RawByteString; const AOrder: Integer): TBaselineRequest;
+var
+  LIndex: Integer;
+begin
+  Result := Default(TBaselineRequest);
+  Result.FixtureId := 'boundary';
+  Result.ModelRevision := 'boundary.v1';
+  Result.VisiblePrefix := BytesOf(APrefix);
+  Result.Order := AOrder;
+  Result.Seed := 42;
+  Result.MaxBacktracks := 64;
+  SetLength(Result.Training, Length(ATraining));
+  for LIndex := 0 to High(ATraining) do
+  begin
+    Result.Training[LIndex] := BytesOf(ATraining[LIndex]);
+  end;
+end;
+
+procedure CheckBoundaryCases;
+var
+  LXCount: Integer;
+  LIndex: Integer;
+  LReceipt: TBaselineReceipt;
+  LRequest: TBaselineRequest;
+  LText: String;
+begin
+  LReceipt := RunLocalBaseline(Request(['aQX', 'bQY'], 'aQ', 3));
+  Check((LReceipt.Status = bsComplete) and (LReceipt.Output[0] = Ord('X')),
+    'Short order-3 samples cannot predict');
+  LReceipt := RunLocalBaseline(Request(['XabY'], 'ab', 3));
+  Check((LReceipt.Status = bsComplete) and (LReceipt.Output[0] = Ord('Y')),
+    'Interior short history cannot predict');
+  LReceipt := RunLocalBaseline(Request(['AB'], 'A', 2));
+  Check((LReceipt.Status = bsComplete) and (LReceipt.Output[0] = Ord('B')),
+    'Order-2 sample cannot predict');
+  LXCount := 0;
+  for LIndex := 1 to 64 do
+  begin
+    LRequest := Request(['AX', 'AX', 'AX', 'AY'], 'A', 2);
+    LRequest.Seed := LIndex;
+    LReceipt := RunLocalBaseline(LRequest);
+    Inc(LXCount, Ord(LReceipt.Output[0] = Ord('X')));
+    Check((LReceipt.BestOutput[0] = Ord('X')) and
+      (LReceipt.BestSupport = 3) and
+      (LReceipt.MatchedObservationCount = 4),
+      'Maximum-likelihood baseline statistics changed');
+  end;
+  Check((LXCount > 32) and (LXCount < 64),
+    'Weighted WFC baseline ignored or fixed its empirical counts');
+  LReceipt := RunLocalBaseline(Request(['AB', 'AC'], 'AZ', 3));
+  Check((LReceipt.Status = bsComplete) and
+    (LReceipt.BackoffLength < 2) and (LReceipt.Status <> bsAdapterError),
+    'Unknown history did not back off cleanly');
+  LRequest := Request(['AB'], 'A', 2);
+  LRequest.FixtureId := 'line'#10'break';
+  LText := EncodeBaselineReceipt(RunLocalBaseline(LRequest));
+  Check(Pos('fixture=line%0Abreak'#10, LText) > 0,
+    'Receipt did not escape its line field');
+  Check(Pos(#13, LText) = 0, 'Receipt is not canonical LF text');
+  LRequest.Order := 0;
+  Check(RunLocalBaseline(LRequest).Status = bsInvalidRequest,
+    'Order zero was accepted');
+  LRequest.Order := MaximumBaselineOrder + 1;
+  Check(RunLocalBaseline(LRequest).Status = bsInvalidRequest,
+    'Oversized order was accepted');
+  LRequest := Request(['AB'], 'A', 2);
+  LRequest.MaxBacktracks := -1;
+  Check(RunLocalBaseline(LRequest).Status = bsInvalidRequest,
+    'Negative backtrack limit was accepted');
+  LRequest := Request(['AB'], 'A', 2);
+  SetLength(LRequest.Training, MaximumBaselineSamples + 1);
+  for LIndex := 0 to High(LRequest.Training) do
+  begin
+    LRequest.Training[LIndex] := BytesOf('A');
+  end;
+  Check(RunLocalBaseline(LRequest).Status = bsInvalidRequest,
+    'Oversized sample count was accepted');
+  LRequest := Request(['AB'], 'A', 2);
+  SetLength(LRequest.Training[0], MaximumBaselineBytes + 1);
+  FillByte(LRequest.Training[0][0], Length(LRequest.Training[0]), Ord('A'));
+  Check(RunLocalBaseline(LRequest).Status = bsInvalidRequest,
+    'Oversized training corpus was accepted');
+  try
+    ReadWithChunks(BytesOf('unsafe'), 17);
+    Check(False, 'Oversized chunk was accepted');
+  except
+    on EArgumentException do
+    begin
+    end;
+  end;
+end;
+
+procedure CheckStratifiedShuffle;
+var
+  LChanged: Integer;
+  LIndex: Integer;
+  LOriginal: TMuseByteSamples;
+  LSeed: Cardinal;
+  LShuffled: TMuseByteSamples;
+  LShort: TMuseByteSamples;
+begin
+  SetLength(LOriginal, 20);
+  for LIndex := 0 to High(LOriginal) do
+  begin
+    if LIndex < 10 then
+    begin
+      LOriginal[LIndex] := BytesOf('abX');
+    end
+    else
+    begin
+      LOriginal[LIndex] := BytesOf('abY');
+    end;
+  end;
+  for LSeed := 1 to 3 do
+  begin
+    LShuffled := ShuffleSampleOutcomes(LOriginal, 3, LSeed);
+    CheckSameBytes(ByteHistogram(LOriginal), ByteHistogram(LShuffled),
+      'Stratified shuffle changed byte counts');
+    LChanged := 0;
+    for LIndex := 0 to High(LOriginal) do
+    begin
+      Inc(LChanged, Ord(LOriginal[LIndex][2] <> LShuffled[LIndex][2]));
+      Check((LShuffled[LIndex][0] = Ord('a')) and
+        (LShuffled[LIndex][1] = Ord('b')),
+        'Stratified shuffle changed local history');
+    end;
+    Check(LChanged >= 4, 'Stratified shuffle retained almost all associations');
+  end;
+  SetLength(LShort, 2);
+  LShort[0] := BytesOf('aX');
+  LShort[1] := BytesOf('bY');
+  LShuffled := ShuffleSampleOutcomes(LShort, 3, 1);
+  CheckSameBytes(LShort[0], LShuffled[0],
+    'Short unequal contexts were mixed');
+  CheckSameBytes(LShort[1], LShuffled[1],
+    'Short unequal contexts were mixed');
 end;
 
 procedure RunSelfTest;
@@ -228,6 +402,8 @@ begin
 end;
 
 begin
+  CheckBoundaryCases;
+  CheckStratifiedShuffle;
   if ParamCount = 0 then
   begin
     RunSelfTest;
