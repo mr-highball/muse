@@ -16,7 +16,7 @@ uses
   muse.model;
 
 const
-  LearningVersion = 'muse.learn.v4';
+  LearningVersion = 'muse.learn.v5';
   DefaultMaximumSpan = 16;
   DefaultMaximumDistance = 16;
   DefaultMaximumEvidence = 65536;
@@ -35,6 +35,7 @@ type
     MaxEvidence: Integer;
     MaxLinks: Integer;
     MaxProvenance: Integer;
+    Workers: Integer;
   end;
 
   TSourceContribution = record
@@ -68,6 +69,10 @@ type
 
   TLearningResult = record
     Limits: TLearningLimits;
+    Adaptive: Boolean;
+    InternalStops: Int64;
+    EvidenceBytes: Int64;
+    WorkersUsed: Integer;
     DroppedProvenance: Int64;
     ConsolidationRounds: Integer;
     Consolidated: Integer;
@@ -112,7 +117,9 @@ implementation
 uses
   SysUtils,
   Math,
-  fpsha256;
+  fpsha256,
+  muse.spatial,
+  muse.corpus;
 
 type
   TIndices = array of Integer;
@@ -141,6 +148,10 @@ type
   TLearner = class
   private
     FData: TLearningResult;
+    FCorpus: TCorpus;
+    FRecount: Boolean;
+    FEnds: TIndex;
+    FEndCounts: array of TContextCount;
     FSpans: TIndex;
     FContexts: TIndex;
     FLinks: TIndex;
@@ -171,13 +182,14 @@ begin
   Result.MaxEvidence := DefaultMaximumEvidence;
   Result.MaxLinks := DefaultMaximumLinks;
   Result.MaxProvenance := 8;
+  Result.Workers := 2;
 end;
 
 function EffectiveLearningLimits(const ALimits: TLearningLimits): TLearningLimits;
 begin
   Result := DefaultLearningLimits;
   if (ALimits.MaxSpan = 0) and (ALimits.MaxDistance = 0) and (ALimits.MaxEvidence = 0)
-    and (ALimits.MaxLinks = 0) and (ALimits.MaxProvenance = 0) then
+    and (ALimits.MaxLinks = 0) and (ALimits.MaxProvenance = 0) and (ALimits.Workers = 0) then
   begin
     Exit;
   end;
@@ -185,7 +197,7 @@ begin
     or (ALimits.MaxDistance < 0) or (ALimits.MaxDistance > 4096)
     or (ALimits.MaxEvidence < 0) or (ALimits.MaxEvidence > 16777216)
     or (ALimits.MaxLinks < 0) or (ALimits.MaxLinks > 16777216)
-    or (ALimits.MaxProvenance < 0) then
+    or (ALimits.MaxProvenance < 0) or (ALimits.Workers < 0) or (ALimits.Workers > 16) then
   begin
     raise EArgumentException.Create('Invalid learning limits');
   end;
@@ -202,9 +214,10 @@ begin
   begin
     Result.MaxLinks := ALimits.MaxLinks;
   end;
-  if ALimits.MaxProvenance > 0 then
+  Result.MaxProvenance := ALimits.MaxProvenance;
+  if ALimits.Workers > 0 then
   begin
-    Result.MaxProvenance := ALimits.MaxProvenance;
+    Result.Workers := ALimits.Workers;
   end;
 end;
 
@@ -332,6 +345,23 @@ begin
     Inc(FData.PrunedLinks);
     Exit;
   end;
+  { End-only contexts never preempt real successors in the global budget. }
+  if AWidth = 0 then
+  begin
+    LId := FEnds.Locate(ACue, AGiven, FData.Limits.MaxLinks);
+    if LId < 0 then
+    begin
+      Inc(FData.PrunedLinks);
+      Exit;
+    end;
+    if LId >= Length(FEndCounts) then
+    begin
+      SetLength(FEndCounts, Length(FEnds.Keys));
+    end;
+    Trace(FEndCounts[LId].Contributions, FPosition + 1, FEndCounts[LId].Ends);
+    Inc(FEndCounts[LId].Ends);
+    Exit;
+  end;
   LId := FContexts.Locate(ACue, AGiven, FData.Limits.MaxLinks);
   if LId < 0 then
   begin
@@ -348,15 +378,7 @@ begin
   begin
     Inc(FCounts[LId].Trials);
   end;
-  if AWidth = 0 then
-  begin
-    Trace(FCounts[LId].Contributions, FPosition + 1, FCounts[LId].Ends);
-    Inc(FCounts[LId].Ends);
-  end
-  else
-  begin
-    RecordLink(LId, AValue, ALast, FPosition - AWidth + 1);
-  end;
+  RecordLink(LId, AValue, ALast, FPosition - AWidth + 1);
 end;
 
 procedure TLearner.Consume(const AByte: Byte; const ALast: Boolean);
@@ -515,11 +537,18 @@ begin
     LHash.Update(@LBuffer[0], LRead);
     if ASource.Selected then
     begin
+      FCorpus.Append(LBuffer, LRead);
       for LIndex := 0 to LRead - 1 do
       begin
+        if FRecount then
+        begin
+          Break;
+        end;
         if FData.SourceLengths[FSource] + LIndex > 0 then
         begin
           Consume(LLast, False);
+          FRecount := (FData.SelectedBytes + LIndex >= 2048) and
+            ((FData.PrunedEvidence > 0) or (FData.PrunedLinks > 0));
         end;
         LLast := LBuffer[LIndex];
       end;
@@ -527,7 +556,7 @@ begin
     end;
     Inc(FData.SourceLengths[FSource], LRead);
   until False;
-  if ASource.Selected and (FData.SourceLengths[FSource] > 0) then
+  if ASource.Selected and not FRecount and (FData.SourceLengths[FSource] > 0) then
   begin
     Consume(LLast, True);
   end;
@@ -544,6 +573,23 @@ var
   LId: Integer;
   LKey: TKey;
 begin
+  for LIndex := 0 to FEnds.Count - 1 do
+  begin
+    LKey := FEnds.Keys[LIndex];
+    LContext := FContexts.Locate(LKey.Left, LKey.Right, FData.Limits.MaxLinks);
+    if LContext < 0 then
+    begin
+      Inc(FData.PrunedLinks, FEndCounts[LIndex].Ends);
+      Continue;
+    end;
+    if LContext >= Length(FCounts) then
+    begin
+      SetLength(FCounts, Length(FContexts.Keys));
+    end;
+    Inc(FCounts[LContext].Trials, FEndCounts[LIndex].Ends);
+    FCounts[LContext].Ends := FEndCounts[LIndex].Ends;
+    FCounts[LContext].Contributions := FEndCounts[LIndex].Contributions;
+  end;
   { Give positive-length continuations first call on the link budget. }
   for LIndex := 0 to FContexts.Count - 1 do
   begin
@@ -719,23 +765,18 @@ begin
   Result := -1;
 end;
 
-type
-  TAttraction = record
-    Left: Integer;
-    Right: Integer;
-    Weight: Int64;
-  end;
-
 procedure Consolidate(var AData: TLearningResult; const ASources, ATargets: TIndices;
-  out AGroup: TIndices);
+  out AGroup: TIndices; out APoints: TPositions);
 const
   CScale = 1000000;
   CMinimumEdge = 350000;
   CMinimumAffinity = 700000;
 var
-  LEdges: array of TAttraction;
+  LEdges: TAttractions;
+  LDistance: Integer;
   LPairs: TIndex;
   LMass: array of Int64;
+  LContainment: array of Int64;
   LPair: Integer;
   LScore: Int64;
   LSize: TIndices;
@@ -785,7 +826,7 @@ var
       LSupport := LSupport div 10;
     end;
     LWeight := (LSupport * LScale) div LMaximum;
-    if LWeight < CMinimumEdge then
+    if LWeight < 1000 then
     begin
       Exit;
     end;
@@ -795,6 +836,10 @@ var
     end;
     LEdges[LEdgeCount].Left := ALeft;
     LEdges[LEdgeCount].Right := ARight;
+    if AContainment then
+    begin
+      LWeight := -LWeight;
+    end;
     LEdges[LEdgeCount].Weight := LWeight;
     Inc(LEdgeCount);
   end;
@@ -811,6 +856,7 @@ var
 
 begin
   SetLength(AGroup, Length(AData.Evidence));
+  SetLength(APoints, Length(AGroup));
   SetLength(LSize, Length(AGroup));
   SetLength(LBest, Length(AGroup));
   SetLength(LChoice, Length(AGroup));
@@ -825,6 +871,7 @@ begin
     AGroup[LIndex] := LIndex;
     LSize[LIndex] := 1;
     LSpan := AData.Evidence[LIndex].Span;
+    APoints[LIndex] := SpanAnchor(LSpan);
     LWidth := Length(LSpan) - 1;
     if LWidth > 0 then
     begin
@@ -839,16 +886,21 @@ begin
   end;
   for LIndex := 0 to High(AData.LinkEvidence) do
   begin
-    if AData.LinkEvidence[LIndex].Given = '' then
+    if (AData.LinkEvidence[LIndex].Given = '') and
+      (Length(AData.LinkEvidence[LIndex].Cue) = 1) and
+      (Length(AData.LinkEvidence[LIndex].Value) = 1) then
     begin
       Attract(ASources[LIndex], ATargets[LIndex], AData.LinkEvidence[LIndex].Support, False);
     end;
   end;
 
+  SetLength(LEdges, LEdgeCount);
+  RelaxPositions(APoints, LEdges);
   { Mutual best-neighbour agglomeration. Recompute neighbours after
     every disjoint round. Rebuild from counts on each new revision so
     contrary evidence can separate a previously joined community. }
   SetLength(LMass, LEdgeCount);
+  SetLength(LContainment, LEdgeCount);
   repeat
     LChanged := False;
     LPairs := Default(TIndex);
@@ -859,6 +911,10 @@ begin
     end;
     for LIndex := 0 to LEdgeCount - 1 do
     begin
+      if Abs(LEdges[LIndex].Weight) < CMinimumEdge then
+      begin
+        Continue;
+      end;
       LLeft := AGroup[LEdges[LIndex].Left];
       LRight := AGroup[LEdges[LIndex].Right];
       if (LLeft = LRight) or (LSize[LLeft] + LSize[LRight] > LLimit) then
@@ -866,7 +922,16 @@ begin
         Continue;
       end;
       LPair := LPairs.Locate(Min(LLeft, LRight), Max(LLeft, LRight), LEdgeCount);
-      LMass[LPair] := LMass[LPair] + LEdges[LIndex].Weight;
+      { An extension can describe the very same observation as a byte
+        transition. Its strongest containment is an alternative witness. }
+      if LEdges[LIndex].Weight < 0 then
+      begin
+        LContainment[LPair] := Max(LContainment[LPair], -LEdges[LIndex].Weight);
+      end
+      else
+      begin
+        Inc(LMass[LPair], LEdges[LIndex].Weight);
+      end;
     end;
     for LPair := 0 to LPairs.Count - 1 do
     begin
@@ -874,10 +939,20 @@ begin
       LRight := LPairs.Keys[LPair].Right;
       { Several moderate connections can reinforce one another. A lone
         bridge cannot keep absorbing an arbitrarily long chain. }
-      LScore := 2 * LMass[LPair] div Max(2, Max(LSize[LLeft], LSize[LRight]));
+      LScore := 2 * Max(LMass[LPair], LContainment[LPair]) div
+        Max(2, Max(LSize[LLeft], LSize[LRight]));
+      LContainment[LPair] := 0;
       LMass[LPair] := 0;
       if LScore >= CMinimumAffinity then
       begin
+        { Neighbours must actually meet in the embedding. Among eligible
+          partners prefer the stronger, closer centroid on both sides. }
+        LDistance := IslandDistance(APoints[LLeft], APoints[LRight]);
+        if LDistance > CScale then
+        begin
+          Continue;
+        end;
+        LScore := (LScore * CScale) div (CScale + LDistance);
         Consider(LLeft, LRight, LScore);
         Consider(LRight, LLeft, LScore);
       end;
@@ -887,6 +962,8 @@ begin
       LRight := LChoice[LLeft];
       if (LRight > LLeft) and (LChoice[LRight] = LLeft) then
       begin
+        APoints[LLeft] := Centroid(APoints[LLeft], APoints[LRight],
+          LSize[LLeft], LSize[LRight]);
         AGroup[LRight] := LLeft;
         Inc(LSize[LLeft], LSize[LRight]);
         Inc(AData.Consolidated);
@@ -907,6 +984,7 @@ end;
 procedure Materialize(var AData: TLearningResult);
 var
   LGroup: TIndices;
+  LPoints: TPositions;
   LSource: TIndices;
   LTarget: TIndices;
   LRoot: TIndices;
@@ -934,7 +1012,7 @@ begin
       raise EInvalidOperation.Create('Missing endpoint in training evidence');
     end;
   end;
-  Consolidate(AData, LSource, LTarget, LGroup);
+  Consolidate(AData, LSource, LTarget, LGroup, LPoints);
   SetLength(AData.Islands, Length(AData.Evidence) - AData.Consolidated);
   SetLength(LRoot, Length(LGroup));
   SetLength(LSizes, Length(AData.Islands));
@@ -946,6 +1024,7 @@ begin
     begin
       LRoot[LIndex] := LOwner;
       AData.Islands[LOwner].Id := LOwner + 1;
+      AData.Islands[LOwner].Position := LPoints[LIndex];
       Inc(LOwner);
     end;
     LGroup[LIndex] := LRoot[LGroup[LIndex]];
@@ -1013,12 +1092,31 @@ begin
   SetLength(FWindow, 2 * FData.Limits.MaxSpan + FData.Limits.MaxDistance + 1);
   SetLength(FData.SourceLengths, Length(ASources));
   SetLength(FData.SourceDigests, Length(ASources));
-  for LIndex := 0 to High(ASources) do
-  begin
-    FSource := LIndex;
-    ReadSource(ASources[LIndex]);
+  FCorpus := TCorpus.Create;
+  try
+    for LIndex := 0 to High(ASources) do
+    begin
+      FSource := LIndex;
+      ReadSource(ASources[LIndex]);
+    end;
+    if FRecount or ((FData.SelectedBytes >= 2048) and
+      ((FData.PrunedEvidence > 0) or (FData.PrunedLinks > 0))) then
+    begin
+      FCounts := nil;
+      FEndCounts := nil;
+      FContexts := Default(TIndex);
+      FSpans := Default(TIndex);
+      FLinks := Default(TIndex);
+      FEnds := Default(TIndex);
+      FCorpus.Recount(FData, ASources);
+    end
+    else
+    begin
+      Finish;
+    end;
+  finally
+    FreeAndNil(FCorpus);
   end;
-  Finish;
   for LIndex := 0 to High(FData.Evidence) do
   begin
     BindSources(FData.Evidence[LIndex].Contributions);
@@ -1105,8 +1203,8 @@ begin
   LBase := 0;
   for LPart in AResults do
   begin
-    if (LPart.PrunedEvidence <> 0) or (LPart.PrunedLinks <> 0) or
-      not CompareMem(@LPart.Limits, @Result.Limits, SizeOf(TLearningLimits)) then
+    if LPart.Adaptive or (LPart.PrunedEvidence <> 0) or (LPart.PrunedLinks <> 0) or
+      not CompareMem(@LPart.Limits, @Result.Limits, SizeOf(TLearningLimits) - SizeOf(Integer)) then
     begin
       raise EInvalidOperation.Create('Exact merge requires equal limits and unpruned inputs');
     end;

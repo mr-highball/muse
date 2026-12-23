@@ -7,7 +7,10 @@ without producing observations. SHA-256 uses FPC's streaming implementation.
 
 Use `DefaultLearningLimits` and set `MaxDistance := 0` for a local-only control.
 A completely zero-initialized limits record keeps the original defaults.
-The learner version is `muse.learn.v4`.
+The learner version is `muse.learn.v5`. Version 5 separates the exact online
+counter from a bounded adaptive recount, adds deterministic spatial placement,
+and treats consolidation as an experimental retrieval policy rather than a
+probability model.
 
 | Limit | Default | Meaning |
 | --- | ---: | --- |
@@ -16,6 +19,7 @@ The learner version is `muse.learn.v4`.
 | MaxEvidence | 65,536 | Distinct retained spans |
 | MaxLinks | 65,536 | Distinct retained alternatives |
 | MaxProvenance | 8 | Sampled source occurrences per span and per link |
+| Workers | 2 | Adaptive recount workers, from 1 through 16 |
 
 ## Counting and merging
 
@@ -36,14 +40,61 @@ a source ending immediately after the cue and targets the cue's own island.
 It competes with the one-byte outcomes. Longer spans can overlap, so their
 probabilities should never be added to the next-byte distribution.
 
-First-seen evidence fills the configured budgets. Positive-length alternatives
-take priority over terminal links. Dropped link observations remain in the
+For small selections the exact online counter uses first-seen admission within
+the configured budgets. If a selection has reached 2,048 bytes and that pass
+has pruned evidence or links, version 5 replays the selected bytes through the
+adaptive recount described below. Positive-length alternatives take priority
+over terminal links in both paths. Dropped link observations remain in the
 denominator of a retained context. Missing span endpoints are excluded from
 the graph and the corresponding trials. Nonzero `PrunedEvidence` or
-`PrunedLinks` signals approximation and possible source-order bias.
-`DroppedProvenance` counts samples beyond the trace cap. Sampling affects
-audit detail only. Offsets refer to the start of the span or predicted value,
-including the position just past the final byte for immediate stops.
+`PrunedLinks` signals approximation.
+
+`DroppedProvenance` counts occurrences beyond the trace cap. Provenance is a
+bounded audit sample, not sufficient statistics, and does not affect support
+or trials. Offsets refer to the start of the span or predicted value, including
+the position just past the final byte for immediate stops. `MaxProvenance = 0`
+keeps counts but no occurrence records.
+
+## Adaptive recount and resource scope
+
+The adaptive path replays only selected sources and preserves source
+boundaries. It counts every byte and adjacent byte pair exactly. For spans of
+three or more bytes it samples one deterministic position per stratum, with a
+stride derived from selected byte count and capped at 128. The sampling phase
+uses the source-global offset, so block and worker boundaries do not repeat one
+fixed phase. Candidate discovery is approximate; admitted candidates are then
+recounted exactly across 1 MiB blocks with `MaxSpan` right overlap and the
+required left history. Adaptive conditional recount currently learns at most a
+two-byte lag even when `MaxDistance` is larger. This is a deliberate bounded
+tradeoff and must be reported with `Adaptive`, `WorkersUsed`, pruning and
+observation counters.
+
+The adaptive dictionary admits unigrams, byte transitions and longer positive
+continuations before spending any remaining link capacity on conditioned
+links and then one-byte immediate EOF links. EOF support and stops count
+source endings; trials remain the complete count of the cue. A full link budget
+therefore preserves continuations and may omit terminal alternatives. Such an
+omission remains visible in `PrunedLinks`.
+
+Memory scales with configured evidence/link caps, the fixed byte/pair tables,
+one block per active worker, bounded trace arrays, and the retained top
+candidates. It does not require the selected corpus to remain in RAM. Longer
+candidate samples are externally sorted into bounded run pages before the
+counting pass. This improves large-input behavior but is not a claim of linear
+resident memory for arbitrarily large configured caps: `MaxEvidence` and
+`MaxLinks` directly size several arrays.
+
+Selections up to 128 KiB remain in memory. Larger selections spill to an
+OS-lifetime scratch stream. Windows opens a temporary file with
+delete-on-close; POSIX creates mode `0600` storage and immediately unlinks it
+while keeping the descriptor open. The external sort uses the same lifecycle.
+This protects normal completion and process crashes, but it is not secure
+erasure of filesystem blocks or swap. Operators handling sensitive corpora
+must choose encrypted temporary storage and an appropriate host policy.
+
+Adaptive recount uses `TThread`. On POSIX, maintained program entry points
+must load FPC's `cthreads` unit before other units; embedding applications have
+the same runtime obligation.
 
 `MergeLearningResults` requires matching effective settings and unpruned
 statistics within global limits. It rebases contribution indices, recomputes
@@ -53,39 +104,52 @@ ties independently of input order for exact evidence.
 
 ## Adaptive island consolidation
 
-An island is a unit of retrieval. The underlying constraints determine
-predictions. With full evidence, changing only placement should preserve
-scores. Under a read budget, placement determines which evidence is available.
+An island is a unit of retrieval. Grouping affects which evidence can be
+activated under a read budget. Its position also influences prediction.
+For a topology-only comparison, preserve coordinates or clear placement on
+all sides of the comparison.
 
-1. Form a sparse graph from unconditional transitions and adjacent prefix
-   and suffix containment at all widths. A transition needs two observations.
-   Divide joint support by the larger endpoint count, so the affinity has
-   to be high from both ends. Two unrelated topics cannot acquire strong
-   mutual attraction from a common separator alone.
-2. Weight containment by 0.9. Singleton extensions can share a longer rare
-   span but cannot attach to a single byte solely through containment.
-   For grouping, keep connections with weight at least 0.35. All learned
-   transitions remain available for prediction. The learner represents
-   weights as integer millionths, truncating fractions before comparisons
-   so a threshold tie has the same result on Win32 and Win64.
-3. In each round sum the surviving weights between each pair of distinct
-   communities. Divide this mass by half the larger membership, with a
-   minimum divisor of one. Require affinity of at least 0.70 and merge
-   mutual strongest neighbors in disjoint pairs. Rebuild the sums after
-   every round. Two links of weight 3/8 can join two pairs. A single link
-   of weight one cannot pull a third pair into that four-member group.
+1. Form a sparse graph from unconditional one-byte transitions and adjacent
+   prefix/suffix containment. A transition needs two observations. Divide
+   support by the larger endpoint count, so hubs are discounted from both
+   directions. Containment uses the longer span count with weight 0.9; a
+   one-observation extension cannot attach directly to a one-byte span.
+2. Keep candidate connections with absolute weight at least 0.35. When the
+   same observation is represented by transition and containment evidence,
+   use the stronger witness rather than adding both. This v5 rule prevents
+   the width-dependent double counting present in earlier consolidation.
+   All learned transitions remain available for prediction regardless of
+   grouping. Weights are integer millionths, so threshold decisions do not
+   depend on x87 versus SSE intermediates.
+3. Give each span a stable byte-derived three-dimensional anchor and perform
+   eight simultaneous, tethered relaxation passes over the sparse graph.
+   Forces down to 0.001 move points. Eligibility still requires stronger
+   evidence. The cutoff is 1,000,000 units in a cube of side 2,000,000.
+   Merged groups inherit the membership-weighted centroid. A new revision
+   recomputes the space from the accumulated evidence, without overwriting
+   previous coordinates.
+4. In each round sum transition mass between each pair of communities and
+   retain the strongest containment witness. Divide twice the stronger of
+   those values by the larger membership, with a minimum divisor of two.
+   Require raw affinity of at least 0.70, apply the spatial distance penalty,
+   and merge mutual strongest neighbors in disjoint pairs. Rebuild sums after
+   every round. A single bridge cannot keep absorbing an arbitrarily long chain.
    Bound a group to the square root of vocabulary size rounded up, clamped
    to 8–128 spans, with at least two groups for vocabularies over two spans.
    These are experimental locality policies.
-4. Rebuild every link against the final ownership map, including conditional
+5. Rebuild every link against the final ownership map, including conditional
    edges and self-links. Recompute from counts on every explicit update.
    Repeated bridges can join old groups and contradictory evidence can split
    them again. An open reader continues to use its immutable revision.
 
-The evidence tests start with three recurrent pairs. One crossing sample
-leaves all three intact. Six crossing samples join two communities and retain
-both sets of constraints. The controls cover an exact reordered rebuild, combined moderate
-bridges, a single-link chain, splits and topics sharing a separator.
+The evidence tests cover recurrent pairs, combined moderate bridges, chain
+resistance, splits, shared separators, source order and width changes. They are
+regression controls, not a universal calibration. Thresholds 0.35/0.70, the
+spatial cutoff, tether strength, eight relaxation passes and the square-root
+size cap can drift as corpus mix, span cap, pruning and adaptive admission
+change. Before treating island counts or locality as scientific evidence,
+calibrate these values on held-out corpora and report sensitivity bands,
+topology statistics, pruning, adaptive status and retrieval-budget outcomes.
 
 ## Scoring
 
@@ -94,26 +158,48 @@ bridges, a single-link chain, splits and topics sharing a separator.
 width preference. A prompt condition must precede the cue. Matching allows
 one extra intervening byte beyond the learned distance. Within the prompt
 the recency multiplier is `1 / (1 + 0.005 × distance)`. For prior frames
-it is `1 / (1 + 0.2 × newer frames)`. Width contributes a factor of
+it is `0.85 / (1 + 0.2 × newer frames + 0.1 × relative backward offset)`.
+The rightmost match wins within a frame. Multiply concentration by
+`trials / (trials + 0.025)` to discount scarce support. This small prior
+preserves exact discriminating cues in tiny fixtures. Width contributes
 `1 + 0.02 × (cue bytes + condition bytes)`. These are explicit policies.
 `Predict` returns one coherent distribution. Generation can try another
-tier when a hard constraint eliminates that entire distribution. Candidate
+tier if no legal, available transition remains. A byte ceiling or failure
+downstream does not trigger a tier switch. Candidate
 ranking never switches tiers to accommodate an expected answer. Ties use canonical byte order.
 Ablating a link masks its evidence and preserves the original denominator of
-its siblings. Restoration checks identity and copies the modified arrays.
+its siblings. `DisableLink` masks one (cue, given, value) tuple. Surviving
+longer values can keep the conditional tier active. For a whole-context
+ablation disable every value in that context. Restoration checks identity
+and copies the modified arrays.
+
+For competition among one-byte outcomes, the longest active placed span
+ending just before the cue anchors the input. Require two matching bytes
+when multiple prior bytes exist. Follow-up steps restrict this window to
+the original input excluding its final byte. For a target at Euclidean
+distance d use `1 + 0.25 / (1 + (d / 500000)^2)` and renormalize across
+placed next-byte alternatives to preserve their total probability.
+Unplaced targets, EOF and overlapping longer spans retain their original
+mass. `TPrediction.Anchor` and `Distance` expose this adjustment. These
+coordinates are an experimental projection of relationships. Distances
+are comparable within one model space, without any assigned meaning for
+the individual axes.
 
 `RankCandidates` compares supplied strings with a log-domain dynamic program
 over complete segmentations. Interior segments need continuation evidence.
 Final segments need stopping evidence. `LogScores` are authoritative.
 Unsupported candidates have log score negative infinity and score zero.
 For display the exponent is floored at −700 for supported candidates.
-Uncertainty is relative to the supplied set and lacks calibration.
+Uncertainty is relative to the supplied set and lacks calibration. Collision,
+recency and width coefficients are policy parameters, not learned confidence;
+evaluate reliability diagrams or equivalent held-out calibration before using
+them as probabilities.
 There is no task selector. A single condition cannot in general represent
 the joint XOR of two separated cues.
 
 ## Checks
 
-Run `./build.ps1 -Tests evidence,ranking`. On the original Windows target
+Run `./build.ps1 -Tests evidence,adaptive,ranking`. On the original Windows target
 the following optional commands use a local corpus outside source control.
 
 ```powershell
@@ -124,6 +210,9 @@ fpc -Mdelphi -Sa -Cr -Co -Ci -gl -Fusrc -FUbuild/scale -FEbuild/scale tools/muse
 ```
 
 The evidence executable uses 512 bytes with span and distance 4. The scale
-tool takes an explicit prefix length and default settings. Report pruning
-and provenance counts alongside time and working set. Keep evaluation
-ranges separate.
+tool takes an explicit prefix length and default settings. Report exact versus
+adaptive mode, workers used, selected bytes, evidence/run scratch bytes,
+observations, pruning, provenance drops, island-size distribution and retrieval
+quality alongside elapsed time and peak working set. Keep learning and
+evaluation ranges separate. Host timings are not portable performance claims;
+compare algorithms with the same compiler, architecture, storage and corpus.

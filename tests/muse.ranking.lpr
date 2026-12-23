@@ -139,6 +139,63 @@ begin
     'Unobserved output acquired a score');
 end;
 
+procedure CheckPositionBias;
+var
+  LModel: TMuseIslands;
+  LRanking: TRanking;
+begin
+  SetLength(LModel, 5);
+  LModel[0].Id := 1;
+  LModel[0].Spans := ['A'];
+  LModel[1].Id := 2;
+  LModel[1].Spans := ['B'];
+  LModel[2].Id := 3;
+  LModel[2].Spans := ['P'];
+  SetLength(LModel[2].Links, 2);
+  LModel[2].Links[0].Target := 4;
+  LModel[2].Links[0].Cue := 'P';
+  LModel[2].Links[0].Value := 'X';
+  LModel[2].Links[0].Support := 1;
+  LModel[2].Links[0].Conflict := 1;
+  LModel[2].Links[0].Stops := 1;
+  LModel[2].Links[1] := LModel[2].Links[0];
+  LModel[2].Links[1].Target := 5;
+  LModel[2].Links[1].Value := 'Y';
+  LModel[3].Id := 4;
+  LModel[3].Spans := ['X'];
+  LModel[4].Id := 5;
+  LModel[4].Spans := ['Y'];
+
+  LRanking := RankCandidates(LModel, 'AP', nil, ['X', 'Y']);
+  Check(LRanking.LogScores[0] = LRanking.LogScores[1],
+    'Unplaced islands biased equal alternatives');
+
+  LModel[0].Position.Placed := True;
+  LModel[1].Position.Placed := True;
+  LModel[3].Position.Placed := True;
+  LModel[4].Position.Placed := True;
+  LModel[0].Position.Z := 0;
+  LModel[1].Position.Z := 1000000;
+  LModel[3].Position.Z := 0;
+  LModel[4].Position.Z := 1000000;
+  LRanking := RankCandidates(LModel, 'AP', nil, ['X', 'Y']);
+  Check((LRanking.Winner = 0) and (LRanking.Scores[0] > LRanking.Scores[1]),
+    'Z-axis proximity did not associate A with X');
+  LRanking := RankCandidates(LModel, 'BP', nil, ['X', 'Y']);
+  Check((LRanking.Winner = 1) and (LRanking.Scores[1] > LRanking.Scores[0]),
+    'Z-axis proximity did not associate B with Y');
+
+  LModel[2].Links[0].Support := 9;
+  LModel[2].Links[0].Conflict := 1;
+  LModel[2].Links[0].Stops := 9;
+  LModel[2].Links[1].Support := 1;
+  LModel[2].Links[1].Conflict := 9;
+  LModel[2].Links[1].Stops := 1;
+  LRanking := RankCandidates(LModel, 'BP', nil, ['X', 'Y']);
+  Check((LRanking.Winner = 0) and (LRanking.Scores[0] > LRanking.Scores[1]),
+    'Position bias displaced a stronger learned connection');
+end;
+
 procedure CheckConditions;
 var
   LModel: TMuseIslands;
@@ -169,6 +226,17 @@ begin
   Check((LRanking.Winner = 0) and (LAlternate.Winner = 1),
     'Reversing conflicting history did not affect the answer');
 
+  LModel := Train(['A1PX', 'B1PY'], 1, 4);
+  Check(not Observed('P', 'P', nil),
+    'Public condition matching treated the cue as prior evidence');
+  LRanking := RankCandidates(LModel, 'BP', ['A'], ['X', 'Y']);
+  Check((LRanking.Winner = 1) and (LRanking.Scores[1] > LRanking.Scores[0]),
+    'Stale history overrode the current prompt');
+  LRanking := RankCandidates(LModel, 'P', ['A then B'], ['X', 'Y']);
+  LAlternate := RankCandidates(LModel, 'P', ['B then A'], ['X', 'Y']);
+  Check((LRanking.Winner = 1) and (LAlternate.Winner = 0),
+    'Rightmost condition inside one history frame lost recency');
+
   LModel := Train(['A1PX', 'B1PX!'], 1, 4);
   LRanking := RankCandidates(LModel, 'ABP', nil, ['X', 'X!']);
   LCopy := Train(['B1PX!', 'A1PX'], 1, 4);
@@ -185,6 +253,21 @@ begin
   LRanking := RankCandidates(LModel, 'a~1234', nil, ['X', 'Y']);
   Check((LRanking.Winner = 0) and (LRanking.Scores[0] > LRanking.Scores[1]),
     'Long ambiguous suffix displaced a discriminating condition');
+  SetLength(LChoices, 101);
+  for LIndex := 0 to 84 do
+  begin
+    LChoices[LIndex] := '0123456789abcdefY';
+  end;
+  for LIndex := 85 to 99 do
+  begin
+    LChoices[LIndex] := '0123456789abcdefZ';
+  end;
+  LChoices[100] := 'z~fX';
+  LModel := Train(LChoices, 16, 16);
+  LRanking := RankCandidates(LModel, '0123456789abcdef', ['z'],
+    ['X', 'Y', 'Z']);
+  Check((LRanking.Winner = 1) and (LRanking.Scores[1] > LRanking.Scores[0]),
+    'One-shot condition overrode a high-support exact cue');
   LModel := Train(['APCD', 'BPCE'], 2, 4);
   LRanking := RankCandidates(LModel, 'AP', nil, ['CD', 'CE']);
   Check((LRanking.Scores[0] > 0) and (LRanking.Scores[1] = 0),
@@ -253,6 +336,7 @@ end;
 
 begin
   CheckConditions;
+  CheckPositionBias;
   CheckJointInfluence;
   CheckCrane;
   CheckQuestion;

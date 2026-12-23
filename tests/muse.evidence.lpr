@@ -14,6 +14,7 @@ uses
   SysUtils,
   muse.checks,
   muse.learning,
+  muse.spatial,
   muse.training,
   muse.model;
 
@@ -93,7 +94,7 @@ var
   LEvidence: TSpanEvidence;
   LIndex: Integer;
 begin
-  LLimits := Default(TLearningLimits);
+  LLimits := DefaultLearningLimits;
   LLimits.MaxSpan := 3;
   LLimits.MaxDistance := 5;
   SetLength(LSources, 2);
@@ -191,7 +192,7 @@ begin
   LBytes[4094] := Ord('A');
   LBytes[4095] := 0;
   LBytes[4096] := Ord('B');
-  LLimits := Default(TLearningLimits);
+  LLimits := DefaultLearningLimits;
   LLimits.MaxSpan := 3;
   LLimits.MaxDistance := 4;
   LSources[0].ContentId := 'same-content';
@@ -281,7 +282,7 @@ begin
     LSources[LIndex].Selected := True;
     LSources[LIndex].Stream := TShortStream.Create(BytesOf(CExamples[LIndex]), 2);
   end;
-  LLimits := Default(TLearningLimits);
+  LLimits := DefaultLearningLimits;
   LLimits.MaxSpan := 5;
   LLimits.MaxDistance := 8;
   try
@@ -351,7 +352,7 @@ begin
     LSources[LIndex].Selected := True;
     LSources[LIndex].Stream := TShortStream.Create(BytesOf(CTraining[LIndex]), 2);
   end;
-  LLimits := Default(TLearningLimits);
+  LLimits := DefaultLearningLimits;
   LLimits.MaxSpan := 3;
   LLimits.MaxDistance := 5;
   try
@@ -588,6 +589,94 @@ begin
     and (LC = LD), 'Multi-byte evidence cannot consolidate');
 end;
 
+procedure CheckSpatialLearning;
+const
+  CWidths: array[0..2] of Integer = (2, 4, 16);
+var
+  LData: TLearningResult;
+  LRepeat: TLearningResult;
+  LBefore: TLearningResult;
+  LAfter: TLearningResult;
+  LLimits: TLearningLimits;
+  LWidth: Integer;
+  LIndex: Integer;
+  LLink: Integer;
+  LDistance: Integer;
+  LNear: Integer;
+
+  function AtSpan(const AData: TLearningResult; const ASpan: RawByteString): Integer;
+  begin
+    Check(FindIsland(AData.Islands, ASpan, Result), 'Missing spatial endpoint');
+    Check(AData.Islands[Result].Position.Placed, 'Learned island has no position');
+  end;
+
+  function Gap(const AData: TLearningResult; const A, B: RawByteString): Integer;
+  begin
+    Result := IslandDistance(AData.Islands[AtSpan(AData, A)].Position,
+      AData.Islands[AtSpan(AData, B)].Position);
+  end;
+
+begin
+  LLimits := DefaultLearningLimits;
+  LLimits.MaxLinks := 2;
+  LLimits.MaxSpan := 1;
+  LLimits.MaxDistance := 0;
+  LLimits.MaxProvenance := 0;
+  LData := LearnExamples(['AB', 'CD'], LLimits);
+  Check((Length(LData.LinkEvidence) = 2) and
+    FindLink(LData.Islands, 'A', '', 'B', LIndex, LLink) and
+    FindLink(LData.Islands, 'C', '', 'D', LIndex, LLink),
+    'An early end preempted a positive continuation');
+  Check((Length(LData.Evidence[0].Contributions) = 0) and
+    (Length(LData.LinkEvidence[0].Contributions) = 0) and (LData.DroppedProvenance > 0),
+    'Zero provenance limit still recorded audit entries');
+  LLimits := DefaultLearningLimits;
+  LLimits.MaxSpan := 1;
+  LBefore := LearnExamples(['AB', 'AB', 'AC', 'AC', 'AC', 'AC'], LLimits);
+  LDistance := Gap(LBefore, 'A', 'B');
+  LAfter := MergeLearningResults([LBefore, LearnExamples(['AB', 'AB', 'AB'], LLimits)]);
+  LNear := Gap(LAfter, 'A', 'B');
+  Check((LDistance > LNear) and (LNear > 0), 'Reinforcement did not move distinct islands');
+  LAfter := MergeLearningResults([LAfter,
+    LearnExamples(['AB', 'AB', 'AB', 'AB', 'AB'], LLimits)]);
+  Check(AtSpan(LAfter, 'A') = AtSpan(LAfter, 'B'), 'Nearby strong islands failed to merge');
+  LAfter := MergeLearningResults([LAfter, LearnExamples(['AC', 'AC', 'AC', 'AC'], LLimits)]);
+  Check(Gap(LAfter, 'A', 'B') > 0, 'Contradictory learning failed to separate islands');
+  WriteLn('3d drift=', LDistance, ' -> ', LNear, ' -> merged -> ', Gap(LAfter, 'A', 'B'));
+  for LWidth in CWidths do
+  begin
+    LLimits.MaxSpan := LWidth;
+    LData := LearnExamples(['AB', 'AB', 'AB', 'AB', 'AC', 'AC', 'AC', 'AC', 'AC',
+      'AC'], LLimits);
+    Check((Gap(LData, 'A', 'B') > 0) and (Gap(LData, 'A', 'C') > 0),
+      'Overlapping evidence amplified a 6/10 bridge');
+    LData := LearnExamples(['AB', 'AB', 'AB', 'AB', 'AB', 'AC', 'AC', 'AC', 'AC',
+      'AC'], LLimits);
+    Check((Gap(LData, 'A', 'B') > 0) and (Gap(LData, 'A', 'C') > 0),
+      'Balanced evidence acquired a union');
+    LData := LearnExamples(['AB', 'AB', 'AB', 'AB', 'AB', 'AB', 'AB',
+      'AC', 'AC', 'AC'], LLimits);
+    Check(AtSpan(LData, 'A') = AtSpan(LData, 'B'), '7/10 evidence was lost');
+    LData := LearnExamples([' AX', ' AX', #1'BY', #1'BY', ' AZ', ' AZ'], LLimits);
+    Check((Gap(LData, 'A', 'X') > 0) and (Gap(LData, 'A', 'Z') > 0),
+      'Conflict did not split a multi-byte association');
+    LData := LearnExamples(['AB', 'AB', 'AC', 'AC', 'AD', 'AD', 'AE', 'AE',
+      'AF', 'AF', 'AG', 'AG'], LLimits);
+    Check((Gap(LData, 'A', 'B') > 0) and (Gap(LData, 'A', 'G') > 0),
+      'High-degree hub absorbed unrelated destinations');
+    LData := LearnExamples(['ABCDEFGHIJKL', 'ABCDEFGHIJKL', 'KL'], LLimits);
+    LRepeat := LearnExamples(['KL', 'ABCDEFGHIJKL', 'ABCDEFGHIJKL'], LLimits);
+    Check((LData.LargestIsland <= 4) and
+      (Length(LData.Islands) = Length(LRepeat.Islands)), 'Unbounded multi-byte chain');
+    for LIndex := 0 to High(LData.Islands) do
+    begin
+      Check((LData.Islands[LIndex].Spans[0] = LRepeat.Islands[LIndex].Spans[0]) and
+        (IslandDistance(LData.Islands[LIndex].Position, LRepeat.Islands[LIndex].Position) = 0),
+        'Reordered evidence changed the layout');
+    end;
+  end;
+end;
+
 procedure MeasurePrefix(const APath: String);
 const
   PrefixSize = 512;
@@ -606,7 +695,7 @@ begin
   finally
     LFile.Free;
   end;
-  LLimits := Default(TLearningLimits);
+  LLimits := DefaultLearningLimits;
   LLimits.MaxSpan := 4;
   LLimits.MaxDistance := 4;
   LSource.ContentId := 'prefix';
@@ -635,6 +724,7 @@ begin
   CheckMerge;
   CheckLimits;
   CheckConsolidation;
+  CheckSpatialLearning;
   if ParamCount = 1 then
   begin
     MeasurePrefix(ParamStr(1));

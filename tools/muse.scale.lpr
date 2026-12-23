@@ -10,6 +10,9 @@ program MuseScale;
 {$H+}
 
 uses
+  {$IFDEF UNIX}
+  cthreads,
+  {$ENDIF}
   Classes,
   SysUtils,
   {$IFDEF WINDOWS}
@@ -27,8 +30,10 @@ type
   end;
   {$ENDIF}
   TPrefix = class(TFileStream)
+  private
+    FRemaining: Int64;
   public
-    Remaining: Int64;
+    property Remaining: Int64 read FRemaining write FRemaining;
     function Read(var ABuffer; ACount: Integer): Integer; override;
   end;
 
@@ -39,12 +44,12 @@ function GetProcessMemoryInfo(const AProcess: THandle; ACounters: Pointer;
 
 function TPrefix.Read(var ABuffer; ACount: Integer): Integer;
 begin
-  if Remaining < ACount then
+  if FRemaining < ACount then
   begin
-    ACount := Remaining;
+    ACount := FRemaining;
   end;
   Result := inherited Read(ABuffer, ACount);
-  Dec(Remaining, Result);
+  Dec(FRemaining, Result);
 end;
 
 procedure Measure(const APath: String; const ALength: Int64);
@@ -93,6 +98,8 @@ begin
     end;
     {$ENDIF}
     WriteLn(' sha256=', LResult.SourceDigests[0]);
+    WriteLn('adaptive=', LResult.Adaptive, ' workers=', LResult.WorkersUsed,
+      ' internalStops=', LResult.InternalStops, ' diskEvidenceBytes=', LResult.EvidenceBytes);
   finally
     LInput.Free;
   end;

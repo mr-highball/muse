@@ -21,6 +21,8 @@ type
     Probability: Double;
     StopChance: Double;
     Preference: Double;
+    Anchor: Cardinal;
+    Distance: Integer;
   end;
   TPredictions = array of TPrediction;
   TExtents = array of Integer;
@@ -36,9 +38,9 @@ function Observed(const ASpan, APrompt: RawByteString; const AContext: TMuseSpan
 function Strength(const ALink: TIslandLink): Double;
 function SegmentScore(const AProbability, AStopChance: Double; const AStop: Boolean): Double;
 function Predict(const AIslands: TMuseIslands; const APrompt: RawByteString;
-  const AContext: TMuseSpans): TPredictions;
+  const AContext: TMuseSpans; const AInputLength: Integer = -1): TPredictions;
 function PredictWithBackoff(const AIslands: TMuseIslands; const APrompt: RawByteString;
-  const AContext: TMuseSpans): TPredictions;
+  const AContext: TMuseSpans; const AInputLength: Integer = -1): TPredictions;
 function ProposeLengths(const APredictions: TPredictions; const AMaximum: Integer): TExtents;
 function RankCandidates(const AIslands: TMuseIslands; const APrompt: RawByteString;
   const AContext, ACandidates: TMuseSpans): TRanking;
@@ -47,13 +49,14 @@ implementation
 
 uses
   SysUtils,
-  Math;
+  Math,
+  muse.spatial;
 
 function Observed(const ASpan, APrompt: RawByteString; const AContext: TMuseSpans): Boolean;
 var
   LFrame: RawByteString;
 begin
-  if (ASpan = '') or (Pos(ASpan, APrompt) > 0) then
+  if (ASpan = '') or (Pos(ASpan, Copy(APrompt, 1, Length(APrompt) - 1)) > 0) then
   begin
     Exit(True);
   end;
@@ -123,9 +126,14 @@ begin
   end;
   for LFrame := High(AContext) downto 0 do
   begin
-    if Pos(ALink.Given, AContext[LFrame]) > 0 then
+    LEnd := Length(AContext[LFrame]) - Length(ALink.Given) + 1;
+    for LPosition := LEnd downto 1 do
     begin
-      Exit(1 / (1 + 0.2 * (High(AContext) - LFrame)));
+      if Copy(AContext[LFrame], LPosition, Length(ALink.Given)) = ALink.Given then
+      begin
+        Exit(0.85 / (1 + 0.2 * (High(AContext) - LFrame) +
+          0.1 * (LEnd - LPosition) / Max(1, LEnd)));
+      end;
     end;
   end;
 end;
@@ -195,8 +203,93 @@ begin
   OrderPredictions(AItems, I, ALast);
 end;
 
+procedure BiasByPosition(const AIslands: TMuseIslands; const APrompt: RawByteString;
+  var AItems: TPredictions; const AFirst, AEnd, AInputLength: Integer);
+var
+  LAnchor: Integer;
+  LWidth: Integer;
+  LEnd: Integer;
+  LSpan: RawByteString;
+  LMass: Double;
+  LWeighted: Double;
+  I: Integer;
+  J: Integer;
+
+  function Kernel(const ADistance: Integer): Double;
+  begin
+    Result := 1 + 0.25 / (1 + Sqr(ADistance / 500000.0));
+  end;
+
+begin
+  { Only redistribute competing next-byte mass. Preserve termination,
+    overlapping longer proposals and the raw observed frequencies. }
+  LEnd := Length(APrompt) - Length(AItems[AFirst].Link.Cue);
+  if AInputLength >= 0 then
+  begin
+    LEnd := Min(LEnd, AInputLength - 1);
+  end;
+  if (AEnd - AFirst < 2) or (LEnd <= 0) then
+  begin
+    Exit;
+  end;
+  LAnchor := -1;
+  LWidth := Min(1, LEnd - 1);
+  for I := 0 to High(AIslands) do
+  begin
+    if AIslands[I].Position.Placed then
+    begin
+      for LSpan in AIslands[I].Spans do
+      begin
+        if (Length(LSpan) > LWidth) and (Length(LSpan) <= LEnd) and
+          (Copy(APrompt, LEnd - Length(LSpan) + 1, Length(LSpan)) = LSpan) then
+        begin
+          LWidth := Length(LSpan);
+          LAnchor := I;
+        end;
+      end;
+    end;
+  end;
+  if LAnchor < 0 then
+  begin
+    Exit;
+  end;
+  LMass := 0;
+  LWeighted := 0;
+  for I := AFirst to AEnd - 1 do
+  begin
+    if Length(AItems[I].Link.Value) <> 1 then
+    begin
+      Continue;
+    end;
+    J := 0;
+    while (J < Length(AIslands)) and (AIslands[J].Id <> AItems[I].Link.Target) do
+    begin
+      Inc(J);
+    end;
+    if (J = Length(AIslands)) or not AIslands[J].Position.Placed then
+    begin
+      Continue;
+    end;
+    AItems[I].Anchor := AIslands[LAnchor].Id;
+    AItems[I].Distance := IslandDistance(AIslands[LAnchor].Position, AIslands[J].Position);
+    LMass := LMass + AItems[I].Probability;
+    LWeighted := LWeighted + AItems[I].Probability * Kernel(AItems[I].Distance);
+  end;
+  if LWeighted > 0 then
+  begin
+    for I := AFirst to AEnd - 1 do
+    begin
+      if AItems[I].Anchor <> 0 then
+      begin
+        AItems[I].Probability := Min(1.0, AItems[I].Probability *
+          Kernel(AItems[I].Distance) * LMass / LWeighted);
+      end;
+    end;
+  end;
+end;
+
 function PredictWithBackoff(const AIslands: TMuseIslands; const APrompt: RawByteString;
-  const AContext: TMuseSpans): TPredictions;
+  const AContext: TMuseSpans; const AInputLength: Integer): TPredictions;
 var
   LIsland: TMuseIsland;
   LLink: TIslandLink;
@@ -206,6 +299,7 @@ var
   LIndex: Integer;
   LWeight: Double;
   LConcentration: Double;
+  LTrials: Double;
   LOther: Double;
   LProbability: Double;
 begin
@@ -260,23 +354,28 @@ begin
     begin
       LConcentration := Min(1.0, LOther);
     end;
+    { Small-sample shrinkage is a preference for the more reliable tier.
+      It never changes the support, conflict or stop counts of a link. }
+    LTrials := Double(LLink.Support) + LLink.Conflict;
     LWeight := MatchWeight(LLink, APrompt, AContext) * LConcentration *
+      (LTrials / (LTrials + 0.025)) *
       (1 + 0.02 * (Length(LLink.Cue) + Length(LLink.Given)));
     for LIndex := LStart to LEnd - 1 do
     begin
       Result[LIndex].Preference := LWeight;
     end;
+    BiasByPosition(AIslands, APrompt, Result, LStart, LEnd, AInputLength);
     LStart := LEnd;
   end;
   OrderPredictions(Result, 0, High(Result));
 end;
 
 function Predict(const AIslands: TMuseIslands; const APrompt: RawByteString;
-  const AContext: TMuseSpans): TPredictions;
+  const AContext: TMuseSpans; const AInputLength: Integer): TPredictions;
 var
   LCount: Integer;
 begin
-  Result := PredictWithBackoff(AIslands, APrompt, AContext);
+  Result := PredictWithBackoff(AIslands, APrompt, AContext, AInputLength);
   LCount := 0;
   while (LCount < Length(Result)) and (Result[LCount].Link.Cue = Result[0].Link.Cue)
     and (Result[LCount].Link.Given = Result[0].Link.Given) do
@@ -344,7 +443,8 @@ begin
     end
     else
     begin
-      LChoices := Predict(AIslands, APrompt + Copy(ACandidate, 1, LIndex), AContext);
+      LChoices := Predict(AIslands, APrompt + Copy(ACandidate, 1, LIndex), AContext,
+        Length(APrompt));
     end;
     for LChoice in LChoices do
     begin
