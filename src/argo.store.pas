@@ -943,12 +943,6 @@ var
   LRoot: TObjectRef;
   LSpan: RawByteString;
   LSpanEntries: TSpanEntries;
-  LSpanExpected: QWord;
-  LSpanIndex: Integer;
-  LSpanPage: TSpanPage;
-  LSpanPages: TSpanPages;
-  LSpanTotal: QWord;
-  LSpanEntries: TSpanEntries;
   LSpanIndex: Integer;
   LSpanPages: TSpanPages;
   LSpanRoot: TObjectRef;
@@ -1540,6 +1534,12 @@ var
   LPage: TIdPage;
   LPages: TIdPages;
   LSpan: RawByteString;
+  LSpanEntries: TSpanEntries;
+  LSpanExpected: QWord;
+  LSpanIndex: Integer;
+  LSpanPage: TSpanPage;
+  LSpanPages: TSpanPages;
+  LSpanTotal: QWord;
   LTargetIsland: TMuseIsland;
 begin
   AError := '';
