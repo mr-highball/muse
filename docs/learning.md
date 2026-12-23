@@ -7,7 +7,7 @@ without producing observations. SHA-256 uses FPC's streaming implementation.
 
 Use `DefaultLearningLimits` and set `MaxDistance := 0` for a local-only control.
 A completely zero-initialized limits record keeps the original defaults.
-The learner version is `muse.learn.v5`. Version 5 separates the exact online
+The learner version is `muse.learn.v5.1`. Version 5 separates the exact online
 counter from a bounded adaptive recount, adds deterministic spatial placement,
 and treats consolidation as an experimental retrieval policy rather than a
 probability model.
@@ -35,7 +35,8 @@ This avoids enumerating every distance against every value length.
 
 `Support` counts that outcome. `Trials` counts opportunities, including
 immediate ends. `Conflict = Trials - Support`. `Stops` counts occurrences
-where the observed alternative ends its source. An empty alternative records
+where the observed alternative ends its source or reaches a learned internal
+boundary in adaptive mode. An empty alternative records
 a source ending immediately after the cue and targets the cue's own island.
 It competes with the one-byte outcomes. Longer spans can overlap, so their
 probabilities should never be added to the next-byte distribution.
@@ -65,9 +66,19 @@ uses the source-global offset, so block and worker boundaries do not repeat one
 fixed phase. Candidate discovery is approximate; admitted candidates are then
 recounted exactly across 1 MiB blocks with `MaxSpan` right overlap and the
 required left history. Adaptive conditional recount currently learns at most a
-two-byte lag even when `MaxDistance` is larger. This is a deliberate bounded
-tradeoff and must be reported with `Adaptive`, `WorkersUsed`, pruning and
+two-byte lag even when `MaxDistance` is larger. It binds the exact offset
+in the current stream. Earlier frames and shifted matches cannot satisfy
+a fixed-lag link. This budget tradeoff must be reported with `Adaptive`, `WorkersUsed`, pruning and
 observation counters.
+
+Internal stopping uses the full matrix of adjacent byte counts. For each
+byte i, let c(i) be the sum of squared successor probabilities. A point
+before j is a possible boundary when i has eight or more observations,
+c(i) falls below the frequency-weighted mean, c(j) ≥ c(i), and
+p(j | i) < c(i) raised to 1.5. The count is then assigned to all retained
+alternatives ending at i at that site. This local diversity heuristic is
+encoding independent. It can still stop inside words. Real source endings
+always count, and worker block boundaries have no special meaning.
 
 The adaptive dictionary admits unigrams, byte transitions and longer positive
 continuations before spending any remaining link capacity on conditioned
@@ -157,7 +168,7 @@ topology statistics, pruning, adaptive status and retrieval-budget outcomes.
 (the sum of squared next-byte and end probabilities), recency and a small
 width preference. A prompt condition must precede the cue. Matching allows
 one extra intervening byte beyond the learned distance. Within the prompt
-the recency multiplier is `1 / (1 + 0.005 × distance)`. For prior frames
+the recency multiplier is `1 / (1 + 0.005 × min(32, distance))`. For prior frames
 it is `0.85 / (1 + 0.2 × newer frames + 0.1 × relative backward offset)`.
 The rightmost match wins within a frame. Multiply concentration by
 `trials / (trials + 0.025)` to discount scarce support. This small prior

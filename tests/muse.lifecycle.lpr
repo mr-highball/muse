@@ -10,6 +10,9 @@ program MuseLifecycle;
 {$H+}
 
 uses
+  {$IFDEF UNIX}
+  cthreads,
+  {$ENDIF}
   Classes,
   Process,
   SysUtils,

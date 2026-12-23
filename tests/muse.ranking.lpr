@@ -10,6 +10,9 @@ program MuseRanking;
 {$H+}
 
 uses
+  {$IFDEF UNIX}
+  cthreads,
+  {$ENDIF}
   Classes,
   SysUtils,
   muse.model,

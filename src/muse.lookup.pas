@@ -457,6 +457,15 @@ var
     LPosition: Integer;
     LFirst: Integer;
   begin
+    if ALink.ExactDistance then
+    begin
+      if AEvent.Cause <> rcPrompt then
+      begin
+        Exit(False);
+      end;
+      LPosition := AEvent.Offset - ALink.MaxDistance + 1;
+      Exit((LPosition > 0) and (Copy(APrompt, LPosition, Length(ALink.Given)) = ALink.Given));
+    end;
     if (ALink.Given = '') or Observed(ALink.Given, '', AHistory) or
       Observed(ALink.Given, '', APartial) then
     begin

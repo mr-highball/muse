@@ -10,13 +10,18 @@ program MuseSessions;
 {$H+}
 
 uses
+  {$IFDEF UNIX}
+  cthreads,
+  {$ENDIF}
   Classes,
+  fpsha256,
   Math,
   SysUtils,
   muse.checks,
   muse.context,
   muse.generation,
-  muse.model;
+  muse.model,
+  muse.training;
 
 type
   TFixtureReader = class(TMuseReader)
@@ -27,10 +32,12 @@ type
     FFailureStatus: TReadStatus;
     FUnavailable: Boolean;
     FProbes: Integer;
+    FNoEvidence: Boolean;
   public
     constructor Create(const AModelId, ARevision: String;
       const ABaseId: Cardinal; const AUnavailable: Boolean = False;
-      const AFailureStatus: TReadStatus = rsUnavailable);
+      const AFailureStatus: TReadStatus = rsUnavailable;
+      const ANoEvidence: Boolean = False);
     function ModelId: String; override;
     function Revision: String; override;
     function MaxSpan: Integer; override;
@@ -41,9 +48,88 @@ type
     property Probes: Integer read FProbes;
   end;
 
+  TIslandReader = class(TMuseReader)
+  private
+    FModelId: String;
+    FRevision: String;
+    FIslands: TMuseIslands;
+  public
+    constructor Create(const AModelId, ARevision: String;
+      const AIslands: TMuseIslands);
+    function ModelId: String; override;
+    function Revision: String; override;
+    function MaxSpan: Integer; override;
+    function FindSpan(const ASpan: RawByteString;
+      out AId: Cardinal): TReadStatus; override;
+    function ReadIsland(const AId: Cardinal;
+      out AIsland: TMuseIsland): TReadStatus; override;
+  end;
+
+constructor TIslandReader.Create(const AModelId, ARevision: String;
+  const AIslands: TMuseIslands);
+begin
+  inherited Create;
+  FModelId := AModelId;
+  FRevision := ARevision;
+  FIslands := Copy(AIslands);
+end;
+
+function TIslandReader.ModelId: String;
+begin
+  Result := FModelId;
+end;
+
+function TIslandReader.Revision: String;
+begin
+  Result := FRevision;
+end;
+
+function TIslandReader.MaxSpan: Integer;
+begin
+  Result := 16;
+end;
+
+function TIslandReader.FindSpan(const ASpan: RawByteString;
+  out AId: Cardinal): TReadStatus;
+var
+  LIsland: TMuseIsland;
+  LSpan: RawByteString;
+begin
+  AId := 0;
+  for LIsland in FIslands do
+  begin
+    for LSpan in LIsland.Spans do
+    begin
+      if LSpan = ASpan then
+      begin
+        AId := LIsland.Id;
+        Exit(rsReady);
+      end;
+    end;
+  end;
+  Result := rsMissing;
+end;
+
+function TIslandReader.ReadIsland(const AId: Cardinal;
+  out AIsland: TMuseIsland): TReadStatus;
+var
+  LIsland: TMuseIsland;
+begin
+  AIsland := Default(TMuseIsland);
+  for LIsland in FIslands do
+  begin
+    if LIsland.Id = AId then
+    begin
+      AIsland := LIsland;
+      Exit(rsReady);
+    end;
+  end;
+  Result := rsMissing;
+end;
+
 constructor TFixtureReader.Create(const AModelId, ARevision: String;
   const ABaseId: Cardinal; const AUnavailable: Boolean;
-  const AFailureStatus: TReadStatus);
+  const AFailureStatus: TReadStatus; const ANoEvidence: Boolean);
 begin
   inherited Create;
   FModelId := AModelId;
@@ -51,6 +137,7 @@ begin
   FBaseId := ABaseId;
   FUnavailable := AUnavailable;
   FFailureStatus := AFailureStatus;
+  FNoEvidence := ANoEvidence;
 end;
 
 function TFixtureReader.ModelId: String;
@@ -77,8 +164,12 @@ begin
   begin
     Exit(FFailureStatus);
   end;
+  if FNoEvidence then
+  begin
+    Exit(rsMissing);
+  end;
   if (ASpan = 'dawn') or (ASpan = 'rain') or (ASpan = 'boat') or
-      (ASpan = 'train') or (ASpan = 'next') then
+      (ASpan = 'train') or (ASpan = 'next') or (ASpan = 'choice') then
   begin
     AId := FBaseId + Cardinal(Ord(ASpan[1]));
     Exit(rsReady);
@@ -135,6 +226,11 @@ begin
         LCue := 'next';
         LValue := 'port';
       end;
+    Ord('c'):
+      begin
+        LCue := 'choice';
+        LValue := 'train';
+      end;
   else
     Exit(rsMissing);
   end;
@@ -148,12 +244,15 @@ begin
   AIsland.Links[0].Stops := 10;
   if LCue = 'next' then
   begin
-    SetLength(AIsland.Links, 4);
+    SetLength(AIsland.Links, 5);
     AIsland.Links[0].Support := 1;
     AIsland.Links[0].Conflict := 1;
     AIsland.Links[0].Stops := 1;
     AIsland.Links[1] := AIsland.Links[0];
     AIsland.Links[1].Value := 'yard';
+    AIsland.Links[1].Support := 1;
+    AIsland.Links[1].Conflict := 1;
+    AIsland.Links[1].Stops := 1;
     AIsland.Links[2] := AIsland.Links[0];
     AIsland.Links[2].Given := 'dawn';
     AIsland.Links[2].Value := 'port';
@@ -163,6 +262,8 @@ begin
     AIsland.Links[3] := AIsland.Links[2];
     AIsland.Links[3].Given := 'train';
     AIsland.Links[3].Value := 'yard';
+    AIsland.Links[4] := AIsland.Links[2];
+    AIsland.Links[4].Given := 'boat';
   end;
   Result := rsReady;
 end;
@@ -185,6 +286,19 @@ begin
   Result := CompareMem(@ALeft[0], @ARight[0], Length(ALeft));
 end;
 
+function ContextReference(const ASnapshot: TContextSnapshot): String;
+var
+  LBytes: TBytes;
+  LCanonical: TContextSnapshot;
+  LDigest: AnsiString;
+begin
+  LCanonical := CopyContextSnapshot(ASnapshot);
+  LCanonical.Reference := '';
+  LBytes := EncodeContextSnapshot(LCanonical);
+  TSHA256.DigestHexa(LBytes, LDigest);
+  Result := 'ctx-' + LowerCase(LDigest);
+end;
+
 procedure CheckSnapshotRoundTrip(const ASnapshot: TContextSnapshot);
 var
   LBytes: TBytes;
@@ -205,6 +319,11 @@ begin
     'Snapshot prompt bytes changed');
   Check(SameBytes(LDecoded.Graph.Output, ASnapshot.Graph.Output),
     'Snapshot graph bytes changed');
+  Check(LDecoded.Graph.Diagnostics.SearchLimited =
+    ASnapshot.Graph.Diagnostics.SearchLimited,
+    'Snapshot search-limit diagnostic changed');
+  Check(LDecoded.NeutralRebind = ASnapshot.NeutralRebind,
+    'Snapshot neutral-rebind marker changed');
 end;
 
 procedure CheckMissingReference(const AReader: TMuseReader;
@@ -216,7 +335,81 @@ begin
   Check(not ContinueContextReference(AReader, 'dawn', AOptions, AStore,
     'missing', LSnapshot, LDiagnostic), 'Missing graph started a fresh context');
   Check(LDiagnostic.Status = csMissing, 'Missing graph diagnostic changed');
+  Check(LDiagnostic.RetryReference = '',
+    'Missing graph exposed an unusable retry reference');
   Check(Length(LSnapshot.Frames) = 0, 'Missing graph published frames');
+end;
+
+procedure CheckGraphContinuation;
+var
+  LBaseline: TReplyGraph;
+  LCross: TContextSnapshot;
+  LDiagnostic: TContextDiagnostic;
+  LExamples: TMuseSpans;
+  LFresh: TReplyGraph;
+  LIndex: Integer;
+  LOptions: TGenerationOptions;
+  LParent: TContextSnapshot;
+  LReaderV1: TIslandReader;
+  LReaderV2: TIslandReader;
+  LReply: TContextSnapshot;
+begin
+  LExamples := ['aZt', 'aZq', 'tY', 'tY', 'tY', 'tY', 'tY', 'ttX'];
+  LReaderV1 := TIslandReader.Create('organic', 'v1', Train(LExamples, 1, 4));
+  try
+    LOptions := DefaultGenerationOptions;
+    LOptions.MaxBytes := 1;
+    LBaseline := Generate(LReaderV1, 't', ['a', 'Z'], LOptions);
+    Check(StartContext(LReaderV1, 'a', LOptions, LParent, LDiagnostic) and
+      (LParent.Graph.Output = 'Z') and (LParent.Graph.Unresolved = 1),
+      'Self-cue fixture did not retain an unresolved choice');
+    LReply.Graph := ContinueGraph(LReaderV1, 't', ['a'], LOptions,
+      LParent.Graph);
+    Check((LReply.Graph.HasCandidate = LBaseline.HasCandidate) and
+      (LReply.Graph.Reason = LBaseline.Reason) and
+      (LReply.Graph.Output = LBaseline.Output) and
+      (LReply.Graph.Output <> 'X'),
+      'Prompt-matched open choice hallucinated into prior history');
+  finally
+    LReaderV1.Free;
+  end;
+
+  SetLength(LExamples, 110);
+  for LIndex := 0 to 9 do
+  begin
+    LExamples[LIndex] := 'dab';
+  end;
+  LExamples[10] := 'd!qX';
+  { With the new frame discount this distribution beats stale duplicate
+    frames while leaving the original d frame strong enough to select X. }
+  for LIndex := 11 to 85 do
+  begin
+    LExamples[LIndex] := 'qY';
+  end;
+  for LIndex := 86 to 109 do
+  begin
+    LExamples[LIndex] := 'qZ';
+  end;
+  LReaderV1 := TIslandReader.Create('recency', 'v1', Train(LExamples, 1, 4));
+  LReaderV2 := TIslandReader.Create('recency', 'v2', Train(LExamples, 1, 4));
+  try
+    LOptions := DefaultGenerationOptions;
+    Check(StartContext(LReaderV1, 'd', LOptions, LParent, LDiagnostic) and
+      (LParent.Graph.Output = 'ab'),
+      'Recency fixture did not produce its multi-node parent');
+    LFresh := Generate(LReaderV1, 'q', ['d', 'ab'], LOptions);
+    Check(ContinueContext(LReaderV1, 'q', LOptions, LParent, LReply,
+      LDiagnostic), 'Same-revision recency continuation failed');
+    Check(ContinueContext(LReaderV2, 'q', LOptions, LParent, LCross,
+      LDiagnostic), 'Cross-revision recency continuation failed');
+    Check(LFresh.HasCandidate and (LFresh.Output = 'X') and
+      (LReply.Graph.Output = LFresh.Output) and
+      (LCross.Graph.Output = LFresh.Output),
+      'Closed graph nodes distorted authored-frame recency');
+  finally
+    LReaderV2.Free;
+    LReaderV1.Free;
+  end;
 end;
 
 procedure Run;
@@ -230,6 +423,7 @@ var
   LChoiceParentA: TContextSnapshot;
   LChoiceParentB: TContextSnapshot;
   LBytes: TBytes;
+  LCanonicalLength: Integer;
   LBinaryReference: String;
   LDecoded: TContextSnapshot;
   LDiagnostic: TContextDiagnostic;
@@ -245,6 +439,8 @@ var
   LReaderUnavailable: TFixtureReader;
   LReaderDamaged: TFixtureReader;
   LReaderIncompatible: TFixtureReader;
+  LReaderNoEvidence: TFixtureReader;
+  LReaderWithoutIdentity: TFixtureReader;
   LRestoredStore: TContextStore;
   LRestartExplicit: TContextSnapshot;
   LRestartSession: TContextSnapshot;
@@ -266,6 +462,9 @@ begin
     rsDamaged);
   LReaderIncompatible := TFixtureReader.Create('crossing', 'v5', 5000,
     True, rsIncompatible);
+  LReaderNoEvidence := TFixtureReader.Create('crossing', 'v9', 9000,
+    False, rsUnavailable, True);
+  LReaderWithoutIdentity := TFixtureReader.Create('', '', 10000);
   LStore := TContextStore.Create;
   LRestoredStore := TContextStore.Create;
   LSession := nil;
@@ -273,13 +472,17 @@ begin
   try
     LOptions := DefaultGenerationOptions;
     LOptions.Seed := 42;
+    Check(not StartContext(LReaderWithoutIdentity, 'rain', LOptions,
+      LFailed, LDiagnostic) and (LDiagnostic.Status = csInvalidRequest),
+      'Reader without model identity published a context');
     Check(StartContext(LReaderV1, 'rain', LOptions, LParent, LDiagnostic),
       'Authored prompt failed: ' + LDiagnostic.Message);
     Check(LParent.Reference <> '', 'Explicit graph is not directly reusable');
     LFailed := CopyContextSnapshot(LParent);
     LFailed.Graph.Revision := 'foreign';
     Check(not ContinueContext(LReaderV1, 'dawn', LOptions, LFailed, LExplicit, LDiagnostic)
-      and (LDiagnostic.Status = csIncompatible), 'Mismatched prior graph was accepted');
+      and (LDiagnostic.Status = csInvalidSnapshot),
+      'Mismatched prior graph was accepted');
     LReference := LStore.Add(LParent);
     Check(LStore.Get(LReference, LParent), 'Stored parent disappeared');
     Check((Length(LParent.Frames) = 2) and
@@ -290,6 +493,11 @@ begin
       'Authored frames were not retained');
     LParentBytes := EncodeContextSnapshot(LParent);
     CheckSnapshotRoundTrip(LParent);
+    LFailed := CopyContextSnapshot(LParent);
+    LFailed.Reference := '';
+    LFailed.Graph.Diagnostics.SearchLimited := True;
+    LFailed.Reference := LRestoredStore.Add(LFailed);
+    CheckSnapshotRoundTrip(LFailed);
     Check((LParent.Frames[0].TurnId = 1) and
       (not LParent.Frames[0].HasOutcome) and
       LParent.Frames[1].HasOutcome and LParent.Frames[1].HasCandidate and
@@ -364,6 +572,37 @@ begin
     end;
     Check(LRejected, 'Forward graph parent link was accepted');
     LFailed := CopyContextSnapshot(LParent);
+    LFailed.Frames := nil;
+    LFailed.Reference := ContextReference(LFailed);
+    Check(not ContinueContext(LReaderV1, 'next', LOptions, LFailed,
+      LExplicit, LDiagnostic) and (LDiagnostic.Status = csInvalidSnapshot),
+      'Frame-free in-memory snapshot was accepted');
+    LFailed := CopyContextSnapshot(LParent);
+    LFailed.Graph.Uncertainty := NaN;
+    LFailed.Reference := ContextReference(LFailed);
+    Check(not RebindContext(LReaderV2, LOptions, LFailed, LExplicit,
+      LDiagnostic) and (LDiagnostic.Status = csInvalidSnapshot),
+      'Non-finite in-memory graph was accepted by rebind');
+    LFailed := CopyContextSnapshot(LParent);
+    LFailed.Graph.Nodes := nil;
+    LFailed.Graph.Output := 'forged';
+    LFailed.Frames[High(LFailed.Frames)].Bytes := 'forged';
+    LFailed.Reference := ContextReference(LFailed);
+    Check(not DecodeContextSnapshot(EncodeContextSnapshot(LFailed),
+      LDecoded, LError), 'Node-free non-neutral graph was accepted');
+    LFailed := CopyContextSnapshot(LParent);
+    LFailed.Graph.Nodes[0].Open := True;
+    LFailed.Graph.Nodes[0].Value := 'bogus';
+    LFailed.Graph.Nodes[0].Domain := ['dawn'];
+    LFailed.Graph.Output := '';
+    LFailed.Graph.Reason := grBudget;
+    LFailed.Graph.Unresolved := 1;
+    LFailed.Frames[High(LFailed.Frames)].Bytes := '';
+    LFailed.Frames[High(LFailed.Frames)].Reason := grBudget;
+    LFailed.Reference := ContextReference(LFailed);
+    Check(not DecodeContextSnapshot(EncodeContextSnapshot(LFailed),
+      LDecoded, LError), 'Open graph node with a value was accepted');
+    LFailed := CopyContextSnapshot(LParent);
     LFailed.Reference := '';
     LFailed.Graph.Nodes[0].Domain := ['bad'];
     LRejected := False;
@@ -392,12 +631,34 @@ begin
     LTooLarge := '';
     Check(LRejected, 'Oversized edge snapshot was accepted or crashed');
 
+    LFailed := CopyContextSnapshot(LParent);
+    LFailed.Reference := '';
+    LFailed.Frames[0].Bytes := '';
+    LCanonicalLength := Length(EncodeContextSnapshot(LFailed));
+    SetLength(LFailed.Frames[0].Bytes,
+      MaximumContextBytes - 67 - LCanonicalLength);
+    Check(Length(EncodeContextSnapshot(LFailed)) = MaximumContextBytes - 67,
+      'Exact reference-overflow fixture has the wrong canonical size');
+    LRejected := False;
+    try
+      LRestoredStore.Add(LFailed);
+    except
+      on ERangeError do
+      begin
+        LRejected := True;
+      end;
+    end;
+    LFailed.Frames[0].Bytes := '';
+    Check(LRejected,
+      'Snapshot accepted the exact post-reference overflow window');
+
     Check(ContinueContext(LReaderV1, 'dawn', LOptions, LParent,
       LExplicit, LDiagnostic), 'Explicit continuation failed');
     Check(LDiagnostic.RetryReference = LParent.Reference,
       'Retry must fork from the original parent');
     Check(not RebindContext(nil, LOptions, LParent, LFailed, LDiagnostic) and
-      (LDiagnostic.Status = csUnavailable) and (LDiagnostic.RetryReference = LParent.Reference)
+      (LDiagnostic.Status = csInvalidRequest) and
+      (LDiagnostic.RetryReference = LParent.Reference)
       and (Length(LFailed.Frames) = 0), 'Missing rebind reader lost the retry parent');
     LSession := TContextSession.Create(LStore, LReference);
     Check(LSession.Continue(LReaderV1, 'dawn', LOptions, LSessionResult,
@@ -454,12 +715,16 @@ begin
     SetLength(LChoiceParentA.Graph.Nodes[High(
       LChoiceParentA.Graph.Nodes)].Domain, 1);
     LChoiceParentA.Graph.Nodes[High(
-      LChoiceParentA.Graph.Nodes)].Domain[0] := 'dawn';
+      LChoiceParentA.Graph.Nodes)].Cue := 'choice';
+    LChoiceParentA.Graph.Nodes[High(
+      LChoiceParentA.Graph.Nodes)].Domain[0] := 'train';
     LChoiceParentA.Reference := '';
     LChoiceParentA.Reference := LStore.Add(LChoiceParentA);
     LChoiceParentB := CopyContextSnapshot(LChoiceParentA);
     LChoiceParentB.Graph.Nodes[High(
-      LChoiceParentB.Graph.Nodes)].Domain[0] := 'train';
+      LChoiceParentB.Graph.Nodes)].Cue := 'dawn';
+    LChoiceParentB.Graph.Nodes[High(
+      LChoiceParentB.Graph.Nodes)].Domain[0] := 'boat';
     LChoiceParentB.Reference := '';
     LChoiceParentB.Reference := LStore.Add(LChoiceParentB);
     Check((LChoiceParentA.Frames[0].Bytes = LChoiceParentB.Frames[0].Bytes) and
@@ -469,9 +734,11 @@ begin
       LChoiceA, LDiagnostic), 'First unresolved graph did not continue');
     Check(ContinueContext(LReaderV1, 'next', LOptions, LChoiceParentB,
       LChoiceB, LDiagnostic), 'Second unresolved graph did not continue');
-    Check((LChoiceA.Graph.Output = 'port') and
-      (LChoiceB.Graph.Output = 'yard'),
-      'Continuation ignored the saved unresolved graph domain');
+    Check((LChoiceA.Graph.Output = 'yard') and (LChoiceB.Graph.Output = 'port') and
+      (LChoiceA.Graph.Nodes[0].Given = 'train') and (LChoiceB.Graph.Nodes[0].Given = 'boat'),
+      'Continuation ignored the saved unresolved graph domain: ' +
+      String(LChoiceA.Graph.Output) + '/' +
+      String(LChoiceB.Graph.Output));
 
     LReference := LStore.Add(LBranchA);
     Check(LStore.Get(LReference, LBranchA),
@@ -517,13 +784,20 @@ begin
       (LRebound.Revision = 'v2') and (Length(LRebound.Graph.Nodes) = 0) and
       (LRebound.Graph.Output = LParent.Frames[1].Bytes),
       'Rebind added a turn or changed original authored bytes');
+    Check(LRebound.NeutralRebind and LDiagnostic.NeutralRebind,
+      'Neutral revision rebind was not identified');
     Check(ContinueContext(LReaderV2, 'next', LOptions, LRebound,
       LSessionResult, LDiagnostic),
       'Neutral different-output rebind could not branch');
+    Check(RebindContext(LReaderNoEvidence, LOptions, LParent, LRebound,
+      LDiagnostic) and LRebound.NeutralRebind and
+      LDiagnostic.NeutralRebind and
+      (LRebound.Graph.Output = LParent.Graph.Output),
+      'No-evidence target did not create a neutral rebind');
     LInvalidOptions := LOptions;
     LInvalidOptions.MaxRounds := -1;
     Check(not RebindContext(LReaderV2, LInvalidOptions, LParent,
-      LFailed, LDiagnostic) and (LDiagnostic.Status = csUnavailable) and
+      LFailed, LDiagnostic) and (LDiagnostic.Status = csInvalidRequest) and
       (Length(LFailed.Frames) = 0),
       'Rebind exception did not return a clean structured failure');
 
@@ -563,6 +837,8 @@ begin
     LRestoredStore.Free;
     LStore.Free;
     LReaderIncompatible.Free;
+    LReaderNoEvidence.Free;
+    LReaderWithoutIdentity.Free;
     LReaderDamaged.Free;
     LReaderUnavailable.Free;
     LReaderV2.Free;
@@ -639,6 +915,7 @@ begin
     SetLength(LReply.Graph.Nodes, 2);
     LReply.Graph.Nodes[1].Open := True;
     LReply.Graph.Nodes[1].Parent := 0;
+    LReply.Graph.Nodes[1].Cue := 'choice';
     LReply.Graph.Nodes[1].Domain := ['train'];
     LReply.Reference := LStore.Add(LReply);
     WriteBytes(APath + '.open', EncodeContextSnapshot(LReply));
@@ -689,10 +966,15 @@ begin
     LSession := nil;
     LReference := LStore.Add(LDecoded);
     LSession := TContextSession.Create(LStore, LReference);
-    Check(ContinueContext(LReader, 'next', LOptions, LDecoded, LExplicit, LDiagnostic)
-      and LSession.Continue(LReader, 'next', LOptions, LSessionReply, LDiagnostic)
-      and (LExplicit.Graph.Output = 'yard') and (LSessionReply.Reference = LExplicit.Reference),
-      'Open domain failed to condition the restarted branch');
+    Check(ContinueContext(LReader, 'next', LOptions, LDecoded, LExplicit,
+      LDiagnostic), 'Open restart continuation failed: ' +
+      LDiagnostic.Message);
+    Check(LSession.Continue(LReader, 'next', LOptions, LSessionReply,
+      LDiagnostic), 'Open restart session failed: ' + LDiagnostic.Message);
+    Check((LExplicit.Graph.Output = 'yard') and
+      (LSessionReply.Reference = LExplicit.Reference),
+      'Open domain failed to condition the restarted branch: ' +
+      String(LExplicit.Graph.Output));
   finally
     LSession.Free;
     LStore.Free;
@@ -705,6 +987,7 @@ begin
   if ParamCount = 0 then
   begin
     Run;
+    CheckGraphContinuation;
     WriteLn('PASS Muse context snapshots and sessions');
   end
   else if (ParamCount = 2) and (ParamStr(1) = 'emit') then

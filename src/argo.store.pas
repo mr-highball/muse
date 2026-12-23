@@ -694,7 +694,8 @@ begin
       PutU64(LStream, QWord(AIsland.Links[LIndex].Support));
       PutU64(LStream, QWord(AIsland.Links[LIndex].Conflict));
       PutU64(LStream, QWord(AIsland.Links[LIndex].Stops));
-      PutU32(LStream, AIsland.Links[LIndex].MaxDistance);
+      PutU32(LStream, Cardinal(AIsland.Links[LIndex].MaxDistance) or
+        (Cardinal(AIsland.Links[LIndex].ExactDistance) shl 31));
     end;
     if AIsland.Position.Placed then
     begin
@@ -718,6 +719,7 @@ function DecodeIsland(const ABytes: TBytes; out AIsland: TMuseIsland;
   out AError: String): Boolean;
 var
   LIndex: Integer;
+  LDistance: Cardinal;
   LStream: TMemoryStream;
 begin
   AIsland := Default(TMuseIsland);
@@ -748,14 +750,18 @@ begin
         AIsland.Links[LIndex].Support := Int64(GetU64(LStream));
         AIsland.Links[LIndex].Conflict := Int64(GetU64(LStream));
         AIsland.Links[LIndex].Stops := Int64(GetU64(LStream));
-        AIsland.Links[LIndex].MaxDistance := GetU32(LStream);
+        LDistance := GetU32(LStream);
+        AIsland.Links[LIndex].ExactDistance := (LDistance and $80000000) <> 0;
+        AIsland.Links[LIndex].MaxDistance := LDistance and $7FFFFFFF;
         if (AIsland.Links[LIndex].Target = 0) or
             (AIsland.Links[LIndex].Cue = '') or
             (AIsland.Links[LIndex].Support < 0) or
             (AIsland.Links[LIndex].Conflict < 0) or
             (AIsland.Links[LIndex].Stops < 0) or
             (AIsland.Links[LIndex].Stops > AIsland.Links[LIndex].Support) or
-            (AIsland.Links[LIndex].MaxDistance < 0) then
+            (AIsland.Links[LIndex].ExactDistance and
+            ((AIsland.Links[LIndex].Given = '') or
+            (AIsland.Links[LIndex].MaxDistance < Length(AIsland.Links[LIndex].Given)))) then
         begin
           raise EReadError.Create('Invalid Argo island link values');
         end;
@@ -1464,7 +1470,9 @@ begin
         if (not HasIsland(LIslands, LLink.Target)) or
             (LLink.Cue = '') or (LLink.Support < 0) or
             (LLink.Conflict < 0) or (LLink.Stops < 0) or
-            (LLink.Stops > LLink.Support) or (LLink.MaxDistance < 0) then
+            (LLink.Stops > LLink.Support) or (LLink.MaxDistance < 0) or
+            (LLink.ExactDistance and ((LLink.Given = '') or
+            (LLink.MaxDistance < Length(LLink.Given)))) then
         begin
           raise EArgumentException.Create('Invalid Argo island link');
         end;

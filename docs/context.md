@@ -10,13 +10,15 @@ latest snapshot; explicit snapshots remain the authoritative API.
 `StartContext` records one caller/Muse pair. `ContinueContext` enforces complete,
 strictly alternating pairs and branches from an immutable parent. On the same
 model revision it calls `ContinueGraph`, passing the prior graph and history
-before its final Muse frame. The graph therefore supplies that final output,
-unique closed component spans and unresolved choices without repeating identical
-spans. On another revision it
+before its final Muse frame. The graph supplies that final output once. A
+unique unresolved value can add one validated continuation only when its cue,
+target and request mask still permit it. Closed component nodes never become
+extra history frames, and prompt text never resolves its own open choice. On
+another revision it
 calls `Generate` over every original frame byte and the new prompt: revision-local
 island IDs are never copied across the boundary.
 
-Authors are structural metadata, not hidden text tokens. Each version 2 frame
+Authors are structural metadata, not hidden text tokens. Each version 3 frame
 stores its turn ID, author, raw bytes, producing model/revision, and (for Muse
 frames) candidate/reason metadata. Caller frames have no outcome. A decoded
 snapshot with missing, reordered or forged roles is invalid. No caller or Muse
@@ -29,6 +31,9 @@ revision-bound graph and options. If the target would regenerate the final turn
 differently, rebinding publishes a neutral, node-free target graph whose output
 is the original Muse frame. The next turn can use those bytes as history without
 carrying stale source-revision assignments.
+A neutral rebind sets `TContextSnapshot.NeutralRebind` and
+`TContextDiagnostic.NeutralRebind`. It is a successful model switch rather
+than a partial generated answer.
 
 ## Outcome and persistence contract
 
@@ -52,6 +57,7 @@ log entry. It never advances the branch tip.
 | No candidate, contradiction, repetition or no evidence | `csNoCandidate` | No | “Muse could not form a reply. Edit the prompt or retry.” |
 | Missing reference | `csMissing` | No | “This branch is no longer available.” |
 | Invalid snapshot | `csInvalidSnapshot` | No | “This saved conversation failed integrity checks.” |
+| Invalid reader, options or request | `csInvalidRequest` | No | “This request is invalid. Check its settings.” |
 | No room for another pair | `csFrameLimit` | No | “This conversation reached its turn limit. Start a new chat.” |
 | Encoded-size limit | `csTooLarge` | No | “This conversation is too large to save. Start a new chat.” |
 
@@ -63,10 +69,15 @@ read status and budget in diagnostics, away from transcript bytes.
 
 ## Persistence and validation
 
-Snapshot version 2 is length-delimited and binary-safe, including NUL and high
+Snapshot version 3 is length-delimited and binary-safe, including NUL and high
 bytes. The encoder grows its buffer geometrically and the decoder copies byte
 ranges in blocks. Limits are 4,096 frames, 65,536 graph nodes/domain entries and
 16 MiB encoded bytes.
+
+Version 3 adds the search-limit diagnostic and a persisted neutral-rebind
+marker. A snapshot is accepted only when its complete encoding, including the
+68-byte `ctx-*` reference, fits the byte limit. Decode, store, continuation and
+rebinding share the same graph, frame, identity and option validation.
 
 The `ctx-*` reference is SHA-256 over a canonical encoding with the reference
 field empty. Decode and `TContextStore.Add` recompute it. They also reject:
@@ -77,14 +88,30 @@ field empty. Decode and `TContextStore.Add` recompute it. They also reject:
 - graph/snapshot identity disagreement, invalid enums, trailing bytes, and
   malformed frame order.
 
-Version 1 snapshots are intentionally not interpreted as version 2 because they
-lack per-turn outcomes and cannot prove the role/graph invariants. A service
+Earlier snapshot versions are intentionally not interpreted as version 3
+because they lack fields required to prove the current invariants. A service
 upgrading old data should replay its original authored turns against a pinned
-revision and publish a new version 2 snapshot.
+revision and publish a new version 3 snapshot.
 
 Snapshots and store reads are deep copies, so sibling branches cannot mutate a
 parent or one another. The in-memory store is neither an account boundary nor
 thread-safe; a service must enforce ownership and synchronization.
+
+## Service persistence path
+
+M13 and M15 should keep normalized immutable caller and Muse turns in their
+service database. For each request, authorize and pin the model revision, read
+the required authored byte slices, then call `Generate` for a fresh or rebound
+revision or `ContinueGraph` for a same-revision parent with reusable graph
+state. Store the returned graph with the new Muse turn before atomically moving
+the branch tip. This path avoids rebuilding and hashing the entire conversation
+blob on every turn.
+
+`TContextSnapshot` remains the portable checkpoint, restart fixture and native
+convenience API. A service may create one at an explicit checkpoint or export
+boundary. Its content digest identifies the checkpoint and does not authorize
+access to the underlying turns. Snapshot encoding is linear in history size,
+so it should not be the service's per-turn persistence format.
 
 ## Native evidence
 

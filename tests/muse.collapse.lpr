@@ -10,6 +10,10 @@ program MuseCollapse;
 {$H+}
 
 uses
+  {$IFDEF UNIX}
+  cthreads,
+  {$ENDIF}
+  Math,
   SysUtils,
   argo.store,
   muse.checks,
@@ -43,6 +47,97 @@ begin
     Result.Nodes[LIndex].Parent := -1;
     Result.Nodes[LIndex].Cue := ACues[LIndex + 1];
     Result.Nodes[LIndex].Open := True;
+  end;
+end;
+
+procedure CheckLattice;
+var
+  LStates: TPathStates;
+  LLeaf: Integer;
+  LStart: QWord;
+  I: Integer;
+begin
+  SetLength(LStates, 3);
+  LStates[0].Parent := -1;
+  LStates[0].Source := 1;
+  LStates[0].Target := 2;
+  LStates[0].Weight := 1;
+  LStates[1].Layer := 1;
+  LStates[1].FollowsValue := True;
+  LStates[1].Source := 3;
+  LStates[1].Target := 4;
+  LStates[1].Weight := 0.99;
+  LStates[1].Terminal := True;
+  LStates[2] := LStates[1];
+  LStates[2].Source := 2;
+  LStates[2].Weight := 0.01;
+  Check((CollapsePaths(LStates, 42, 0, LLeaf) = csResolved) and (LLeaf = 2),
+    'Island lane allowed a repeated value to change owner');
+  LStates[2].Terminal := False;
+  Check(CollapsePaths(LStates, 42, 32, LLeaf) = csContradiction,
+    'Boundary lane allowed padding after a live prefix');
+  LStates[1].FollowsValue := False;
+  Check((CollapsePaths(LStates, 42, 0, LLeaf) = csResolved) and (LLeaf = 1),
+    'A wider cue could not cross the previous ownership boundary');
+
+  LStates := nil;
+  SetLength(LStates, 511);
+  for I := 0 to High(LStates) do
+  begin
+    LStates[I].Parent := (I + 1) div 2 - 1;
+    if I > 0 then
+    begin
+      LStates[I].Layer := LStates[LStates[I].Parent].Layer + 1;
+      LStates[I].Source := LStates[LStates[I].Parent].Target;
+      LStates[I].FollowsValue := True;
+    end;
+    LStates[I].Target := 1 + (I mod 97);
+    LStates[I].Weight := 0.5;
+    LStates[I].Terminal := I >= 255;
+  end;
+  LStart := GetTickCount64;
+  Check((CollapsePaths(LStates, 42, 32, LLeaf) = csResolved) and (LLeaf >= 255),
+    'Full binary lattice failed');
+  WriteLn('wfc states=511 layers=9 owners=97 elapsed-ms=', GetTickCount64 - LStart);
+end;
+
+procedure CheckBinding(const ARoot: String);
+var
+  LModel: TMuseIslands;
+  LIndex: Integer;
+  LPosition: Integer;
+  LStore: TArgoStore;
+  LGraph: TReplyGraph;
+  LReply: TReplyGraph;
+begin
+  LModel := Train(['APX', 'BPY'], 1, 0);
+  for LIndex := 0 to 3 do
+  begin
+    Check(FindIsland(LModel, Copy('AXBY', LIndex + 1, 1), LPosition),
+      'Missing spatial fixture point');
+    LModel[LPosition].Position.X := 0;
+    LModel[LPosition].Position.Y := 0;
+    LModel[LPosition].Position.Z := (LIndex div 2) * 1000000;
+  end;
+  LStore := Stage(ARoot, 'anchor', LModel);
+  try
+    Check(Generate(LStore, 'AP', nil, DefaultGenerationOptions).Output = 'X',
+      'Stored Z position did not bias free generation toward X');
+    Check(Generate(LStore, 'BP', nil, DefaultGenerationOptions).Output = 'Y',
+      'Stored Z position did not bias free generation toward Y');
+  finally
+    LStore.Free;
+  end;
+  LStore := Stage(ARoot, 'open-parent', Train(['ABC'], 1, 0));
+  try
+    LGraph := Layout('A?');
+    LGraph.Nodes[1].Parent := 0;
+    LReply := RefineGraph(LStore, 'A', nil, DefaultGenerationOptions, LGraph);
+    Check((LReply.Reason = grComplete) and (LReply.Output = 'BC') and
+      (LReply.Nodes[1].Cue = LReply.Nodes[0].Value),
+      'Open parent and child failed to establish a consistent binding');
+  finally
+    LStore.Free;
   end;
 end;
 
@@ -341,6 +436,222 @@ begin
   end;
 end;
 
+procedure CheckRankingParity(const ARoot: String);
+var
+  LCandidates: TMuseSpans;
+  LExamples: TMuseSpans;
+  LModel: TMuseIslands;
+  LOptions: TGenerationOptions;
+  LRanking: TRanking;
+  LReply: TReplyGraph;
+  LStore: TArgoStore;
+begin
+  LExamples := ['xABz', 'xABz', 'xABz', 'xAC', 'yAB', 'yAB', 'yAB',
+    'yAB', 'yAB', 'yAB', 'yAB', 'yAB', 'yAB', 'uAD', 'uAD', 'uAD',
+    'uAD', 'uAD', 'uAD', 'uAD', 'uAD', 'uAD', 'uAD', 'vAE', 'vAE',
+    'vAE', 'vAE', 'vAE', 'vAE', 'vAE', 'vAE', 'vAE', 'vAE', 'wAF',
+    'wAF', 'wAF', 'wAF', 'wAF', 'wAF', 'wAF', 'wAF', 'wAF', 'wAF'];
+  LModel := Train(LExamples, 1, 1);
+  LCandidates := ['B', 'C', 'Bz'];
+  LRanking := RankCandidates(LModel, 'xA', nil, LCandidates);
+  LStore := Stage(ARoot, 'empty-stop-parity', LModel);
+  try
+    LReply := Generate(LStore, 'xA', nil, DefaultGenerationOptions);
+    Check((LRanking.Winner = 1) and LReply.HasCandidate and
+      (LReply.Output = LCandidates[LRanking.Winner]) and
+      (LReply.Reason = grComplete) and
+      not LReply.Diagnostics.SearchLimited,
+      'Free generation disagreed with complete-candidate empty-stop scoring');
+  finally
+    LStore.Free;
+  end;
+
+  LModel := Train(['a1XP', '12XPQ'], 3, 4);
+  LStore := Stage(ARoot, 'byte-tier', LModel);
+  try
+    LOptions := DefaultGenerationOptions;
+    LOptions.MaxBytes := 1;
+    LReply := Generate(LStore, 'a12X', nil, LOptions);
+    Check(LReply.HasCandidate and (LReply.Output = 'P') and
+      (LReply.Reason = grBudget) and
+      (LReply.Diagnostics.Budget = gbBytes),
+      'Byte limit backed off to an overridden completion tier');
+    LOptions.MaxBytes := 0;
+    LReply := Generate(LStore, 'a12XP', nil, LOptions);
+    Check(not LReply.HasCandidate and (LReply.Reason = grBudget) and
+      (LReply.Diagnostics.Budget = gbBytes),
+      'Zero-byte limit fabricated an unsupported empty completion');
+  finally
+    LStore.Free;
+  end;
+end;
+
+procedure CheckSearchLimits(const ARoot: String);
+var
+  LFrom: Integer;
+  LModel: TMuseIslands;
+  LOptions: TGenerationOptions;
+  LReply: TReplyGraph;
+  LStore: TArgoStore;
+  LTo: Integer;
+begin
+  LStore := Stage(ARoot, 'round-limit', Train(['AZ', 'AX1', 'AX1',
+    'AX1', 'AY2', 'AY2', 'AY2', 'AY2', 'AY2'], 1, 4));
+  try
+    LOptions := DefaultGenerationOptions;
+    LOptions.MaxRounds := 1;
+    LReply := Generate(LStore, 'A', nil, LOptions);
+    Check(LReply.HasCandidate and (LReply.Output = 'Z') and
+      LReply.Diagnostics.SearchLimited and
+      (LReply.Diagnostics.Budget = gbRounds),
+      'Round-limited complete reply hid its search truncation');
+  finally
+    LStore.Free;
+  end;
+
+  LModel := Train(['AZ', 'AX1', 'AX1', 'AX1', 'AX1', 'AY2', 'AY2',
+    'AY2', 'AY2'], 1, 4);
+  Check(FindIsland(LModel, 'X', LFrom) and FindIsland(LModel, '1', LTo),
+    'Backtrack fixture bridge is missing');
+  LStore := Stage(ARoot, 'backtrack-limit', LModel);
+  try
+    LOptions := DefaultGenerationOptions;
+    LOptions.MaxBacktracks := 0;
+    LOptions.Mask.FromId := LModel[LFrom].Id;
+    LOptions.Mask.ToId := LModel[LTo].Id;
+    LReply := Generate(LStore, 'A', nil, LOptions);
+    Check(LReply.HasCandidate and LReply.Diagnostics.SearchLimited and
+      (LReply.Diagnostics.Budget = gbBacktracks),
+      'Backtrack-limited reply hid its search truncation');
+  finally
+    LStore.Free;
+  end;
+end;
+
+procedure CheckWideWinner(const ARoot: String);
+const
+  CChoices = 600;
+var
+  LIndex: Integer;
+  LModel: TMuseIslands;
+  LOptions: TGenerationOptions;
+  LReply: TReplyGraph;
+  LSeed: Integer;
+  LStore: TArgoStore;
+begin
+  SetLength(LModel, 1);
+  LModel[0].Id := 1;
+  SetLength(LModel[0].Spans, CChoices + 1);
+  SetLength(LModel[0].Links, CChoices);
+  LModel[0].Spans[CChoices] := '?';
+  for LIndex := 0 to CChoices - 1 do
+  begin
+    LModel[0].Spans[LIndex] := Format('%.4d', [LIndex]);
+    LModel[0].Links[LIndex].Cue := '?';
+    LModel[0].Links[LIndex].Target := 1;
+    LModel[0].Links[LIndex].Value := LModel[0].Spans[LIndex];
+    LModel[0].Links[LIndex].Conflict := 1098;
+    LModel[0].Links[LIndex].Support := 1;
+    LModel[0].Links[LIndex].Stops := 1;
+  end;
+  LModel[0].Links[0].Support := 500;
+  LModel[0].Links[0].Conflict := 599;
+  LModel[0].Links[0].Stops := 500;
+  LStore := Stage(ARoot, 'wide-winner', LModel);
+  try
+    LOptions := DefaultGenerationOptions;
+    for LSeed := 1 to 50 do
+    begin
+      LOptions.Seed := LSeed;
+      LReply := Generate(LStore, '?', nil, LOptions);
+      Check(LReply.HasCandidate and (LReply.Output = '0000'),
+        'Wide proposal sampled a suboptimal alternative');
+    end;
+  finally
+    LStore.Free;
+  end;
+end;
+
+procedure CheckTieFairness(const ARoot: String);
+var
+  LCounts: array[0..3] of Integer;
+  LOptions: TGenerationOptions;
+  LReply: TReplyGraph;
+  LSeed: Integer;
+  LStore: TArgoStore;
+begin
+  FillChar(LCounts, SizeOf(LCounts), 0);
+  LStore := Stage(ARoot, 'tie-depth', Train(['Axy', 'Axz', 'Aw', 'Av'],
+    1, 1));
+  try
+    LOptions := DefaultGenerationOptions;
+    for LSeed := 0 to 999 do
+    begin
+      LOptions.Seed := LSeed;
+      LReply := Generate(LStore, 'A', nil, LOptions);
+      if LReply.Output = 'xy' then
+      begin
+        Inc(LCounts[0]);
+      end
+      else if LReply.Output = 'xz' then
+      begin
+        Inc(LCounts[1]);
+      end
+      else if LReply.Output = 'w' then
+      begin
+        Inc(LCounts[2]);
+      end
+      else if LReply.Output = 'v' then
+      begin
+        Inc(LCounts[3]);
+      end
+      else
+      begin
+        Check(False, 'Tied path fixture produced an unknown output');
+      end;
+    end;
+    for LSeed := 0 to High(LCounts) do
+    begin
+      Check((LCounts[LSeed] > 150) and (LCounts[LSeed] < 350),
+        'Equal path did not receive a fair seeded share');
+    end;
+  finally
+    LStore.Free;
+  end;
+end;
+
+procedure CheckRefineParity(const ARoot: String);
+var
+  LCandidates: TMuseSpans;
+  LGraph: TReplyGraph;
+  LModel: TMuseIslands;
+  LRanking: TRanking;
+  LReply: TReplyGraph;
+  LStore: TArgoStore;
+begin
+  LModel := Train(['AB', 'AB', 'ABC', 'ABC', 'AD', 'AD', 'AD'], 2, 4);
+  LCandidates := ['B', 'BC', 'D'];
+  LRanking := RankCandidates(LModel, 'A', nil, LCandidates);
+  LStore := Stage(ARoot, 'refine-parity', LModel);
+  try
+    LReply := Generate(LStore, 'A', nil, DefaultGenerationOptions);
+    LGraph := RefineGraph(LStore, 'A', nil, DefaultGenerationOptions,
+      Layout('A'));
+    Check((LRanking.Winner = 2) and (LReply.Output = 'D') and
+      (LGraph.Output = 'D'),
+      'Terminal refinement disagreed with ranking and free generation');
+    LGraph := Layout('A');
+    LGraph.Uncertainty := NaN;
+    LGraph := RefineGraph(LStore, 'A', nil, DefaultGenerationOptions,
+      LGraph);
+    Check(not LGraph.HasCandidate and (LGraph.Reason = grIncompatible) and
+      not IsNan(LGraph.Uncertainty) and not IsInfinite(LGraph.Uncertainty),
+      'Refinement propagated a non-finite input uncertainty');
+  finally
+    LStore.Free;
+  end;
+end;
+
 var
   LRoot: String;
 begin
@@ -349,8 +660,15 @@ begin
   begin
     LRoot := 'build/m09/fixture-' + UIntToStr(GetTickCount64);
   end;
+  CheckLattice;
+  CheckBinding(LRoot);
   CheckCrossing(LRoot);
   CheckFreePaths(LRoot);
+  CheckRankingParity(LRoot);
+  CheckSearchLimits(LRoot);
+  CheckWideWinner(LRoot);
+  CheckTieFairness(LRoot);
+  CheckRefineParity(LRoot);
   CheckMass;
   CheckContinuation(LRoot);
   CheckCycle(LRoot);

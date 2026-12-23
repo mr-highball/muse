@@ -18,8 +18,11 @@ the original prompt and the **whole** proposed prefix. It can therefore
 match a cue across segment boundaries. The request reuses verified raw
 islands and span lookups. It evaluates link conditions again for each path.
 A choice needs an unconditional local transition and an available target.
-When a hard domain, byte or availability constraint rules out a whole tier,
-generation tries the next distribution from `PredictWithBackoff`.
+A hard domain or missing target can rule out a whole tier. Only then does
+generation try the next distribution from `PredictWithBackoff`. It commits
+before checking the byte budget. An empty reply consumes an explicit end
+alternative only at the root. Every other ending uses the final nonempty
+segment's stop count. A later dead end eliminates that path.
 
 Each value branches into allowed stop and continuation states. Path scores
 add the logs of the same segment probabilities used by
@@ -30,16 +33,27 @@ limits extra prefix expansions at each depth in aggregate. The solver uses
 the same backtrack bound per solve. One round can complete a one-node path.
 The native draft retains at most 512 proposal states across the whole solve.
 
-The [internal WFC adapter](../src/internal/muse.internal.collapse.pas) gives
-each graph position a domain of proposal IDs. Each ID has its own allowed
-predecessor. A terminal proposal can enter an absorbing end state. Forcing
-the last cell to that state propagates the completion constraint backwards
-through all layers. A locally strong path with no legal finish loses to a
-weaker complete path. A second solve can restrict terminal choices to the
-best complete log score while preserving the interior alternatives. Integer
-WFC weights break ties under the supplied seed. An oversized set consisting
-entirely of independent, equal-length terminal options uses direct sampling
-from double-precision masses. No blocks receive artificial weight.
+The [internal WFC adapter](../src/internal/muse.internal.collapse.pas)
+compiles a non-wrapping lattice of size (steps + 1) × 2 × 2 directly for
+the pinned WFC numeric solver. This private dependency is sensitive to
+the WFC pin. Recheck all direction pairs, reciprocal arcs, flattening
+and replay on upgrades. No WFC types pass through the library API.
+
+- X advances proposal depth along the learned predecessor chains.
+- Y binds a proposal to its owner. A repeated whole value used as the
+  next cue must keep its island. A cue crossing a boundary can switch.
+- Z propagates the decision to continue or finish. The last plane forces
+  padding backwards. A live proposal cannot precede padding.
+- The fourth lane records whether each binding stays local or traverses a
+  bridge. The owner and ending must both permit that route.
+
+These are constraint dimensions. The separate [learned XYZ positions](learning.md)
+provide the prompt-conditioned distance bias during proposal scoring.
+
+A second solve can restrict the ending to the optimal complete leaf.
+Equal optima within `1e-12 × max(1, |best log score|)` have equal seeded
+shares across depths. Oversized independent equal-length terminals use the
+same objective, sampling only among maximum-probability ties.
 
 Complete paths take precedence. If none finishes, retain the most output
 bytes and break progress ties by log score per byte. Preserve an open child
@@ -51,13 +65,15 @@ optimality over the full model.
 
 `RefineGraph` revisits a supplied layout synchronously. Roots use a fixed cue
 or the prompt. Parents must precede children. A child uses its parent's
-previous value. Other nodes can supply evidence in either direction on the
+previous value, using the new value for an initially open parent. Interior
+nodes score continuation mass and leaves score stop mass. Other nodes
+can supply evidence in either direction on the
 next pass. Keep original domains until a parent changes the cue. Use direct
 seeded selection among tied independent choices and retain stable assignments
 only when they still match the winning extent, binding and condition.
 A failed pass cannot overwrite the best valid graph. Repeated states terminate
-iteration. `ContinueGraph` uses a preceding answer, its unique components and
-unambiguous open choices as context for a new turn. See [sessions](context.md)
+iteration. `ContinueGraph` uses a preceding answer once and rechecks any
+unambiguous open choices against the pinned reader and request mask. See [sessions](context.md)
 for branch ownership and cross-revision behavior.
 
 ## Reading the result
@@ -68,7 +84,9 @@ evidence or a reader problem. `Unresolved` counts open nodes in the returned
 graph. `Uncertainty` is the largest local probability deficit, or one when no
 candidate exists. It is uncalibrated. `Diagnostics` keeps the budget type,
 lookup truncation, unavailable reads and detailed read status independent
-of completion. A limited lookup can still yield a complete reply.
+of completion. `SearchLimited` flags proposal capacity, exhausted backtracks
+or a higher-scoring prefix hitting the round limit even if another path
+finished. A limited lookup can still yield a complete reply.
 `Reads` counts island activations across passes. Use Argo counters for I/O.
 
 Run `./build.ps1 -Tests ranking,collapse,sessions,pipeline`. The controlled

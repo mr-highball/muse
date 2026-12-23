@@ -10,6 +10,9 @@ program MuseRouting;
 {$H+}
 
 uses
+  {$IFDEF UNIX}
+  cthreads,
+  {$ENDIF}
   Classes,
   SysUtils,
   argo.hash,

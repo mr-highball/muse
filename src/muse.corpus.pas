@@ -20,7 +20,6 @@ type
     selections never touch disk. Excluded bytes never enter this tape. }
   TCorpus = class
   private
-    FFileName: String;
     FInput: TStream;
   public
     constructor Create;
@@ -34,7 +33,11 @@ implementation
 uses
   SysUtils,
   Math,
-  {$IFDEF MSWINDOWS}Windows;{$ELSE}BaseUnix;{$ENDIF}
+  {$IFDEF MSWINDOWS}
+  Windows;
+  {$ELSE}
+  BaseUnix;
+  {$ENDIF}
 
 const
   CBlockSize = 1048576;
@@ -134,7 +137,6 @@ type
     procedure Execute; override;
   end;
 
-{$IFDEF MSWINDOWS}
 type
   TDeleteOnCloseStream = class(THandleStream)
   public
@@ -143,18 +145,15 @@ type
 
 destructor TDeleteOnCloseStream.Destroy;
 begin
-  CloseHandle(Handle);
+  FileClose(Handle);
   inherited Destroy;
 end;
-{$ENDIF}
 
-function ScratchFile(out APath: String): TStream;
+function ScratchFile: TStream;
 var
   LId: TGUID;
   LName: String;
-  {$IFDEF MSWINDOWS}
   LHandle: THandle;
-  {$ENDIF}
 begin
   if CreateGUID(LId) <> 0 then
   begin
@@ -169,26 +168,19 @@ begin
   begin
     raise EInOutError.Create('Cannot create private corpus scratch file');
   end;
-  Result := TDeleteOnCloseStream.Create(LHandle);
-  APath := '';
   {$ELSE}
-  Result := TFileStream.Create(LName, fmCreate or fmShareExclusive);
-  if fpChmod(PChar(LName), &600) <> 0 then
+  LHandle := fpOpen(PChar(LName), O_CREAT or O_EXCL or O_RDWR, &600);
+  if LHandle = THandle(-1) then
   begin
-    Result.Free;
-    DeleteFile(LName);
-    raise EInOutError.Create('Cannot restrict corpus scratch permissions');
+    raise EInOutError.Create('Cannot create private corpus scratch file');
   end;
-  { POSIX has no Windows delete-on-close flag. Unlinking the open file gives
-    equivalent crash cleanup while the stream remains usable by this process. }
   if fpUnlink(PChar(LName)) <> 0 then
   begin
-    Result.Free;
-    DeleteFile(LName);
+    FileClose(LHandle);
     raise EInOutError.Create('Cannot unlink corpus scratch file');
   end;
-  APath := '';
   {$ENDIF}
+  Result := TDeleteOnCloseStream.Create(LHandle);
 end;
 
 constructor TCorpus.Create;
@@ -200,10 +192,6 @@ end;
 destructor TCorpus.Destroy;
 begin
   FInput.Free;
-  if FFileName <> '' then
-  begin
-    SysUtils.DeleteFile(FFileName);
-  end;
   inherited Destroy;
 end;
 
@@ -214,7 +202,7 @@ begin
   if (FInput is TMemoryStream) and
       (FInput.Size + ACount > CReplayMemory) then
   begin
-    LFile := ScratchFile(FFileName);
+    LFile := ScratchFile;
     try
       FInput.Position := 0;
       LFile.CopyFrom(FInput, FInput.Size);
@@ -530,7 +518,7 @@ begin
 end;
 
 { Local maxima of successor diversity are candidates for internal ends.
-  Accept only transitions less likely than the expected next-byte match.
+  Require successor surprise above 1.5 times the collision entropy.
   This estimate sees the complete selection and has no delimiter list. }
 procedure LearnBoundaries(const APairs: TCounts; var AStop: TStopTable);
 var
@@ -574,7 +562,7 @@ begin
       for J := 0 to 255 do
       begin
         AStop[256 * I + J] := (APairs[256 * I + J] > 0) and
-          (APairs[256 * I + J] / LTotal[I] < LCollision[I]) and
+          (APairs[256 * I + J] / LTotal[I] < LCollision[I] * Sqrt(LCollision[I])) and
           (LCollision[J] >= LCollision[I]);
       end;
     end;
@@ -984,7 +972,6 @@ var
   LOffset: Int64;
   LIndex: Integer;
   LRuns: TRuns;
-  LName: String;
   LDisk: TStream;
   LBytesSeen: TCounts;
   LPairs: TCounts;
@@ -1194,7 +1181,7 @@ begin
   SetLength(LBytesSeen, 256);
   SetLength(LPairs, CChannels);
   SetLength(LEndCounts, 256);
-  LDisk := ScratchFile(LName);
+  LDisk := ScratchFile;
   try
     RunPass(False);
     AData.EvidenceBytes := LDisk.Size;
@@ -1202,10 +1189,6 @@ begin
       LDisk, LRuns);
   finally
     LDisk.Free;
-    if LName <> '' then
-    begin
-      SysUtils.DeleteFile(LName);
-    end;
   end;
   LRuns := nil;
   SetLength(LTrials, LDict.Conditions);

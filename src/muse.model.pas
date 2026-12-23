@@ -26,6 +26,7 @@ type
     Conflict: Int64;
     Stops: Int64;
     MaxDistance: Integer;
+    ExactDistance: Boolean;
   end;
   TIslandLinks = array of TIslandLink;
 

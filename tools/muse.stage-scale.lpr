@@ -10,6 +10,9 @@ program MuseStageScale;
 {$H+}
 
 uses
+  {$IFDEF UNIX}
+  cthreads,
+  {$ENDIF}
   Classes,
   SysUtils,
   argo.store,

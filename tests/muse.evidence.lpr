@@ -10,6 +10,9 @@ program MuseLearning;
 {$H+}
 
 uses
+  {$IFDEF UNIX}
+  cthreads,
+  {$ENDIF}
   Classes,
   SysUtils,
   muse.checks,

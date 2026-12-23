@@ -16,7 +16,7 @@ process has no training input.
 | --- | --- | --- |
 | M01–02 | [Path and byte boundary](src/muse.core.pas) | `boundary,smoke` |
 | M03 | [Held-out local WFC comparison](docs/replay.md) | `replay,benchmark` |
-| M04–06 | [Source evidence, discovery and learned scores](docs/learning.md) | `evidence,ranking` |
+| M04–06 | [Source evidence, discovery and learned scores](docs/learning.md) | `evidence,adaptive,ranking` |
 | M07 | [Versioned Argo manifests and cache](docs/argo.md) | `argo` |
 | M08 | [Adaptive graph retrieval](docs/lookup.md) | `routing` |
 | M09 | [Iterative collapse and partial replies](docs/generation.md) | `collapse` |
@@ -26,6 +26,10 @@ process has no training input.
 
 The learner streams independent byte sources with bounded evidence tables.
 Explicit learning can consolidate or split islands as relationships change.
+Each learned span has a stable 3D anchor. Accumulated evidence moves the
+points, nearby groups can merge, and the resulting centroids influence
+competing predictions. [Export a revision](docs/argo.md#atlas-export)
+with `muse.atlas` to inspect the positions and directed links offline.
 A revision retains every surviving constraint and remaps the target IDs.
 Argo loads the active islands on demand. The revision manager also holds
 source payloads during staging. Its memory cost differs from direct learning.
@@ -50,6 +54,7 @@ the build checks the WFC revision against the repository's gitlink.
 The default build runs all thirteen native test programs with assertions, range,
 overflow and I/O checks. Use `-Rebuild` to recompile every program and its
 units from source. `-Win64` requires an installed Windows x64 FPC target.
+Add `-CompileScaleProbes` to compile the three optional measurement tools.
 Run a subset during iteration from PowerShell.
 
 ```powershell

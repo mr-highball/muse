@@ -110,6 +110,15 @@ begin
   begin
     Exit(1);
   end;
+  if ALink.ExactDistance then
+  begin
+    LPosition := LEnd - ALink.MaxDistance + 1;
+    if (LPosition > 0) and (Copy(APrompt, LPosition, Length(ALink.Given)) = ALink.Given) then
+    begin
+      Exit(1 / (1 + 0.005 * ALink.MaxDistance));
+    end;
+    Exit;
+  end;
   { The cue cannot also be its own preceding condition. Allow one extra
     intervening byte at inference for a previously unseen separator. }
   LStart := 1;
@@ -121,7 +130,7 @@ begin
   begin
     if Copy(APrompt, LPosition, Length(ALink.Given)) = ALink.Given then
     begin
-      Exit(1 / (1 + 0.005 * (LEnd - LPosition + 1)));
+      Exit(1 / (1 + 0.005 * Min(32, LEnd - LPosition + 1)));
     end;
   end;
   for LFrame := High(AContext) downto 0 do

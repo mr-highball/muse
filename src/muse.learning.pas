@@ -16,7 +16,7 @@ uses
   muse.model;
 
 const
-  LearningVersion = 'muse.learn.v5';
+  LearningVersion = 'muse.learn.v5.1';
   DefaultMaximumSpan = 16;
   DefaultMaximumDistance = 16;
   DefaultMaximumEvidence = 65536;
@@ -1049,13 +1049,18 @@ begin
     Inc(LSizes[LOwner]);
   end;
   LLink := Default(TIslandLink);
-  LLink.MaxDistance := AData.Limits.MaxDistance;
   for LIndex := 0 to High(LSource) do
   begin
     LOwner := LGroup[LSource[LIndex]];
     LLink.Target := LGroup[LTarget[LIndex]] + 1;
     LLink.Cue := AData.LinkEvidence[LIndex].Cue;
     LLink.Given := AData.LinkEvidence[LIndex].Given;
+    LLink.ExactDistance := AData.Adaptive and (LLink.Given <> '');
+    LLink.MaxDistance := AData.Limits.MaxDistance;
+    if LLink.ExactDistance then
+    begin
+      LLink.MaxDistance := Min(2, LLink.MaxDistance);
+    end;
     LLink.Value := AData.LinkEvidence[LIndex].Value;
     LLink.Support := AData.LinkEvidence[LIndex].Support;
     LLink.Stops := AData.LinkEvidence[LIndex].Stops;
@@ -1392,6 +1397,10 @@ begin
       AIntervention.Link.Given) or
     (AIslands[AIntervention.IslandIndex].Links[AIntervention.LinkIndex].Value <>
       AIntervention.Link.Value) or
+    (AIslands[AIntervention.IslandIndex].Links[AIntervention.LinkIndex].ExactDistance <>
+      AIntervention.Link.ExactDistance) or
+    (AIslands[AIntervention.IslandIndex].Links[AIntervention.LinkIndex].MaxDistance <>
+      AIntervention.Link.MaxDistance) or
     (AIslands[AIntervention.IslandIndex].Links[AIntervention.LinkIndex].Target <>
       AIntervention.Link.Target) then
   begin

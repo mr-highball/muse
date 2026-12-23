@@ -188,6 +188,7 @@ begin
   Result[0].Position.Y := 456;
   Result[0].Position.Z := -789;
   Result[0].Position.Placed := True;
+  Result[0].Links[0].ExactDistance := True;
 end;
 
 procedure CorruptManifestVersion(const ARoot, ARevision: String);
@@ -433,6 +434,8 @@ begin
     Check(LReader.FullValidation(LError) = rsReady, LError);
     LReader.ClearCache;
     Check(LReader.ReadIsland(1, LIsland) = rsReady, LReader.LastError);
+    Check(LIsland.Links[0].ExactDistance and (LIsland.Links[0].MaxDistance = 4),
+      'Fixed lag did not round-trip');
     Check(LIsland.Position.Placed and (LIsland.Position.X = -123) and
       (LIsland.Position.Y = 456) and (LIsland.Position.Z = -789),
       'Island position did not round-trip');

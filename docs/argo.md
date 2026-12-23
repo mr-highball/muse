@@ -147,6 +147,13 @@ Flush latency matters on slower disks. Avoid extrapolation to another host.
 
 ## Atlas export
 
+Readers accept old unplaced island records. A placed record carries a
+12-byte trailer with three signed 32-bit coordinates in ±1,000,000.
+The high bit of a link's distance word indicates an exact learned lag.
+The remaining bits hold the distance. Use matching reader and writer
+versions for new revisions. Readers predating this extension may reject
+their island records. The manifest and index format are unchanged.
+
 `tools/muse.atlas.lpr <model-root> <revision-id> <output.jsonl>` performs an
 offline, demand-driven export for spatial viewers. It reads one island at a
 time and emits one JSON object only for each placed island. Each line contains
