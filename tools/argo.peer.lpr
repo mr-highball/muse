@@ -38,6 +38,20 @@ begin
   end;
 end;
 
+function HasArgument(const AName: String): Boolean;
+var
+  LIndex: Integer;
+begin
+  for LIndex := 1 to ParamCount do
+  begin
+    if ParamStr(LIndex) = AName then
+    begin
+      Exit(True);
+    end;
+  end;
+  Result := False;
+end;
+
 procedure RequireValue(const AName, AValue: String);
 begin
   if AValue = '' then
@@ -80,6 +94,26 @@ begin
   RequireValue('--allowlist', LAllowlist);
   RequireValue('--token-file', LTokenFile);
   RequireValue('--port', LPortText);
+  if HasArgument('--delay-ms') and (LDelayText = '') then
+  begin
+    raise EArgumentException.Create('Missing --delay-ms value');
+  end;
+  if HasArgument('--max-object-bytes') and (LMaximumText = '') then
+  begin
+    raise EArgumentException.Create('Missing --max-object-bytes value');
+  end;
+  if HasArgument('--fault') and (LFaultText = '') then
+  begin
+    raise EArgumentException.Create('Missing --fault value');
+  end;
+  if HasArgument('--audit-file') and (LAuditPath = '') then
+  begin
+    raise EArgumentException.Create('Missing --audit-file value');
+  end;
+  if HasArgument('--request-signal') and (LSignalPath = '') then
+  begin
+    raise EArgumentException.Create('Missing --request-signal value');
+  end;
   if not TryStrToInt(LPortText, LPort) or
       (LPort < 1024) or (LPort > 65535) then
   begin

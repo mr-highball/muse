@@ -13,6 +13,7 @@ interface
 
 uses
   SysUtils,
+  SyncObjs,
   argo.remote,
   argo.store,
   muse.model;
@@ -30,6 +31,13 @@ type
     FCancellation: IArgoCancellation;
     FLastRemoteStatus: TArgoRemoteStatus;
     FLastError: String;
+    FLock: TCriticalSection;
+    function ReadObjectRangeUnlocked(const ARevisionID, AObjectID: String;
+      const AKind: TArgoObjectKind; const AOffset: Int64;
+      const ACount: Integer; const AExpectedSize: Int64;
+      const AExpectedDigest: String; out ABytes: TBytes;
+      out ATotalSize: Int64; out AError: String): TReadStatus;
+    procedure SetCancellation(const AValue: IArgoCancellation);
   public
     constructor Create(const AClient: TArgoRemoteClient;
       const AManifestRevision: String; const AManifestSize: Int64;
@@ -47,7 +55,8 @@ type
       out AError: String): Boolean;
     function LastRemoteStatus: TArgoRemoteStatus;
     function LastError: String;
-    property Cancellation: IArgoCancellation read FCancellation write FCancellation;
+    property Cancellation: IArgoCancellation read FCancellation
+      write SetCancellation;
   end;
 
 implementation
@@ -102,6 +111,7 @@ begin
   begin
     raise EArgumentException.Create('Argo remote manifest trust anchor is invalid');
   end;
+  FLock := TCriticalSection.Create;
   FManifestRevision := AManifestRevision;
   FManifestSize := AManifestSize;
   FManifestDigest := LowerCase(AManifestDigest);
@@ -116,12 +126,29 @@ begin
   begin
     FClient.Free;
   end;
+  FLock.Free;
   inherited Destroy;
 end;
 
 function TArgoRemoteArtifactTransport.ReadObjectRange(const ARevisionID,
   AObjectID: String; const AKind: TArgoObjectKind; const AOffset: Int64;
   const ACount: Integer; const AExpectedSize: Int64;
+  const AExpectedDigest: String; out ABytes: TBytes; out ATotalSize: Int64;
+  out AError: String): TReadStatus;
+begin
+  FLock.Acquire;
+  try
+    Result := ReadObjectRangeUnlocked(ARevisionID, AObjectID, AKind,
+      AOffset, ACount, AExpectedSize, AExpectedDigest, ABytes,
+      ATotalSize, AError);
+  finally
+    FLock.Release;
+  end;
+end;
+
+function TArgoRemoteArtifactTransport.ReadObjectRangeUnlocked(
+  const ARevisionID, AObjectID: String; const AKind: TArgoObjectKind;
+  const AOffset: Int64; const ACount: Integer; const AExpectedSize: Int64;
   const AExpectedDigest: String; out ABytes: TBytes; out ATotalSize: Int64;
   out AError: String): TReadStatus;
 var
@@ -218,68 +245,104 @@ end;
 function TArgoRemoteArtifactTransport.AcquireRevisionPin(
   const ARevisionID: String; out APinToken, AError: String): TReadStatus;
 begin
-  APinToken := '';
-  if ARevisionID <> FManifestRevision then
-  begin
-    AError := 'remote trust anchor has a different revision';
-    FLastRemoteStatus := arsWrongRevision;
-    FLastError := AError;
-    Exit(rsIncompatible);
-  end;
+  FLock.Acquire;
   try
-    FLastRemoteStatus := FClient.AcquireRevisionPin(ARevisionID,
-      APinToken, AError);
-  except
-    on LException: Exception do
+    APinToken := '';
+    if ARevisionID <> FManifestRevision then
     begin
-      AError := LException.Message;
-      FLastRemoteStatus := arsProtocolError;
+      AError := 'remote trust anchor has a different revision';
+      FLastRemoteStatus := arsWrongRevision;
+      FLastError := AError;
+      Exit(rsIncompatible);
     end;
-  end;
-  FLastError := AError;
-  case FLastRemoteStatus of
-    arsAvailable:
-      Result := rsReady;
-    arsNotFound:
-      Result := rsMissing;
-    arsDamaged:
-      Result := rsDamaged;
-    arsWrongRevision, arsProtocolError:
-      Result := rsIncompatible;
-  else
-    Result := rsUnavailable;
+    try
+      FLastRemoteStatus := FClient.AcquireRevisionPin(ARevisionID,
+        APinToken, AError);
+    except
+      on LException: Exception do
+      begin
+        AError := LException.Message;
+        FLastRemoteStatus := arsProtocolError;
+      end;
+    end;
+    FLastError := AError;
+    case FLastRemoteStatus of
+      arsAvailable:
+        Result := rsReady;
+      arsNotFound:
+        Result := rsMissing;
+      arsDamaged:
+        Result := rsDamaged;
+      arsWrongRevision, arsProtocolError:
+        Result := rsIncompatible;
+    else
+      Result := rsUnavailable;
+    end;
+  finally
+    FLock.Release;
   end;
 end;
 
 function TArgoRemoteArtifactTransport.ReleaseRevisionPin(
   const APinToken: String; out AError: String): Boolean;
 begin
+  FLock.Acquire;
   try
-    FLastRemoteStatus := FClient.ReleaseRevisionPin(APinToken, AError);
-  except
-    on LException: Exception do
-    begin
-      AError := LException.Message;
-      FLastRemoteStatus := arsProtocolError;
+    try
+      FLastRemoteStatus := FClient.ReleaseRevisionPin(APinToken, AError);
+    except
+      on LException: Exception do
+      begin
+        AError := LException.Message;
+        FLastRemoteStatus := arsProtocolError;
+      end;
     end;
+    FLastError := AError;
+    Result := FLastRemoteStatus = arsAvailable;
+  finally
+    FLock.Release;
   end;
-  FLastError := AError;
-  Result := FLastRemoteStatus = arsAvailable;
+end;
+
+procedure TArgoRemoteArtifactTransport.SetCancellation(
+  const AValue: IArgoCancellation);
+begin
+  FLock.Acquire;
+  try
+    FCancellation := AValue;
+  finally
+    FLock.Release;
+  end;
 end;
 
 function TArgoRemoteArtifactTransport.Metrics: TArgoRemoteMetrics;
 begin
-  Result := FMetrics;
+  FLock.Acquire;
+  try
+    Result := FMetrics;
+  finally
+    FLock.Release;
+  end;
 end;
 
 function TArgoRemoteArtifactTransport.LastRemoteStatus: TArgoRemoteStatus;
 begin
-  Result := FLastRemoteStatus;
+  FLock.Acquire;
+  try
+    Result := FLastRemoteStatus;
+  finally
+    FLock.Release;
+  end;
 end;
 
 function TArgoRemoteArtifactTransport.LastError: String;
 begin
-  Result := FLastError;
+  FLock.Acquire;
+  try
+    Result := FLastError;
+  finally
+    FLock.Release;
+  end;
 end;
 
 end.

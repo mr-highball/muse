@@ -28,6 +28,8 @@ type
     function EntryKey(const ARevisionID, AObjectID, AKind: String): String;
     function ResolvePath(const ARelativePath: String): String;
     function LoadEntries(out AEntries: TStringList; out AError: String): Boolean;
+    function ContainsRevision(const AEntries: TStringList;
+      const ARevisionID: String): Boolean;
   public
     constructor Create(const ARoot, AAllowlistPath: String);
     destructor Destroy; override;
@@ -46,6 +48,7 @@ uses
   argo.hash,
   argo.identifiers,
   argo.remote,
+  muse.lifecycle.lock,
   argo.store;
 
 function IsObjectKind(const AValue: String): Boolean;
@@ -108,55 +111,64 @@ begin
   inherited Create;
   FRoot := ExpandFileName(ARoot);
   FAllowlistPath := ExpandFileName(AAllowlistPath);
-  if not DirectoryExists(FRoot) then
+  if not DirectoryExists(NativePath(FRoot)) then
   begin
     raise EArgumentException.Create('Argo peer root does not exist');
   end;
   InitCriticalSection(FLock);
-  FEntries := TStringList.Create;
-  FEntries.NameValueSeparator := '=';
-  FEntries.Sorted := True;
-  FEntries.Duplicates := dupError;
-  LInput := TStringList.Create;
-  LFields := TStringList.Create;
   try
-    LInput.LoadFromFile(FAllowlistPath);
-    LFields.StrictDelimiter := True;
-    LFields.Delimiter := '|';
-    for LIndex := 0 to LInput.Count - 1 do
-    begin
-      LLine := Trim(LInput[LIndex]);
-      if (LLine = '') or (LLine[1] = '#') then
+    FEntries := TStringList.Create;
+    FEntries.NameValueSeparator := '=';
+    FEntries.Sorted := True;
+    FEntries.Duplicates := dupError;
+    LInput := TStringList.Create;
+    LFields := TStringList.Create;
+    try
+      LInput.LoadFromFile(NativePath(FAllowlistPath));
+      LFields.StrictDelimiter := True;
+      LFields.Delimiter := '|';
+      for LIndex := 0 to LInput.Count - 1 do
       begin
-        Continue;
+        LLine := Trim(LInput[LIndex]);
+        if (LLine = '') or (LLine[1] = '#') then
+        begin
+          Continue;
+        end;
+        LFields.DelimitedText := LLine;
+        if LFields.Count <> 6 then
+        begin
+          raise EArgumentException.CreateFmt('Invalid Argo allowlist line %d',
+            [LIndex + 1]);
+        end;
+        if not IsArgoIdentifier(LFields[0]) or
+            not IsArgoIdentifier(LFields[1]) or
+            not IsObjectKind(LFields[2]) then
+        begin
+          raise EArgumentException.CreateFmt(
+            'Invalid Argo allowlist identity on line %d', [LIndex + 1]);
+        end;
+        LKey := EntryKey(LFields[0], LFields[1], LFields[2]);
+        LValue := LFields[3] + '|' + LFields[4] + '|' +
+          LowerCase(LFields[5]);
+        ResolvePath(LFields[3]);
+        if not TryStrToInt64(LFields[4], LSize) or (LSize < 0) or
+            (LSize > ArgoRemoteMaximumObjectBytes) or
+            not IsDigest(LFields[5]) then
+        begin
+          raise EArgumentException.CreateFmt(
+            'Invalid Argo allowlist metadata on line %d', [LIndex + 1]);
+        end;
+        FEntries.Add(LKey + '=' + LValue);
       end;
-      LFields.DelimitedText := LLine;
-      if LFields.Count <> 6 then
-      begin
-        raise EArgumentException.CreateFmt('Invalid Argo allowlist line %d', [LIndex + 1]);
-      end;
-      if not IsArgoIdentifier(LFields[0]) or
-          not IsArgoIdentifier(LFields[1]) or
-          not IsObjectKind(LFields[2]) then
-      begin
-        raise EArgumentException.CreateFmt(
-          'Invalid Argo allowlist identity on line %d', [LIndex + 1]);
-      end;
-      LKey := EntryKey(LFields[0], LFields[1], LFields[2]);
-      LValue := LFields[3] + '|' + LFields[4] + '|' + LowerCase(LFields[5]);
-      ResolvePath(LFields[3]);
-      if not TryStrToInt64(LFields[4], LSize) or (LSize < 0) or
-          (LSize > ArgoRemoteMaximumObjectBytes) or
-          not IsDigest(LFields[5]) then
-      begin
-        raise EArgumentException.CreateFmt(
-          'Invalid Argo allowlist metadata on line %d', [LIndex + 1]);
-      end;
-      FEntries.Add(LKey + '=' + LValue);
+    finally
+      LFields.Free;
+      LInput.Free;
     end;
-  finally
-    LFields.Free;
-    LInput.Free;
+  except
+    FEntries.Free;
+    FEntries := nil;
+    DoneCriticalSection(FLock);
+    raise;
   end;
 end;
 
@@ -213,13 +225,15 @@ begin
     end;
     LExpectedSize := StrToInt64Def(LFields[1], -1);
     LPath := ResolvePath(LFields[0]);
-    if not FileExists(LPath) then
+    if not FileExists(NativePath(LPath)) then
     begin
       AError := 'unavailable';
       Exit(False);
     end;
-    LStream := TFileStream.Create(LPath, fmOpenRead or fmShareDenyWrite);
     try
+      LStream := TFileStream.Create(NativePath(LPath),
+        fmOpenRead or fmShareDenyWrite);
+      try
       if (LStream.Size <> LExpectedSize) or
           (LStream.Size < 0) or (LStream.Size > ArgoRemoteMaximumObjectBytes) then
       begin
@@ -231,8 +245,15 @@ begin
       begin
         LStream.ReadBuffer(ABytes[0], Length(ABytes));
       end;
-    finally
-      LStream.Free;
+      finally
+        LStream.Free;
+      end;
+    except
+      on LException: Exception do
+      begin
+        AError := 'unavailable';
+        Exit(False);
+      end;
     end;
     ADigest := LFields[2];
     if ArgoSha256(ABytes) <> ADigest then
@@ -246,6 +267,23 @@ begin
   finally
     LFields.Free;
   end;
+end;
+
+function TArgoFilePeerSource.ContainsRevision(const AEntries: TStringList;
+  const ARevisionID: String): Boolean;
+var
+  LIndex: Integer;
+  LPrefix: String;
+begin
+  LPrefix := ARevisionID + '|';
+  for LIndex := 0 to AEntries.Count - 1 do
+  begin
+    if Pos(LPrefix, AEntries.Names[LIndex]) = 1 then
+    begin
+      Exit(True);
+    end;
+  end;
+  Result := False;
 end;
 
 function TArgoFilePeerSource.LoadEntries(out AEntries: TStringList;
@@ -273,8 +311,11 @@ end;
 
 function TArgoFilePeerSource.Reload(out AError: String): Boolean;
 var
+  LIndex: Integer;
   LNewEntries: TStringList;
   LOldEntries: TStringList;
+  LPinned: TArgoRevisionIDs;
+  LPinGuard: IArgoPinGuard;
 begin
   Result := LoadEntries(LNewEntries, AError);
   if not Result then
@@ -283,6 +324,21 @@ begin
   end;
   EnterCriticalSection(FLock);
   try
+    if not TArgoWriter.AcquirePinnedRevisionGuard(FRoot, LPinned,
+        LPinGuard, AError) then
+    begin
+      LNewEntries.Free;
+      Exit(False);
+    end;
+    for LIndex := 0 to High(LPinned) do
+    begin
+      if not ContainsRevision(LNewEntries, LPinned[LIndex]) then
+      begin
+        AError := 'Reload would remove pinned revision ' + LPinned[LIndex];
+        LNewEntries.Free;
+        Exit(False);
+      end;
+    end;
     LOldEntries := FEntries;
     FEntries := LNewEntries;
   finally
@@ -294,8 +350,19 @@ end;
 function TArgoFilePeerSource.AcquireRevisionPin(const ARevisionID: String;
   out APinToken, AError: String): TReadStatus;
 begin
-  Result := TArgoWriter.AcquireRevisionPin(FRoot, ARevisionID,
-    APinToken, AError);
+  EnterCriticalSection(FLock);
+  try
+    if not ContainsRevision(FEntries, ARevisionID) then
+    begin
+      APinToken := '';
+      AError := 'Revision is not present in the peer allowlist';
+      Exit(rsMissing);
+    end;
+    Result := TArgoWriter.AcquireRevisionPin(FRoot, ARevisionID,
+      APinToken, AError);
+  finally
+    LeaveCriticalSection(FLock);
+  end;
 end;
 
 function TArgoFilePeerSource.ReleaseRevisionPin(const APinToken: String;

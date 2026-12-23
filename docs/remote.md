@@ -41,11 +41,13 @@ digest. The M07 store can cache a verified object and satisfy smaller range
 reads locally. Introducing remote byte ranges will require per-page digests or
 a Merkle proof in a later format revision.
 
-The optional `--audit-file` record includes the route, protocol and object
-identifiers. It flags query, body or unrecognized custom header presence
-without recording those values. The authorization field records presence
-only. The loopback test checks the audit using distinctive prompt and
-history bytes. Protect this file as operational metadata.
+The optional `--audit-file` record is written only after successful
+authorization. It includes the route, protocol and object identifiers, with
+delimiter and newline characters replaced before writing. It flags query,
+body or unrecognized custom header presence without recording those values.
+The authorization field records presence only. The loopback test checks both
+an unauthorized delimiter-injection attempt and the audit using distinctive
+prompt and history bytes. Protect this file as operational metadata.
 
 `TArgoRemoteArtifactTransport` plugs directly into `TArgoStore`. Its
 constructor requires the revision, size and digest of the trusted manifest.
@@ -92,14 +94,28 @@ manifest trust anchor only from a fully validated immutable revision:
 
 ```powershell
 ./build/m12/argo.export-peer.exe --root E:\models\argo `
-  --revision revision-v3 --allowlist E:\argo-peer\allowlist.txt `
+  --revisions revision-v2,revision-v3 --primary revision-v3 `
+  --allowlist E:\argo-peer\allowlist.txt `
   --anchor E:\argo-peer\revision-v3.anchor
 ```
 
-After atomically replacing the file, an authenticated `POST /v1/reload`
-validates a new index before swapping it into service. A failed reload leaves
-the prior index active. Missing objects always return the same not-found result;
-the peer does not reveal that an object exists under another revision.
+The exporter rejects duplicate revision IDs, pins every listed revision for
+the complete validation, enumeration and publication interval, and atomically
+replaces the complete allowlist. Publication uses a GUID-named temporary file,
+flushes its contents, then performs an atomic replace. `--primary` selects the
+revision represented by the trust anchor; it does not create a server-side
+default. The older single-revision `--revision` form remains available for
+isolated deployments.
+
+An authenticated `POST /v1/reload` validates a new index before swapping it
+into service. A failed reload leaves the prior index active. Reload also reads
+the durable pin set under the storage lease and refuses an index that omits any
+pinned revision. After those readers release their pins, the same prepared
+index can be reloaded. Missing objects always return the same not-found result;
+the peer does not reveal that an object exists under another revision. Every
+artifact and management request must carry the supported `X-Argo-Protocol`
+version. A temporarily busy pin release returns `503`; the client retries it
+within its configured bounded attempt and timeout policy.
 
 ## Build and loopback verification
 
@@ -120,24 +136,29 @@ fpc -B -Mdelphi -Sa -Cr -Co -Ci -gl -Fusrc -Fusrc/internal `
 The test starts real loopback peer processes and covers exact retrieval,
 authorization failure, missing and wrong revision IDs, trusted-manifest
 mismatch, a corrupted server file, cancellation, read timeout and disconnect.
-It also rejects a direct non-loopback HTTPS endpoint. The final case opens a
+It also checks management protocol enforcement, post-authorization audit
+privacy, pin-safe failed reload recovery, duplicate export rejection, and
+simultaneous v1/v2 readers served by one multi-revision allowlist. It rejects a
+direct non-loopback HTTPS endpoint. The final case opens a
 real `TArgoStore` over the remote transport, performs a two-island generation,
 compares output and decision graph with a local store and fully validates the
 remote revision.
 
-A checked loopback run made five cold object requests (540 bytes) and
-zero further requests for the warm generation. Tests compare the full reply
-graph and diagnostics. During a delayed v1 read the parent publishes v2 and
-collects. The peer pin keeps v1 available until release. Another collection
-then removes v1.
+A representative checked loopback run made five cold object requests (540
+bytes) and zero further requests for the warm generation. Exact timings are
+printed by each run because they depend on the host. Tests compare the full
+reply graph and diagnostics, including the search-limited flag. During a
+delayed v1 read the parent stages v2, prepares a v2-only index, and proves that
+reload refuses to evict pinned v1. It then publishes v2 and collects. The peer
+pin keeps v1 available until release; reload and collection succeed afterward.
 
 ## Release procedure
 
-1. Validate the staged revision, retain it on every serving host and export
-   versioned allowlists plus a manifest trust anchor. Include the prior
-   revision wherever it still has readers. Keep the anchor under authenticated
-   release control independent of the data endpoint.
-2. Replace the complete allowlist atomically on each peer and request
+1. Validate every staged and retained revision on each serving host and export
+   one complete multi-revision allowlist plus the primary manifest trust
+   anchor. Include the prior revision wherever it still has readers. Keep the
+   anchor under authenticated release control independent of the data endpoint.
+2. Publish the complete allowlist atomically on each peer and request
    authenticated reload. Verify the pinned manifest and all required
    artifacts from a client before the guarded default switch. On failure
    retain the old release and restore its index on changed peers.

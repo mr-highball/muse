@@ -49,6 +49,7 @@ type
     FFault: TArgoPeerFault;
     FAuditPath: String;
     FAuditLock: TRTLCriticalSection;
+    FSignalLock: TRTLCriticalSection;
     FRequestSignalPath: String;
     function Authorized(const AAuthorization: String): Boolean;
     procedure Audit(const ARequest: TFPHTTPConnectionRequest;
@@ -82,7 +83,8 @@ implementation
 uses
   argo.hash,
   argo.identifiers,
-  argo.remote;
+  argo.remote,
+  muse.lifecycle.lock;
 
 function BytesOf(const AValue: String): TBytes;
 var
@@ -163,6 +165,13 @@ begin
   Result := SameDigest(LActual, FBearerDigest);
 end;
 
+function SafeAuditField(const AValue: String): String;
+begin
+  Result := StringReplace(AValue, '|', '_', [rfReplaceAll]);
+  Result := StringReplace(Result, #13, '_', [rfReplaceAll]);
+  Result := StringReplace(Result, #10, '_', [rfReplaceAll]);
+end;
+
 procedure TArgoPeerHandler.Audit(const ARequest: TFPHTTPConnectionRequest;
   const AAuthorizationPresent: Boolean);
 var
@@ -188,22 +197,23 @@ begin
       LExtra := True;
     end;
   end;
-  LLine := ARequest.Method + '|' + ARequest.PathInfo + '|' +
-    ARequest.GetCustomHeader(ArgoHeaderProtocol) + '|' +
-    ARequest.GetCustomHeader(ArgoHeaderRevision) + '|' +
-    ARequest.GetCustomHeader(ArgoHeaderObject) + '|' +
-    ARequest.GetCustomHeader(ArgoHeaderKind) + '|authorization=' +
+  LLine := SafeAuditField(ARequest.Method) + '|' +
+    SafeAuditField(ARequest.PathInfo) + '|' +
+    SafeAuditField(ARequest.GetCustomHeader(ArgoHeaderProtocol)) + '|' +
+    SafeAuditField(ARequest.GetCustomHeader(ArgoHeaderRevision)) + '|' +
+    SafeAuditField(ARequest.GetCustomHeader(ArgoHeaderObject)) + '|' +
+    SafeAuditField(ARequest.GetCustomHeader(ArgoHeaderKind)) + '|authorization=' +
     BoolToStr(AAuthorizationPresent, True) + '|extra=' + IntToStr(Ord(LExtra)) + LineEnding;
   EnterCriticalSection(FAuditLock);
   try
-    if FileExists(FAuditPath) then
+    if FileExists(NativePath(FAuditPath)) then
     begin
-      LStream := TFileStream.Create(FAuditPath,
+      LStream := TFileStream.Create(NativePath(FAuditPath),
         fmOpenReadWrite or fmShareDenyWrite);
     end
     else
     begin
-      LStream := TFileStream.Create(FAuditPath, fmCreate);
+      LStream := TFileStream.Create(NativePath(FAuditPath), fmCreate);
     end;
     try
       LStream.Position := LStream.Size;
@@ -225,12 +235,24 @@ begin
   begin
     Exit;
   end;
-  LValue := 'started' + #10;
-  LStream := TFileStream.Create(FRequestSignalPath, fmCreate);
+  EnterCriticalSection(FSignalLock);
   try
-    LStream.WriteBuffer(LValue[1], Length(LValue));
+    try
+      LValue := 'started' + #10;
+      LStream := TFileStream.Create(NativePath(FRequestSignalPath), fmCreate);
+      try
+        LStream.WriteBuffer(LValue[1], Length(LValue));
+      finally
+        LStream.Free;
+      end;
+    except
+      on Exception do
+      begin
+        { A test/diagnostic signal must never fail the artifact request. }
+      end;
+    end;
   finally
-    LStream.Free;
+    LeaveCriticalSection(FSignalLock);
   end;
 end;
 
@@ -258,6 +280,7 @@ begin
   end;
   FBearerDigest := TokenDigest('Bearer ' + ABearerToken);
   InitCriticalSection(FAuditLock);
+  InitCriticalSection(FSignalLock);
   FSource := ASource;
   FMaximumObjectBytes := ArgoRemoteMaximumObjectBytes;
   FDelayMilliseconds := 0;
@@ -267,6 +290,7 @@ end;
 destructor TArgoPeerHandler.Destroy;
 begin
   DoneCriticalSection(FAuditLock);
+  DoneCriticalSection(FSignalLock);
   inherited Destroy;
 end;
 
@@ -443,7 +467,7 @@ begin
   end;
   if not LPins.ReleaseRevisionPin(LToken, LError) then
   begin
-    SetError(AResponse, 404, LError);
+    SetError(AResponse, 503, LError);
     Exit;
   end;
   AResponse.Code := 204;
@@ -454,10 +478,23 @@ procedure TArgoPeerHandler.HandleRequest(ASender: TObject;
   var AResponse: TFPHTTPConnectionResponse);
 begin
   AResponse.CacheControl := 'no-store';
-  Audit(ARequest, ARequest.Authorization <> '');
   if not Authorized(ARequest.Authorization) then
   begin
     SetError(AResponse, 401, 'unauthorized peer');
+    Exit;
+  end;
+  try
+    Audit(ARequest, True);
+  except
+    on Exception do
+    begin
+      { Audit I/O failure must not disclose data or become an HTTP 500. }
+    end;
+  end;
+  if ARequest.GetCustomHeader(ArgoHeaderProtocol) <>
+      IntToStr(ArgoRemoteProtocolVersion) then
+  begin
+    SetError(AResponse, 400, 'unsupported protocol');
     Exit;
   end;
   if (ARequest.Method = 'GET') and

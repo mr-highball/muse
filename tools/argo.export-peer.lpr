@@ -10,6 +10,7 @@ program ArgoExportPeer;
 {$H+}
 
 uses
+  Classes,
   SysUtils,
   argo.remote.manifest;
 
@@ -41,21 +42,50 @@ var
   LAllowlist: String;
   LError: String;
   LRevision: String;
+  LRevisionsText: String;
+  LPrimary: String;
+  LRevisionList: TStringList;
+  LRevisionIDs: array of String;
+  LIndex: Integer;
   LRoot: String;
 begin
   LRoot := Value('--root');
   LRevision := Value('--revision');
+  LRevisionsText := Value('--revisions');
+  LPrimary := Value('--primary');
   LAllowlist := Value('--allowlist');
   LAnchorPath := Value('--anchor');
   Require('--root', LRoot);
-  Require('--revision', LRevision);
+  if LRevisionsText = '' then
+  begin
+    Require('--revision', LRevision);
+    LRevisionsText := LRevision;
+  end;
+  if LPrimary = '' then
+  begin
+    LPrimary := LRevision;
+  end;
+  Require('--primary', LPrimary);
   Require('--allowlist', LAllowlist);
   Require('--anchor', LAnchorPath);
-  if not ExportArgoPeerRevision(LRoot, LRevision, LAllowlist,
-      LAnchorPath, LAnchor, LError) then
-  begin
-    WriteLn(StdErr, LError);
-    Halt(1);
+  LRevisionList := TStringList.Create;
+  try
+    LRevisionList.StrictDelimiter := True;
+    LRevisionList.Delimiter := ',';
+    LRevisionList.DelimitedText := LRevisionsText;
+    SetLength(LRevisionIDs, LRevisionList.Count);
+    for LIndex := 0 to LRevisionList.Count - 1 do
+    begin
+      LRevisionIDs[LIndex] := LRevisionList[LIndex];
+    end;
+    if not ExportArgoPeerRevisions(LRoot, LRevisionIDs, LPrimary,
+        LAllowlist, LAnchorPath, LAnchor, LError) then
+    begin
+      WriteLn(StdErr, LError);
+      Halt(1);
+    end;
+  finally
+    LRevisionList.Free;
   end;
   WriteLn('revision=', LAnchor.RevisionID, ' manifest-bytes=',
     LAnchor.ManifestSize, ' manifest-sha256=', LAnchor.ManifestDigest);

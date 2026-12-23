@@ -10,9 +10,13 @@ program MuseRemote;
 {$H+}
 
 uses
+  {$IFDEF UNIX}
+  cthreads,
+  {$ENDIF}
   Classes,
   SysUtils,
   Process,
+  fphttpclient,
   argo.remote,
   argo.remote.manifest,
   argo.remote.store,
@@ -84,6 +88,34 @@ begin
     end;
   end;
   Result := True;
+end;
+
+function RawManagementCode(const APort: Integer; const AMethod, APath,
+  AToken, AProtocol, ARevision: String): Integer;
+var
+  LClient: TFPHTTPClient;
+  LResponse: TMemoryStream;
+begin
+  LClient := TFPHTTPClient.Create(nil);
+  LResponse := TMemoryStream.Create;
+  try
+    LClient.AllowRedirect := False;
+    LClient.ConnectTimeout := 2000;
+    LClient.IOTimeout := 2000;
+    LClient.AddHeader('Authorization', 'Bearer ' + AToken);
+    LClient.AddHeader(ArgoHeaderProtocol, AProtocol);
+    if ARevision <> '' then
+    begin
+      LClient.AddHeader(ArgoHeaderRevision, ARevision);
+    end;
+    LClient.HTTPMethod(AMethod,
+      'http://127.0.0.1:' + IntToStr(APort) + APath,
+      LResponse, [200, 201, 204, 400, 401, 403, 404, 409, 413, 422, 500, 503]);
+    Result := LClient.ResponseStatusCode;
+  finally
+    LResponse.Free;
+    LClient.Free;
+  end;
 end;
 
 procedure SaveBytes(const APath: String; const ABytes: TBytes);
@@ -160,6 +192,9 @@ function StartPeer(const APeerPath, ARoot, AAllowlist, ATokenFile: String;
   const APort, ADelay: Integer; const AFault: String = '';
   const AMaximum: Integer = ArgoRemoteMaximumObjectBytes;
   const ASignal: String = ''; const AAudit: String = ''): TProcess;
+var
+  LDeadline: QWord;
+  LDetail: String;
 begin
   Result := TProcess.Create(nil);
   Result.Executable := APeerPath;
@@ -191,9 +226,37 @@ begin
     Result.Parameters.Add(ASignal);
   end;
   Result.Options := [poNoConsole];
-  Result.Execute;
-  Sleep(800);
-  Check(Result.Running, 'Argo peer failed to start');
+  try
+    Result.Execute;
+    LDeadline := GetTickCount64 + 10000;
+    LDetail := '';
+    repeat
+      Check(Result.Running, 'Argo peer exited during startup');
+      try
+        { Probe the auth gate without triggering artifact delay or faults.
+          The measured transfer still gets exactly one attempt. }
+        if RawManagementCode(APort, 'GET', '/', 'startup-probe', '1', '') = 401 then
+        begin
+          Exit;
+        end;
+      except
+        on LException: Exception do
+        begin
+          LDetail := LException.Message;
+        end;
+      end;
+      Sleep(20);
+    until GetTickCount64 >= LDeadline;
+    raise Exception.Create('Argo peer did not become ready. ' + LDetail);
+  except
+    if Result.Running then
+    begin
+      Result.Terminate(1);
+      Result.WaitOnExit;
+    end;
+    Result.Free;
+    raise;
+  end;
 end;
 
 function Client(const APort: Integer; const AToken: String): TArgoRemoteClient;
@@ -434,6 +497,8 @@ begin
     'Remote generation counters changed');
   Check((ALocal.Diagnostics.LookupLimited =
     ARemote.Diagnostics.LookupLimited) and
+    (ALocal.Diagnostics.SearchLimited =
+    ARemote.Diagnostics.SearchLimited) and
     (ALocal.Diagnostics.LookupUnavailable =
     ARemote.Diagnostics.LookupUnavailable) and
     (ALocal.Diagnostics.ReadStatus = ARemote.Diagnostics.ReadStatus) and
@@ -556,6 +621,15 @@ begin
     LPeer := StartPeer(APeerPath, LRoot, LAllowlist, ATokenFile,
       TestPort(1), 0, '', ArgoRemoteMaximumObjectBytes, '', LAuditPath);
     try
+      Check(RawManagementCode(TestPort(1), 'POST', '/v1/pin',
+        'wrong-token', '1', 'forged|row') = 401,
+        'Unauthorized management request was not rejected');
+      Check(RawManagementCode(TestPort(1), 'POST', '/v1/reload',
+        CToken, '99', '') = 400,
+        'Reload management route ignored the protocol version');
+      Check(RawManagementCode(TestPort(1), 'POST', '/v1/pin',
+        CToken, '99', CStoreRevision) = 400,
+        'Pin management route ignored the protocol version');
       LClient := Client(TestPort(1), CToken);
       LClient.TransportAssurance := ataTestLoopback;
       LTransportObject := TArgoRemoteArtifactTransport.Create(LClient,
@@ -602,7 +676,8 @@ begin
           LAudit.LoadFromFile(LAuditPath);
           Check((Pos('GET|/v1/artifact|', LAudit.Text) > 0) and
             (Pos('|extra=1', LAudit.Text) = 0) and (Pos(CToken, LAudit.Text) = 0) and
-            (Pos(CPrompt, LAudit.Text) = 0) and (Pos(CHistory, LAudit.Text) = 0),
+            (Pos(CPrompt, LAudit.Text) = 0) and (Pos(CHistory, LAudit.Text) = 0) and
+            (Pos('forged', LAudit.Text) = 0),
             'Unexpected request body, query, header or private field in peer audit');
           WriteLn('remote-audit=artifact-only, records=', LAudit.Count);
         finally
@@ -686,8 +761,17 @@ var
   LCollection: TCollectionReceipt;
   LError: String;
   LManager: TRevisionManager;
+  LMultiAllowlist: String;
+  LMultiAnchorV1: TArgoRemoteTrustAnchor;
+  LMultiAnchorV2: TArgoRemoteTrustAnchor;
+  LMultiPeer: TProcess;
+  LMultiReaderV1: TArgoStore;
+  LMultiReaderV2: TArgoStore;
+  LMultiTransportV1: IArgoArtifactTransport;
+  LMultiTransportV2: IArgoArtifactTransport;
   LPeer: TProcess;
   LPublication: TPublicationReceipt;
+  LReloadClient: TArgoRemoteClient;
   LRequest: TStageRequest;
   LResultPath: String;
   LRoot: String;
@@ -701,6 +785,7 @@ begin
   LAnchorPath := LRoot + '.anchor';
   LSignalPath := LRoot + '.signal';
   LResultPath := LRoot + '.result';
+  LMultiAllowlist := LAllowlist + '.multi';
   LBuilder := TLearningRevisionBuilder.Create(DefaultLearningLimits);
   LArtifacts := TArgoRevisionArtifacts.Create;
   LManager := TRevisionManager.Create(LRoot, 'remote-model',
@@ -724,6 +809,44 @@ begin
     LRequest.ExpectedDefaultRevision := 'v1';
     LRequest.Mode := smIncremental;
     Check(LManager.Stage(LRequest, LSources, LStage), LStage.Message);
+    Check(not ExportArgoPeerRevisions(LManager.ModelRoot, ['v1', 'v1'], 'v1',
+      LMultiAllowlist, LAnchorPath + '.duplicate', LAnchor, LError),
+      'Multi-revision export accepted a duplicate revision');
+    Check(ExportArgoPeerRevisions(LManager.ModelRoot, ['v1', 'v2'], 'v1',
+      LMultiAllowlist, LAnchorPath + '.multi-v1', LMultiAnchorV1,
+      LError), LError);
+    Check(ExportArgoPeerRevisions(LManager.ModelRoot, ['v1', 'v2'], 'v2',
+      LMultiAllowlist, LAnchorPath + '.multi-v2', LMultiAnchorV2,
+      LError), LError);
+    LMultiPeer := StartPeer(APeerPath, LManager.ModelRoot, LMultiAllowlist,
+      ATokenFile, TestPort(5), 0, '', ArgoRemoteMaximumObjectBytes, '');
+    try
+      LMultiTransportV1 := TArgoRemoteArtifactTransport.Create(
+        Client(TestPort(5), CToken), LMultiAnchorV1.RevisionID,
+        LMultiAnchorV1.ManifestSize, LMultiAnchorV1.ManifestDigest, True);
+      LMultiTransportV2 := TArgoRemoteArtifactTransport.Create(
+        Client(TestPort(5), CToken), LMultiAnchorV2.RevisionID,
+        LMultiAnchorV2.ManifestSize, LMultiAnchorV2.ManifestDigest, True);
+      LMultiReaderV1 := TArgoStore.Create('v1', LMultiTransportV1, 2);
+      LMultiReaderV2 := TArgoStore.Create('v2', LMultiTransportV2, 2);
+      try
+        Check((LMultiReaderV1.OpenStatus = rsReady) and
+          (LMultiReaderV2.OpenStatus = rsReady),
+          'One multi-revision allowlist did not open v1 and v2 concurrently');
+        Check((LMultiReaderV1.FullValidation(LError) = rsReady) and
+          (LMultiReaderV2.FullValidation(LError) = rsReady),
+          'Multi-revision peer validation failed: ' + LError);
+      finally
+        LMultiReaderV2.Free;
+        LMultiReaderV1.Free;
+        LMultiTransportV2 := nil;
+        LMultiTransportV1 := nil;
+      end;
+    finally
+      LMultiPeer.Terminate(0);
+      LMultiPeer.WaitOnExit;
+      LMultiPeer.Free;
+    end;
     Check(ExportArgoPeerRevision(LManager.ModelRoot, 'v1', LAllowlist,
       LAnchorPath, LAnchor, LError), LError);
     LPeer := StartPeer(APeerPath, LManager.ModelRoot, LAllowlist,
@@ -741,6 +864,15 @@ begin
         LChild.Options := [poNoConsole];
         LChild.Execute;
         WaitForPath(LSignalPath);
+        Check(ExportArgoPeerRevision(LManager.ModelRoot, 'v2', LAllowlist,
+          LAnchorPath + '.v2', LAnchor, LError), LError);
+        LReloadClient := Client(TestPort(4), CToken);
+        try
+          Check(LReloadClient.ReloadPeer(LError) = arsUnavailable,
+            'Reload removed an actively pinned revision');
+        finally
+          LReloadClient.Free;
+        end;
         Check(LManager.Publish('v2', 'v1', LPublication, 'tester'),
           LPublication.Message);
         Check(LManager.Collect(LCollection, LError, 'tester'), LError);
@@ -749,12 +881,22 @@ begin
         WaitForPath(LResultPath);
         LChild.WaitOnExit;
         Check(LChild.ExitStatus = 0, 'Remote reader child failed');
+        LReloadClient := Client(TestPort(4), CToken);
+        try
+          Check(LReloadClient.ReloadPeer(LError) = arsAvailable,
+            'Reload did not recover after pin release: ' + LError);
+        finally
+          LReloadClient.Free;
+        end;
         Check(LManager.Collect(LCollection, LError, 'tester'), LError);
         Check(not TArgoWriter.RevisionExists(LManager.ModelRoot, 'v1'),
           'Released remote revision pin survived collection');
         WriteLn('remote-lifecycle-overlap=publish+collect+pin-release');
       finally
-        if LChild.Running then LChild.Terminate(1);
+        if LChild.Running then
+        begin
+          LChild.Terminate(1);
+        end;
         LChild.Free;
       end;
     finally

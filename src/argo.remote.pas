@@ -229,45 +229,58 @@ end;
 function TArgoRemoteClient.ManagementRequest(const AMethod, APath, AHeader,
   AValue: String; out AResponseHeader, AError: String): Integer;
 var
+  LAttempt: Integer;
   LClient: TFPHTTPClient;
-  LResponse: TMemoryStream;
+  LResponse: TBoundedResponse;
 begin
   Result := 0;
   AResponseHeader := '';
   AError := '';
   ValidateConfiguration;
-  LClient := TFPHTTPClient.Create(nil);
-  LResponse := TMemoryStream.Create;
-  try
-    LClient.ConnectTimeout := FConnectTimeout;
-    LClient.IOTimeout := FIOTimeout;
-    LClient.AllowRedirect := False;
-    LClient.AddHeader('Authorization', 'Bearer ' + FBearerToken);
-    LClient.AddHeader(ArgoHeaderProtocol,
-      IntToStr(ArgoRemoteProtocolVersion));
-    if AHeader <> '' then
-    begin
-      LClient.AddHeader(AHeader, AValue);
-    end;
+  for LAttempt := 1 to FMaximumAttempts do
+  begin
+    LClient := TFPHTTPClient.Create(nil);
+    LResponse := TBoundedResponse.Create;
+    LResponse.Limit := 4096;
     try
-      LClient.HTTPMethod(AMethod, FBaseURL + APath, LResponse,
-        [201, 204, 400, 401, 403, 404, 422, 501, 503]);
-      Result := LClient.ResponseStatusCode;
-      AResponseHeader := TFPHTTPClient.GetHeader(LClient.ResponseHeaders,
-        ArgoHeaderPin);
-      if not (Result in [201, 204]) then
+      LClient.ConnectTimeout := FConnectTimeout;
+      LClient.IOTimeout := FIOTimeout;
+      LClient.AllowRedirect := False;
+      LClient.AddHeader('Authorization', 'Bearer ' + FBearerToken);
+      LClient.AddHeader(ArgoHeaderProtocol,
+        IntToStr(ArgoRemoteProtocolVersion));
+      if AHeader <> '' then
       begin
-        AError := Format('peer request failed with HTTP %d', [Result]);
+        LClient.AddHeader(AHeader, AValue);
       end;
-    except
-      on LException: Exception do
-      begin
-        AError := LException.Message;
+      try
+        LClient.HTTPMethod(AMethod, FBaseURL + APath, LResponse,
+          [201, 204, 400, 401, 403, 404, 409, 422, 501, 503]);
+        Result := LClient.ResponseStatusCode;
+        AResponseHeader := TFPHTTPClient.GetHeader(LClient.ResponseHeaders,
+          ArgoHeaderPin);
+        if not (Result in [201, 204]) then
+        begin
+          AError := Format('peer request failed with HTTP %d', [Result]);
+        end;
+        if Result <> 503 then
+        begin
+          Break;
+        end;
+      except
+        on LException: Exception do
+        begin
+          AError := LException.Message;
+        end;
       end;
+    finally
+      LResponse.Free;
+      LClient.Free;
     end;
-  finally
-    LResponse.Free;
-    LClient.Free;
+    if Result <> 503 then
+    begin
+      Break;
+    end;
   end;
 end;
 
@@ -282,6 +295,8 @@ begin
       Result := arsUnauthorized;
     404:
       Result := arsNotFound;
+    409:
+      Result := arsWrongRevision;
     422:
       Result := arsDamaged;
   else
@@ -352,6 +367,7 @@ function TArgoRemoteClient.FetchObject(const ARevisionID, AObjectID,
   const ACancellation: IArgoCancellation): TArgoRemoteResult;
 var
   LAttempt: Integer;
+  LAttemptStart: QWord;
   LClient: TFPHTTPClient;
   LStream: TBoundedResponse;
   LStart: QWord;
@@ -406,6 +422,7 @@ begin
       LClient.AddHeader(ArgoHeaderObject, AObjectID);
       LClient.AddHeader(ArgoHeaderKind, AKind);
       LRetryable := False;
+      LAttemptStart := GetTickCount64;
       try
         LClient.HTTPMethod('GET', FBaseURL + '/v1/artifact', LStream,
           [200, 400, 401, 403, 404, 409, 413, 503]);
@@ -494,8 +511,9 @@ begin
         on LException: ESocketError do
         begin
           if (LException.Code in [seConnectTimeOut, seIOTimeOut]) or
-              (Pos('reading data from socket',
-                LowerCase(LException.Message)) > 0) then
+              ((Pos('reading data from socket',
+                LowerCase(LException.Message)) > 0) and
+              (GetTickCount64 - LAttemptStart >= QWord(FIOTimeout))) then
           begin
             Result.Status := arsTimeout;
           end
@@ -508,8 +526,9 @@ begin
         end;
         on LException: Exception do
         begin
-          if Pos('reading data from socket',
-              LowerCase(LException.Message)) > 0 then
+          if (Pos('reading data from socket',
+              LowerCase(LException.Message)) > 0) and
+              (GetTickCount64 - LAttemptStart >= QWord(FIOTimeout)) then
           begin
             Result.Status := arsTimeout;
           end
