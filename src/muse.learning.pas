@@ -104,6 +104,13 @@ uses
 type
   TSourceBytes = TBytes;
 
+  { One chain per context bucket. Entries use position + 1 so zero means
+    empty. The evidence array retains its original observation order. }
+  TContextIndex = record
+    Heads: array[0..4095] of Integer;
+    Next: array of Integer;
+  end;
+
 function EffectiveLimit(const AValue, ADefault: Integer): Integer;
 begin
   if AValue = 0 then
@@ -238,29 +245,58 @@ begin
   end;
 end;
 
-function LinkCountIndex(const ACounts: TLinkEvidenceList; const ACue, AGiven,
-  AValue: RawByteString): Integer;
+function ContextBucket(const ACue, AGiven: RawByteString): Integer;
 var
   LIndex: Integer;
 begin
-  for LIndex := 0 to High(ACounts) do
+  Result := Length(ACue);
+  for LIndex := 1 to Length(ACue) do
+  begin
+    Result := (Result * 31 + Ord(ACue[LIndex])) and 4095;
+  end;
+  for LIndex := 1 to Length(AGiven) do
+  begin
+    Result := (Result * 31 + Ord(AGiven[LIndex])) and 4095;
+  end;
+end;
+
+procedure IndexLink(var AIndex: TContextIndex; const APosition: Integer;
+  const ALink: TLinkEvidence);
+var
+  LBucket: Integer;
+begin
+  LBucket := ContextBucket(ALink.Cue, ALink.Given);
+  SetLength(AIndex.Next, APosition + 1);
+  AIndex.Next[APosition] := AIndex.Heads[LBucket];
+  AIndex.Heads[LBucket] := APosition + 1;
+end;
+
+function LinkCountIndex(const AIndex: TContextIndex; const ACounts: TLinkEvidenceList;
+  const ACue, AGiven, AValue: RawByteString): Integer;
+var
+  LIndex: Integer;
+begin
+  LIndex := AIndex.Heads[ContextBucket(ACue, AGiven)] - 1;
+  while LIndex >= 0 do
   begin
     if (ACounts[LIndex].Cue = ACue) and (ACounts[LIndex].Given = AGiven) and
       (ACounts[LIndex].Value = AValue) then
     begin
       Exit(LIndex);
     end;
+    LIndex := AIndex.Next[LIndex] - 1;
   end;
   Result := -1;
 end;
 
-procedure AddLinkCount(var ACounts: TLinkEvidenceList; var AResult: TLearningResult;
+procedure AddLinkCount(var AIndex: TContextIndex; var ACounts: TLinkEvidenceList;
+  var AResult: TLearningResult;
   const ACue, AGiven, AValue: RawByteString; const AStops: Boolean;
   const AMaximum: Integer);
 var
   LIndex: Integer;
 begin
-  LIndex := LinkCountIndex(ACounts, ACue, AGiven, AValue);
+  LIndex := LinkCountIndex(AIndex, ACounts, ACue, AGiven, AValue);
   if LIndex < 0 then
   begin
     if Length(ACounts) >= AMaximum then
@@ -273,6 +309,7 @@ begin
     ACounts[LIndex].Cue := ACue;
     ACounts[LIndex].Given := AGiven;
     ACounts[LIndex].Value := AValue;
+    IndexLink(AIndex, LIndex, ACounts[LIndex]);
   end;
   Inc(ACounts[LIndex].Support);
   if AStops then
@@ -281,7 +318,8 @@ begin
   end;
 end;
 
-procedure ObserveLinks(var ACounts: TLinkEvidenceList; var AResult: TLearningResult;
+procedure ObserveLinks(var AIndex: TContextIndex; var ACounts: TLinkEvidenceList;
+  var AResult: TLearningResult;
   const ABytes: TBytes; const AMaximumSpan, AMaximumDistance,
   AMaximumLinks: Integer);
 var
@@ -328,7 +366,7 @@ begin
           Break;
         end;
         LValue := MakeSpan(ABytes, K, LLength);
-        AddLinkCount(ACounts, AResult, LCue, '', LValue,
+        AddLinkCount(AIndex, ACounts, AResult, LCue, '', LValue,
           K + LLength - 1 = LLast,
           AMaximumLinks);
         Inc(AResult.PairObservations);
@@ -360,7 +398,7 @@ begin
             begin
               Continue;
             end;
-            AddLinkCount(ACounts, AResult, LCue, LGiven, LValue,
+            AddLinkCount(AIndex, ACounts, AResult, LCue, LGiven, LValue,
               K + LLength - 1 = LLast, AMaximumLinks);
             Inc(AResult.JointObservations);
           end;
@@ -485,23 +523,25 @@ begin
   end;
 end;
 
-function ContextTotal(const ACounts: TLinkEvidenceList; const ACue,
-  AGiven: RawByteString): Int64;
+function ContextTotal(const AIndex: TContextIndex; const ACounts: TLinkEvidenceList;
+  const ACue, AGiven: RawByteString): Int64;
 var
   LIndex: Integer;
 begin
   Result := 0;
-  for LIndex := 0 to High(ACounts) do
+  LIndex := AIndex.Heads[ContextBucket(ACue, AGiven)] - 1;
+  while LIndex >= 0 do
   begin
     if (Length(ACounts[LIndex].Value) = 1) and
       (ACounts[LIndex].Cue = ACue) and (ACounts[LIndex].Given = AGiven) then
     begin
       Inc(Result, ACounts[LIndex].Support);
     end;
+    LIndex := AIndex.Next[LIndex] - 1;
   end;
 end;
 
-procedure BuildLinks(const AEvidence: TSpanEvidenceList;
+procedure BuildLinks(const AIndex: TContextIndex; const AEvidence: TSpanEvidenceList;
   const ACounts: TLinkEvidenceList; var AIslands: TMuseIslands;
   const AEvidenceIsland: array of Integer);
 var
@@ -534,7 +574,7 @@ begin
     AIslands[LSource].Links[LLink].Given := ACounts[LIndex].Given;
     AIslands[LSource].Links[LLink].Value := ACounts[LIndex].Value;
     AIslands[LSource].Links[LLink].Support := ACounts[LIndex].Support;
-    LTotal := ContextTotal(ACounts, ACounts[LIndex].Cue,
+    LTotal := ContextTotal(AIndex, ACounts, ACounts[LIndex].Cue,
       ACounts[LIndex].Given);
     AIslands[LSource].Links[LLink].Conflict := LTotal - ACounts[LIndex].Support;
     AIslands[LSource].Links[LLink].Stops := ACounts[LIndex].Stops;
@@ -546,6 +586,7 @@ function LearnIslands(const ASources: array of TLearningSource;
 var
   LBytes: TSourceBytes;
   LDigest: AnsiString;
+  LIndex: TContextIndex;
   LCounts: TLinkEvidenceList;
   LEvidenceIsland: array of Integer;
   LMaximumSpan: Integer;
@@ -555,6 +596,7 @@ var
   LSource: Integer;
 begin
   Result := Default(TLearningResult);
+  LIndex := Default(TContextIndex);
   Validate(ASources, ALimits);
   LMaximumSpan := EffectiveLimit(ALimits.MaxSpan, DefaultMaximumSpan);
   LMaximumDistance := EffectiveLimit(ALimits.MaxDistance,
@@ -583,12 +625,12 @@ begin
     ObserveSpans(Result, LBytes, LSource,
       ASources[LSource].ContentId, Result.SourceDigests[LSource],
       LMaximumSpan, LMaximumEvidence);
-    ObserveLinks(LCounts, Result, LBytes, LMaximumSpan,
+    ObserveLinks(LIndex, LCounts, Result, LBytes, LMaximumSpan,
       LMaximumDistance, LMaximumLinks);
   end;
   SetLength(LEvidenceIsland, Length(Result.Evidence));
   BuildGroups(Result.Evidence, LCounts, Result.Islands, LEvidenceIsland);
-  BuildLinks(Result.Evidence, LCounts, Result.Islands, LEvidenceIsland);
+  BuildLinks(LIndex, Result.Evidence, LCounts, Result.Islands, LEvidenceIsland);
   Result.LinkEvidence := LCounts;
 end;
 
@@ -604,8 +646,10 @@ var
   LTargetContribution: Integer;
   LLink: Integer;
   LTargetLink: Integer;
+  LIndex: TContextIndex;
 begin
   Result := Default(TLearningResult);
+  LIndex := Default(TContextIndex);
   LSourceBase := 0;
   for LResultIndex := 0 to High(AResults) do
   begin
@@ -660,7 +704,7 @@ begin
     end;
     for LLink := 0 to High(AResults[LResultIndex].LinkEvidence) do
     begin
-      LTargetLink := LinkCountIndex(Result.LinkEvidence,
+      LTargetLink := LinkCountIndex(LIndex, Result.LinkEvidence,
         AResults[LResultIndex].LinkEvidence[LLink].Cue,
         AResults[LResultIndex].LinkEvidence[LLink].Given,
         AResults[LResultIndex].LinkEvidence[LLink].Value);
@@ -674,6 +718,7 @@ begin
           AResults[LResultIndex].LinkEvidence[LLink].Given;
         Result.LinkEvidence[LTargetLink].Value :=
           AResults[LResultIndex].LinkEvidence[LLink].Value;
+        IndexLink(LIndex, LTargetLink, Result.LinkEvidence[LTargetLink]);
       end;
       Inc(Result.LinkEvidence[LTargetLink].Support,
         AResults[LResultIndex].LinkEvidence[LLink].Support);
@@ -685,7 +730,7 @@ begin
   SetLength(LEvidenceIsland, Length(Result.Evidence));
   BuildGroups(Result.Evidence, Result.LinkEvidence, Result.Islands,
     LEvidenceIsland);
-  BuildLinks(Result.Evidence, Result.LinkEvidence, Result.Islands,
+  BuildLinks(LIndex, Result.Evidence, Result.LinkEvidence, Result.Islands,
     LEvidenceIsland);
 end;
 

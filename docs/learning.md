@@ -40,8 +40,10 @@ across a merge.
 The work is bounded by `MaxSpan`, `MaxDistance`, `MaxEvidence` and `MaxLinks`.
 Zero selects defaults of 16, 16, 65,536 and 65,536. The result reports selected
 bytes, span/pair/joint observations and pruned evidence or links. The current
-reference implementation favors auditable small experiments. Evidence and link
-lookup are linear, and increasing span or distance raises work substantially.
+reference implementation favors auditable small experiments. Span lookup is
+linear. A temporary index groups links by cue and condition for counting
+and merging. Collisions use exact byte comparisons. Increasing span or
+distance raises work substantially.
 Callers must treat any nonzero pruning count as a changed learning corpus.
 
 `LinkEvidence` retains additive cue/condition/value support and stop counts before
@@ -54,6 +56,21 @@ the same ordered sources. Exact merge rejects pruned inputs.
 and restore one exact link's learned counts without changing its identity. They
 exist to compare a held-out prediction with one relationship removed. Generated
 answers are never fed back as learning evidence.
+
+## Optional training sample
+
+Build the evidence check and pass a local corpus file to its executable.
+Adjust the target directory to match the compiler and platform.
+
+```powershell
+./build.ps1 -Tests evidence
+./build/native/3.3.1/i386-win32/bin/muse.evidence.exe 'E:\muse-data\enwik8\enwik8'
+```
+
+The sample reads only bytes 0 through 511, inclusive, from a training source.
+It sets both span and distance limits to four. It reports the prefix digest,
+learning time, retained spans, links, islands and pruning counts. This check
+measures evidence construction. Reserve other byte ranges for evaluation.
 
 ## Candidate ranking
 

@@ -14,6 +14,7 @@ uses
   SysUtils,
   muse.checks,
   muse.learning,
+  muse.training,
   muse.model;
 
 type
@@ -304,6 +305,29 @@ begin
     'Span membership collapsed to a shared first-byte bucket');
 end;
 
+procedure CheckSplitAndCollision;
+var
+  LModel: TMuseIslands;
+  LSource: Integer;
+  LTarget: Integer;
+  LLink: Integer;
+begin
+  { The contexts (A, space) and (B, #1) share a lookup bucket. }
+  LModel := Train([' AX', ' AX', #1'BY', #1'BY'], 1, 3);
+  Check(FindIsland(LModel, 'A', LSource) and FindIsland(LModel, 'X', LTarget)
+    and (LSource = LTarget), 'Strong recurrent transition did not join spans');
+  Check(FindLink(LModel, 'A', ' ', 'X', LSource, LLink) and
+    (LModel[LSource].Links[LLink].Conflict = 0),
+    'Another context in the same bucket counted as a conflict');
+  LModel := Train([' AX', ' AX', #1'BY', #1'BY', ' AZ', ' AZ'], 1, 3);
+  Check(FindIsland(LModel, 'A', LSource) and FindIsland(LModel, 'X', LTarget)
+    and (LSource <> LTarget), 'Counterexamples failed to split the learned group');
+  Check(FindLink(LModel, 'A', ' ', 'X', LSource, LLink) and
+    (LModel[LSource].Links[LLink].Support = 2) and
+    (LModel[LSource].Links[LLink].Conflict = 2),
+    'The weaker relationship did not survive the split');
+end;
+
 procedure CheckConditionalLinks;
 const
   CTraining: array[0..7] of RawByteString =
@@ -395,10 +419,54 @@ begin
     'Balanced control retained a false joint preference');
 end;
 
+procedure MeasurePrefix(const APath: String);
+const
+  PrefixSize = 512;
+var
+  LFile: TFileStream;
+  LBytes: TBytes;
+  LSource: TLearningSource;
+  LLimits: TLearningLimits;
+  LResult: TLearningResult;
+  LStart: QWord;
+begin
+  SetLength(LBytes, PrefixSize);
+  LFile := TFileStream.Create(APath, fmOpenRead or fmShareDenyWrite);
+  try
+    LFile.ReadBuffer(LBytes[0], Length(LBytes));
+  finally
+    LFile.Free;
+  end;
+  LLimits := Default(TLearningLimits);
+  LLimits.MaxSpan := 4;
+  LLimits.MaxDistance := 4;
+  LSource.ContentId := 'prefix';
+  LSource.Selected := True;
+  LSource.Stream := TShortStream.Create(LBytes, 233);
+  try
+    LStart := GetTickCount64;
+    LResult := LearnIslands([LSource], LLimits);
+    WriteLn('prefix bytes=', LResult.SelectedBytes, ' sha256=', LResult.SourceDigests[0],
+      ' elapsed-ms=', GetTickCount64 - LStart);
+    WriteLn('spans=', Length(LResult.Evidence), ' links=', Length(LResult.LinkEvidence),
+      ' islands=', Length(LResult.Islands), ' pruned-spans=', LResult.PrunedEvidence,
+      ' pruned-links=', LResult.PrunedLinks);
+    Check((LResult.SelectedBytes = PrefixSize) and
+      (LResult.SpanObservations = 4 * PrefixSize - 6), 'Incorrect rolling span count');
+  finally
+    LSource.Stream.Free;
+  end;
+end;
+
 begin
   CheckRollingEvidence;
   CheckConditionalLinks;
+  CheckSplitAndCollision;
   CheckSpanGroupsAndJointContext;
   CheckMerge;
+  if ParamCount = 1 then
+  begin
+    MeasurePrefix(ParamStr(1));
+  end;
   WriteLn('PASS Muse source evidence and learned islands');
 end.
