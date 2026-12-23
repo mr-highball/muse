@@ -1,63 +1,74 @@
 # Revision lifecycle
 
-Muse treats a revision as an immutable learned result. Learning stages a
-candidate. Publishing changes one guarded default reference and never rewrites
-the candidate. Rolling back is the same guarded operation pointed at an older
-revision.
+Muse stores each learned result as an immutable, model-scoped revision. A
+service root may contain several models under `models/<model-id>`. Each model
+has an independent Argo object store, staged selections, default reference,
+retention references and audit log. Publishing and rollback only replace the
+model's guarded default. They never rewrite a revision.
 
-Three identities have different jobs.
+Model, revision, contribution, actor and retention-owner identifiers use the
+canonical Argo grammar: one to 128 lowercase ASCII letters, digits, underscores
+or hyphens. Windows device names are excluded. Periods and path syntax are not
+accepted.
 
-- A content ID identifies exact source bytes. Reusing it with different bytes
-  is rejected.
-- A contribution ID identifies one intentional observation. Retrying the same
-  contribution is idempotent. A new contribution ID can deliberately repeat
-  the same content.
-- A revision ID identifies one immutable Argo manifest and its ordered source
-  selection. Island IDs are meaningful only within that revision.
+Three identities have separate roles:
 
-`TRevisionManager.Stage` supports two modes. `smIncremental` starts with the
-base revision's ordered selection and merges additions by contribution ID.
-`smRebuild` learns only the complete selection supplied by the caller. Both
-paths use additive per-source sufficient statistics. Results are cached by
-content identity and exact bytes, then merged before island grouping and
-conflict calculation. A complete rebuild remains the reference comparison.
+- A content ID is the SHA-256 identity of exact source bytes. Callers may leave
+  it empty and let Muse derive it. A supplied, incorrect digest is rejected
+  before learning or artifact writes.
+- A contribution ID denotes one intentional observation. Repeating the ID with
+  the same content is an idempotent retry. A different contribution ID may
+  deliberately contribute the same content again.
+- A revision ID denotes one immutable Argo manifest and ordered source
+  selection. Island IDs are revision-local.
 
-The cancellation flags define durable boundaries for the current synchronous
-implementation. Cancelling before learning creates no durable state. Cancelling
-after learning and before the Argo write also creates no revision. Once the
-immutable Argo write and selection publication both succeed, staging is
-complete and retry reports the existing revision.
+Source payloads are kept in a content-addressed source store. Stage metadata
+contains only contribution/content pairs, build statistics, the base and mode,
+and a builder fingerprint. The fingerprint includes the learning algorithm
+version and every effective limit. A retry must match all durable inputs.
+Receipts persist source, observation, island, link, pruning and dropped-
+provenance counts, so restart-safe retries report the original build facts.
+This store is the boundary where a deployment can substitute encrypted or
+remote source storage.
 
-`Publish` uses compare-and-swap semantics under a cross-process directory lock.
-The caller supplies the default it observed. A stale publisher cannot replace
-a newer default. The candidate is fully revalidated while that lock is held.
-Default and reference files use atomic replacement on Windows and POSIX, so a
-failed replacement leaves the prior value usable. Saved chats, branches, jobs,
-releases and active reads retain
-exact revisions independently of the default. Collection removes only revision
-namespaces without references, then asks Argo to remove content-addressed
-artifacts unreferenced by every remaining revision.
+`smIncremental` begins with the base revision's selection and adds contributions.
+`smRebuild` uses only the supplied complete selection and always submits it in
+one learner call. The reference builder keeps at most one count-exact, unpruned
+selection whose source bytes total at most 8 MiB. An incremental extension can
+merge those sufficient statistics with its suffix. If either side was pruned
+or the merge would exceed a corpus-global evidence/link limit, it falls back to
+one whole-selection learner call. Thus bounded builds report deterministic
+global pruning without an unbounded in-memory cache.
 
-The lifecycle folder currently retains source payloads so a clean rebuild can
-be performed without the original input location. This is a development format.
-Collection ownership, source privacy and payload-at-rest policy belong to the
-future learning service before production use.
+An optional build control reports preparation and learning progress and can
+request cancellation. Cancellation before the Argo write creates no revision.
+If a process dies after writing the immutable manifest but before publishing
+stage metadata, the next stage or collection detects and removes the orphan.
+The inverse partial state is recovered too. Source payloads left by a failed
+attempt are reclaimed by collection.
 
-The rough-draft publication lock needs operational recovery if a process exits
-while holding it. A later service milestone should write owner and lease data
-and recover only after proving that owner is gone.
+All stage, publish, rollback, retain, release and collection mutations for a
+model use one non-blocking operating-system writer lease. File handles on
+Windows and `flock` on POSIX are released by the kernel when a process dies, so
+there is no stale lock directory to repair. Atomic `MoveFileEx`/`rename`
+replacement leaves the prior default or reference file intact if replacement
+fails. Publish reopens stage metadata and fully validates the Argo candidate
+while holding the lease, then performs compare-and-swap against the caller's
+expected default.
 
-Stage, retention edits and collection currently require one lifecycle writer.
-They do not share the publication lock. The future service must serialize these
-operations per model before allowing concurrent administrative jobs.
+Argo readers acquire a revision pin before reading the manifest and retain it
+for their lifetime. Local collection takes the lifecycle lease and then Argo's
+GC lock. Pin acquisition takes only the Argo lock. Collection unions explicit
+retention references with live pins before mark-and-sweep. An open reader protects the manifest
+and its immutable objects until release. An abandoned pin requires
+[operator reconciliation](remote.md).
 
-Lifecycle identifiers contain ASCII letters, digits, underscore and hyphen.
-Path separators, periods and platform-specific punctuation are rejected.
+The manager exposes revision, retention and audit enumeration. Audit entries
+record actor, operation, source revision, target revision and outcome. The
+rough-draft audit is an append-by-atomic-replacement text log, not yet a
+tamper-evident security journal.
 
-The native lifecycle fixture found one useful rough edge. Reordering the same
-three sources changed serialized island ordering, while candidate scores and
-the selected candidate remained equal. Adding its small third source changed
-ranking scores but did not change the selected candidate. The fixed-seed M09
-generation output also remained unchanged. These are recorded negative results,
-so revision equivalence currently compares learned semantics where required and
-does not promise byte-identical manifests under source reordering.
+Collection removes unreferenced revision manifests and stage files, asks Argo
+to sweep unreachable immutable objects, then removes source payloads not named
+by remaining stages. This ordering favors recoverability: an interruption can
+leave an orphan for the next pass, but cannot publish half a default.

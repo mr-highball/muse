@@ -13,7 +13,8 @@ interface
 
 uses
   muse.model,
-  muse.revisions;
+  muse.revisions,
+  muse.source.store;
 
 type
   TArgoRevisionArtifacts = class(TRevisionArtifacts)
@@ -24,6 +25,8 @@ type
     function ValidateRevision(const ARoot, ARevisionId: String;
       out AError: String): Boolean; override;
     function RemoveRevision(const ARoot, ARevisionId: String;
+      out AError: String): Boolean; override;
+    function ListRevisions(const ARoot: String; out ARevisionIds: TStringArray;
       out AError: String): Boolean; override;
     function CollectUnreferenced(const ARoot: String;
       const ARetainedRevisionIds: array of String; out ARemoved: Integer;
@@ -64,6 +67,24 @@ function TArgoRevisionArtifacts.RemoveRevision(const ARoot,
   ARevisionId: String; out AError: String): Boolean;
 begin
   Result := TArgoWriter.RemoveRevision(ARoot, ARevisionId, AError);
+end;
+
+function TArgoRevisionArtifacts.ListRevisions(const ARoot: String;
+  out ARevisionIds: TStringArray; out AError: String): Boolean;
+var
+  LIds: TArgoRevisionIDs;
+  LIndex: Integer;
+begin
+  Result := TArgoWriter.ListRevisions(ARoot, LIds, AError);
+  if not Result then
+  begin
+    Exit;
+  end;
+  SetLength(ARevisionIds, Length(LIds));
+  for LIndex := 0 to High(LIds) do
+  begin
+    ARevisionIds[LIndex] := LIds[LIndex];
+  end;
 end;
 
 function TArgoRevisionArtifacts.CollectUnreferenced(const ARoot: String;

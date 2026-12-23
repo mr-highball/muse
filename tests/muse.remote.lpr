@@ -14,21 +14,31 @@ uses
   SysUtils,
   Process,
   argo.remote,
+  argo.remote.manifest,
   argo.remote.store,
   argo.store,
   muse.generation,
-  muse.model;
+  muse.learning,
+  muse.lifecycle.lock,
+  muse.model,
+  muse.revisions,
+  muse.revisions.argo,
+  muse.revisions.learning;
 
 const
   CToken = 'muse-m12-loopback-secret';
   CRevision = 'revision-v3';
   CObject = 'island-bridge';
   CKind = 'island';
-  CPort = 48121;
-  CSlowPort = 48122;
 
 type
   TCancel = class(TInterfacedObject, IArgoCancellation)
+  public
+    function IsCancelled: Boolean;
+  end;
+  TCancelAfterRetry = class(TInterfacedObject, IArgoCancellation)
+  private
+    FChecks: Integer;
   public
     function IsCancelled: Boolean;
   end;
@@ -39,12 +49,23 @@ begin
   Result := True;
 end;
 
+function TCancelAfterRetry.IsCancelled: Boolean;
+begin
+  Inc(FChecks);
+  Result := FChecks > 1;
+end;
+
 procedure Check(const ACondition: Boolean; const AMessage: String);
 begin
   if not ACondition then
   begin
     raise Exception.Create(AMessage);
   end;
+end;
+
+function TestPort(const AOffset: Integer): Integer;
+begin
+  Result := 40000 + (GetProcessID mod 2000) * 10 + AOffset;
 end;
 
 function SameBytes(const ALeft, ARight: TBytes): Boolean;
@@ -125,46 +146,20 @@ end;
 procedure BuildArgoAllowlist(const ARoot, ARevisionID, AAllowlist: String;
   out AManifestSize: Int64; out AManifestDigest: String);
 var
-  LBytes: TBytes;
-  LLines: TStringList;
-  LManifestPath: String;
-  LObjectID: String;
-  LSearch: TSearchRec;
+  LAnchor: TArgoRemoteTrustAnchor;
+  LError: String;
 begin
-  LLines := TStringList.Create;
-  try
-    LLines.Add('# revision|object|kind|relative-path|size|sha256');
-    LManifestPath := IncludeTrailingPathDelimiter(ARoot) + 'revisions' +
-      DirectorySeparator + ARevisionID + DirectorySeparator + 'manifest.argo';
-    LBytes := LoadBytes(LManifestPath);
-    AManifestSize := Length(LBytes);
-    AManifestDigest := ArgoSha256(LBytes);
-    LLines.Add(ARevisionID + '|manifest|manifest|revisions/' + ARevisionID +
-      '/manifest.argo|' + IntToStr(Length(LBytes)) + '|' + AManifestDigest);
-    if FindFirst(IncludeTrailingPathDelimiter(ARoot) + 'objects' +
-        DirectorySeparator + '*.argo', faAnyFile, LSearch) = 0 then
-    begin
-      repeat
-        if (LSearch.Attr and faDirectory) = 0 then
-        begin
-          LBytes := LoadBytes(IncludeTrailingPathDelimiter(ARoot) + 'objects' +
-            DirectorySeparator + LSearch.Name);
-          LObjectID := ChangeFileExt(LSearch.Name, '');
-          LLines.Add(ARevisionID + '|' + LObjectID + '|' + ArtifactKind(LBytes) +
-            '|objects/' + LSearch.Name + '|' + IntToStr(Length(LBytes)) + '|' +
-            ArgoSha256(LBytes));
-        end;
-      until FindNext(LSearch) <> 0;
-      FindClose(LSearch);
-    end;
-    LLines.SaveToFile(AAllowlist);
-  finally
-    LLines.Free;
-  end;
+  Check(ExportArgoPeerRevision(ARoot, ARevisionID, AAllowlist,
+    AAllowlist + '.anchor', LAnchor, LError),
+    'Could not export peer revision ' + LError);
+  AManifestSize := LAnchor.ManifestSize;
+  AManifestDigest := LAnchor.ManifestDigest;
 end;
 
 function StartPeer(const APeerPath, ARoot, AAllowlist, ATokenFile: String;
-  const APort, ADelay: Integer): TProcess;
+  const APort, ADelay: Integer; const AFault: String = '';
+  const AMaximum: Integer = ArgoRemoteMaximumObjectBytes;
+  const ASignal: String = ''): TProcess;
 begin
   Result := TProcess.Create(nil);
   Result.Executable := APeerPath;
@@ -178,9 +173,21 @@ begin
   Result.Parameters.Add(IntToStr(APort));
   Result.Parameters.Add('--delay-ms');
   Result.Parameters.Add(IntToStr(ADelay));
+  Result.Parameters.Add('--max-object-bytes');
+  Result.Parameters.Add(IntToStr(AMaximum));
+  if AFault <> '' then
+  begin
+    Result.Parameters.Add('--fault');
+    Result.Parameters.Add(AFault);
+  end;
+  if ASignal <> '' then
+  begin
+    Result.Parameters.Add('--request-signal');
+    Result.Parameters.Add(ASignal);
+  end;
   Result.Options := [poNoConsole];
   Result.Execute;
-  Sleep(300);
+  Sleep(800);
   Check(Result.Running, 'Argo peer failed to start');
 end;
 
@@ -189,7 +196,7 @@ begin
   Result := TArgoRemoteClient.Create('http://127.0.0.1:' + IntToStr(APort), AToken);
   Result.TransportAssurance := ataTestLoopback;
   Result.ConnectTimeout := 300;
-  Result.IOTimeout := 1000;
+  Result.IOTimeout := 5000;
   Result.MaximumAttempts := 1;
 end;
 
@@ -224,11 +231,15 @@ var
   LClient: TArgoRemoteClient;
   LResult: TArgoRemoteResult;
   LCancel: IArgoCancellation;
+  LError: String;
 begin
-  LPeer := StartPeer(APeerPath, ARoot, AAllowlist, ATokenFile, CPort, 0);
+  LPeer := StartPeer(APeerPath, ARoot, AAllowlist, ATokenFile,
+    TestPort(1), 0);
   try
-    LClient := Client(CPort, CToken);
+    LClient := Client(TestPort(1), CToken);
     try
+      Check(LClient.ReloadPeer(LError) = arsAvailable,
+        'Authenticated peer reload failed ' + LError);
       LResult := LClient.FetchObject(CRevision, CObject, CKind,
         Length(AExpected), ADigest);
       Check(LResult.Status = arsAvailable, 'Remote island was unavailable ' + LResult.Error);
@@ -244,7 +255,8 @@ begin
 
       LResult := LClient.FetchObject('revision-v4', CObject, CKind,
         Length(AExpected), ADigest);
-      Check(LResult.Status = arsWrongRevision, 'Wrong revision was not rejected');
+      Check(LResult.Status = arsNotFound,
+        'Unserved revision did not fail without an object oracle');
 
       LResult := LClient.FetchObject(CRevision, 'missing-island', CKind,
         Length(AExpected), ADigest);
@@ -271,7 +283,7 @@ begin
       LClient.Free;
     end;
 
-    LClient := Client(CPort, 'wrong-token');
+    LClient := Client(TestPort(1), 'wrong-token');
     try
       LResult := LClient.FetchObject(CRevision, CObject, CKind,
         Length(AExpected), ADigest);
@@ -305,9 +317,10 @@ begin
     LClient.Free;
   end;
 
-  LPeer := StartPeer(APeerPath, ARoot, AAllowlist, ATokenFile, CSlowPort, 500);
+  LPeer := StartPeer(APeerPath, ARoot, AAllowlist, ATokenFile,
+    TestPort(2), 500);
   try
-    LClient := Client(CSlowPort, CToken);
+    LClient := Client(TestPort(2), CToken);
     try
       LClient.IOTimeout := 50;
       LResult := LClient.FetchObject(CRevision, CObject, CKind,
@@ -324,14 +337,103 @@ begin
   end;
 end;
 
+procedure CheckFault(const APeerPath, ARoot, AAllowlist,
+  ATokenFile: String; const ABytes: TBytes; const ADigest, AFault: String;
+  const AMaximum: Integer; const AExpected: TArgoRemoteStatus);
+var
+  LClient: TArgoRemoteClient;
+  LPeer: TProcess;
+  LResult: TArgoRemoteResult;
+begin
+  LPeer := StartPeer(APeerPath, ARoot, AAllowlist, ATokenFile,
+    TestPort(3), 0, AFault, AMaximum);
+  try
+    LClient := Client(TestPort(3), CToken);
+    try
+      LResult := LClient.FetchObject(CRevision, CObject, CKind,
+        Length(ABytes), ADigest);
+      Check(LResult.Status = AExpected, AFault + ' status=' +
+        ArgoRemoteStatusText(LResult.Status) + ' error=' + LResult.Error);
+      Check(LResult.Metrics.Attempts = 1,
+        AFault + ' should not have retried');
+      Check(Length(LResult.Bytes) = 0,
+        AFault + ' published untrusted bytes');
+    finally
+      LClient.Free;
+    end;
+  finally
+    LPeer.Terminate(0);
+    LPeer.WaitOnExit;
+    LPeer.Free;
+  end;
+end;
+
+procedure CheckMidRetryCancellation(const APeerPath, ARoot, ATokenFile: String;
+  const ABytes: TBytes; const ADigest: String);
+var
+  LAllowlist: String;
+  LCancel: IArgoCancellation;
+  LClient: TArgoRemoteClient;
+  LLines: TStringList;
+  LPeer: TProcess;
+  LResult: TArgoRemoteResult;
+begin
+  LAllowlist := IncludeTrailingPathDelimiter(ARoot) + 'missing-allowlist.txt';
+  LLines := TStringList.Create;
+  try
+    LLines.Add(CRevision + '|' + CObject + '|' + CKind +
+      '|missing.island|' + IntToStr(Length(ABytes)) + '|' + ADigest);
+    LLines.SaveToFile(LAllowlist);
+  finally
+    LLines.Free;
+  end;
+  LPeer := StartPeer(APeerPath, ARoot, LAllowlist, ATokenFile,
+    TestPort(5), 0);
+  try
+    LClient := Client(TestPort(5), CToken);
+    try
+      LClient.MaximumAttempts := 3;
+      LCancel := TCancelAfterRetry.Create;
+      LResult := LClient.FetchObject(CRevision, CObject, CKind,
+        Length(ABytes), ADigest, LCancel);
+      Check((LResult.Status = arsCancelled) and
+        (LResult.Metrics.Attempts = 2),
+        'Cancellation between retries was not observed');
+    finally
+      LClient.Free;
+    end;
+  finally
+    LPeer.Terminate(0);
+    LPeer.WaitOnExit;
+    LPeer.Free;
+  end;
+end;
+
 procedure CheckReplyParity(const ALocal, ARemote: TReplyGraph);
 var
   LIndex: Integer;
+  LSpan: Integer;
 begin
+  Check(ALocal.ModelId = ARemote.ModelId, 'Remote model identity changed');
+  Check(ALocal.Revision = ARemote.Revision, 'Remote revision changed');
   Check(ALocal.Output = ARemote.Output, 'Remote generation output changed');
   Check(ALocal.Reason = ARemote.Reason, 'Remote generation reason changed');
   Check(ALocal.HasCandidate = ARemote.HasCandidate,
     'Remote generation candidate state changed');
+  Check(ALocal.Uncertainty = ARemote.Uncertainty,
+    'Remote generation uncertainty changed');
+  Check((ALocal.Rounds = ARemote.Rounds) and
+    (ALocal.Reopened = ARemote.Reopened) and
+    (ALocal.Reads = ARemote.Reads) and
+    (ALocal.Unresolved = ARemote.Unresolved),
+    'Remote generation counters changed');
+  Check((ALocal.Diagnostics.LookupLimited =
+    ARemote.Diagnostics.LookupLimited) and
+    (ALocal.Diagnostics.LookupUnavailable =
+    ARemote.Diagnostics.LookupUnavailable) and
+    (ALocal.Diagnostics.ReadStatus = ARemote.Diagnostics.ReadStatus) and
+    (ALocal.Diagnostics.Budget = ARemote.Diagnostics.Budget),
+    'Remote generation diagnostics changed');
   Check(Length(ALocal.Nodes) = Length(ARemote.Nodes),
     'Remote generation graph size changed');
   for LIndex := 0 to High(ALocal.Nodes) do
@@ -344,6 +446,21 @@ begin
       'Remote graph value changed');
     Check(ALocal.Nodes[LIndex].Parent = ARemote.Nodes[LIndex].Parent,
       'Remote graph parent changed');
+    Check((ALocal.Nodes[LIndex].Cue = ARemote.Nodes[LIndex].Cue) and
+      (ALocal.Nodes[LIndex].Given = ARemote.Nodes[LIndex].Given) and
+      (ALocal.Nodes[LIndex].Strength = ARemote.Nodes[LIndex].Strength) and
+      (ALocal.Nodes[LIndex].StopChance = ARemote.Nodes[LIndex].StopChance) and
+      (ALocal.Nodes[LIndex].Open = ARemote.Nodes[LIndex].Open),
+      'Remote graph node state changed');
+    Check(Length(ALocal.Nodes[LIndex].Domain) =
+      Length(ARemote.Nodes[LIndex].Domain),
+      'Remote graph domain size changed');
+    for LSpan := 0 to High(ALocal.Nodes[LIndex].Domain) do
+    begin
+      Check(ALocal.Nodes[LIndex].Domain[LSpan] =
+        ARemote.Nodes[LIndex].Domain[LSpan],
+        'Remote graph domain changed');
+    end;
   end;
 end;
 
@@ -363,6 +480,7 @@ var
   LMetricsBefore: TArgoRemoteMetrics;
   LMetricsWarm: TArgoRemoteMetrics;
   LOptions: TGenerationOptions;
+  LRemoved: Integer;
   LPeer: TProcess;
   LRemote: TArgoStore;
   LRemoteReply: TReplyGraph;
@@ -374,8 +492,9 @@ var
   LTransport: IArgoArtifactTransport;
   LTransportObject: TArgoRemoteArtifactTransport;
 begin
-  LRoot := IncludeTrailingPathDelimiter(ARuntime) + 'store';
-  LAllowlist := IncludeTrailingPathDelimiter(ARuntime) + 'store-allowlist.txt';
+  LRoot := IncludeTrailingPathDelimiter(ARuntime) + 'store-' +
+    IntToStr(GetTickCount64);
+  LAllowlist := LRoot + '-allowlist.txt';
   SetLength(LIslands, 2);
   LIslands[0].Id := 1;
   SetLength(LIslands[0].Spans, 1);
@@ -424,9 +543,10 @@ begin
     LLocalReply := Generate(LLocal, 'A', [], LOptions);
     Check(LLocalReply.Output = 'B', 'Local integration reply did not reach target island');
 
-    LPeer := StartPeer(APeerPath, LRoot, LAllowlist, ATokenFile, CPort, 0);
+    LPeer := StartPeer(APeerPath, LRoot, LAllowlist, ATokenFile,
+      TestPort(1), 0);
     try
-      LClient := Client(CPort, CToken);
+      LClient := Client(TestPort(1), CToken);
       LClient.TransportAssurance := ataTestLoopback;
       LTransportObject := TArgoRemoteArtifactTransport.Create(LClient,
         CStoreRevision, LManifestSize, LManifestDigest, True);
@@ -435,6 +555,11 @@ begin
       try
         Check(LRemote.OpenStatus = rsReady,
           'Remote integration store did not open ' + LRemote.LastError);
+        Check(TArgoWriter.CollectUnreferencedArtifacts(LRoot,
+          ['remote-store-v4'], LRemoved, LError),
+          'Collection with a live remote pin failed ' + LError);
+        Check(TArgoWriter.RevisionExists(LRoot, CStoreRevision),
+          'Collection removed a remotely pinned revision');
         LMetricsBefore := LTransportObject.Metrics;
         LRemoteReply := Generate(LRemote, 'A', [], LOptions);
         CheckReplyParity(LLocalReply, LRemoteReply);
@@ -483,6 +608,176 @@ begin
   end;
 end;
 
+procedure WaitForPath(const APath: String);
+var
+  LDeadline: QWord;
+begin
+  LDeadline := GetTickCount64 + 10000;
+  while not FileExists(APath) do
+  begin
+    Check(GetTickCount64 < LDeadline, 'Timed out waiting for ' + APath);
+    Sleep(10);
+  end;
+end;
+
+procedure RunRemoteReadChild;
+var
+  LAnchor: TArgoRemoteTrustAnchor;
+  LClient: TArgoRemoteClient;
+  LError: String;
+  LLines: TStringList;
+  LReader: TArgoStore;
+  LTransport: IArgoArtifactTransport;
+begin
+  LLines := TStringList.Create;
+  try
+    LLines.LoadFromFile(ParamStr(3));
+    Check(LLines.Count = 1, 'Invalid child token file');
+    Check(LoadArgoRemoteTrustAnchor(ParamStr(4), LAnchor, LError), LError);
+    LClient := TArgoRemoteClient.Create(ParamStr(2), Trim(LLines[0]));
+    LClient.TransportAssurance := ataTestLoopback;
+    LTransport := TArgoRemoteArtifactTransport.Create(LClient,
+      LAnchor.RevisionID, LAnchor.ManifestSize, LAnchor.ManifestDigest, True);
+    LReader := TArgoStore.Create(LAnchor.RevisionID, LTransport, 4);
+    try
+      Check(LReader.OpenStatus = rsReady, LReader.LastError);
+      Check(LReader.FullValidation(LError) = rsReady, LError);
+    finally
+      LReader.Free;
+      LTransport := nil;
+    end;
+    LLines.Text := 'ready' + LineEnding;
+    LLines.SaveToFile(ParamStr(5));
+  finally
+    LLines.Free;
+  end;
+end;
+
+procedure CheckLifecycleOverlap(const APeerPath, ARuntime,
+  ATokenFile: String);
+var
+  LAllowlist: String;
+  LAnchor: TArgoRemoteTrustAnchor;
+  LAnchorPath: String;
+  LArtifacts: TArgoRevisionArtifacts;
+  LBuilder: TLearningRevisionBuilder;
+  LChild: TProcess;
+  LCollection: TCollectionReceipt;
+  LError: String;
+  LManager: TRevisionManager;
+  LPeer: TProcess;
+  LPublication: TPublicationReceipt;
+  LRequest: TStageRequest;
+  LResultPath: String;
+  LRoot: String;
+  LSignalPath: String;
+  LSources: TRevisionSources;
+  LStage: TStageReceipt;
+begin
+  LRoot := IncludeTrailingPathDelimiter(ARuntime) + 'lifecycle-' +
+    IntToStr(GetTickCount64);
+  LAllowlist := LRoot + '.allowlist';
+  LAnchorPath := LRoot + '.anchor';
+  LSignalPath := LRoot + '.signal';
+  LResultPath := LRoot + '.result';
+  LBuilder := TLearningRevisionBuilder.Create(DefaultLearningLimits);
+  LArtifacts := TArgoRevisionArtifacts.Create;
+  LManager := TRevisionManager.Create(LRoot, 'remote-model',
+    LBuilder, LArtifacts);
+  try
+    SetLength(LSources, 1);
+    LSources[0].ContributionId := 'source-one';
+    LSources[0].Bytes := TEncoding.UTF8.GetBytes('alpha beta alpha beta');
+    LRequest := Default(TStageRequest);
+    LRequest.ModelId := 'remote-model';
+    LRequest.RevisionId := 'v1';
+    LRequest.Mode := smRebuild;
+    LRequest.ActorId := 'tester';
+    Check(LManager.Stage(LRequest, LSources, LStage), LStage.Message);
+    Check(LManager.Publish('v1', '', LPublication, 'tester'),
+      LPublication.Message);
+    LSources[0].ContributionId := 'source-two';
+    LSources[0].Bytes := TEncoding.UTF8.GetBytes('beta gamma beta gamma');
+    LRequest.RevisionId := 'v2';
+    LRequest.BaseRevisionId := 'v1';
+    LRequest.ExpectedDefaultRevision := 'v1';
+    LRequest.Mode := smIncremental;
+    Check(LManager.Stage(LRequest, LSources, LStage), LStage.Message);
+    Check(ExportArgoPeerRevision(LManager.ModelRoot, 'v1', LAllowlist,
+      LAnchorPath, LAnchor, LError), LError);
+    LPeer := StartPeer(APeerPath, LManager.ModelRoot, LAllowlist,
+      ATokenFile, TestPort(4), 500, '', ArgoRemoteMaximumObjectBytes,
+      LSignalPath);
+    try
+      LChild := TProcess.Create(nil);
+      try
+        LChild.Executable := ParamStr(0);
+        LChild.Parameters.Add('--remote-read');
+        LChild.Parameters.Add('http://127.0.0.1:' + IntToStr(TestPort(4)));
+        LChild.Parameters.Add(ATokenFile);
+        LChild.Parameters.Add(LAnchorPath);
+        LChild.Parameters.Add(LResultPath);
+        LChild.Options := [poNoConsole];
+        LChild.Execute;
+        WaitForPath(LSignalPath);
+        Check(LManager.Publish('v2', 'v1', LPublication, 'tester'),
+          LPublication.Message);
+        Check(LManager.Collect(LCollection, LError, 'tester'), LError);
+        Check(TArgoWriter.RevisionExists(LManager.ModelRoot, 'v1'),
+          'Publish-time collection removed the remotely pinned revision');
+        WaitForPath(LResultPath);
+        LChild.WaitOnExit;
+        Check(LChild.ExitStatus = 0, 'Remote reader child failed');
+        Check(LManager.Collect(LCollection, LError, 'tester'), LError);
+        Check(not TArgoWriter.RevisionExists(LManager.ModelRoot, 'v1'),
+          'Released remote revision pin survived collection');
+        WriteLn('remote-lifecycle-overlap=publish+collect+pin-release');
+      finally
+        if LChild.Running then LChild.Terminate(1);
+        LChild.Free;
+      end;
+    finally
+      LPeer.Terminate(0);
+      LPeer.WaitOnExit;
+      LPeer.Free;
+    end;
+  finally
+    LManager.Free;
+    LArtifacts.Free;
+    LBuilder.Free;
+  end;
+end;
+
+procedure CheckStorageLeaseAndCorruptPins(const ARuntime: String);
+var
+  LError: String;
+  LLease: TLifecycleLease;
+  LRoot: String;
+  LStream: TFileStream;
+begin
+  LRoot := IncludeTrailingPathDelimiter(ARuntime) + 'storage-lock-' +
+    IntToStr(GetTickCount64);
+  ForceDirectories(LRoot);
+  Check(TryAcquireLifecycleLease(IncludeTrailingPathDelimiter(LRoot) +
+    'storage.lease', LLease, LError), LError);
+  try
+    Check(not TArgoWriter.WriteModel(LRoot, 'remote-model',
+      'lease-blocked', [], LError),
+      'Direct WriteModel ignored the storage lease');
+  finally
+    LLease.Free;
+  end;
+  Check(TArgoWriter.WriteModel(LRoot, 'remote-model',
+    'lease-blocked', [], LError), LError);
+  ForceDirectories(IncludeTrailingPathDelimiter(LRoot) + 'pins');
+  LStream := TFileStream.Create(IncludeTrailingPathDelimiter(LRoot) +
+    'pins' + DirectorySeparator + 'broken.pin', fmCreate);
+  LStream.Free;
+  Check(not TArgoWriter.RemoveRevision(LRoot, 'lease-blocked', LError) and
+    (Pos('pin', LowerCase(LError)) > 0),
+    'Corrupt pin record did not fail closed');
+end;
+
 var
   LRuntime: String;
   LObjectPath: String;
@@ -494,6 +789,11 @@ var
   LLines: TStringList;
 
 begin
+  if (ParamCount = 5) and (ParamStr(1) = '--remote-read') then
+  begin
+    RunRemoteReadChild;
+    Halt(0);
+  end;
   if ParamCount <> 2 then
   begin
     raise EArgumentException.Create('Usage: muse.remote <runtime-dir> <argo-peer>');
@@ -523,7 +823,18 @@ begin
   CheckConfiguration;
   CheckPeer(LPeerPath, LRuntime, LAllowlist, LTokenFile, LBytes, LDigest);
   CheckFailures(LPeerPath, LRuntime, LAllowlist, LTokenFile, LBytes, LDigest);
+  CheckFault(LPeerPath, LRuntime, LAllowlist, LTokenFile, LBytes,
+    LDigest, 'bad-request', ArgoRemoteMaximumObjectBytes, arsProtocolError);
+  CheckFault(LPeerPath, LRuntime, LAllowlist, LTokenFile, LBytes,
+    LDigest, 'truncated', ArgoRemoteMaximumObjectBytes, arsDamaged);
+  CheckFault(LPeerPath, LRuntime, LAllowlist, LTokenFile, LBytes,
+    LDigest, 'corrupt-body', ArgoRemoteMaximumObjectBytes, arsDamaged);
+  CheckFault(LPeerPath, LRuntime, LAllowlist, LTokenFile, LBytes,
+    LDigest, '', 1, arsDamaged);
+  CheckMidRetryCancellation(LPeerPath, LRuntime, LTokenFile, LBytes, LDigest);
   CheckStoreIntegration(LPeerPath, LRuntime, LTokenFile);
+  CheckLifecycleOverlap(LPeerPath, LRuntime, LTokenFile);
+  CheckStorageLeaseAndCorruptPins(LRuntime);
   WriteLn('remote-bytes=', Length(LBytes), ' sha256=', LDigest);
   WriteLn('remote-parity=output+decision-graph');
   WriteLn('PASS Muse remote Argo');

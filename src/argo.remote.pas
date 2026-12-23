@@ -12,10 +12,7 @@ unit argo.remote;
 interface
 
 uses
-  Classes,
-  SysUtils,
-  httpdefs,
-  fphttpserver;
+  SysUtils;
 
 const
   ArgoRemoteProtocolVersion = 1;
@@ -28,6 +25,7 @@ const
   ArgoHeaderKind = 'X-Argo-Kind';
   ArgoHeaderSize = 'X-Argo-Size';
   ArgoHeaderDigest = 'X-Argo-SHA256';
+  ArgoHeaderPin = 'X-Argo-Pin';
 
 type
   TArgoRemoteStatus = (arsAvailable, arsCancelled, arsUnauthorized,
@@ -54,12 +52,6 @@ type
     function IsCancelled: Boolean;
   end;
 
-  IArgoPeerSource = interface
-    ['{E1757D49-D9D1-4AE4-8D88-E3F181D451F9}']
-    function ReadAuthorizedObject(const ARevisionID, AObjectID,
-      AKind: String; out ABytes: TBytes; out ADigest, AError: String): Boolean;
-  end;
-
   TArgoRemoteClient = class
   private
     FBaseURL: String;
@@ -70,11 +62,18 @@ type
     FMaximumObjectBytes: Integer;
     FTransportAssurance: TArgoTransportAssurance;
     procedure ValidateConfiguration;
+    function ManagementRequest(const AMethod, APath, AHeader,
+      AValue: String; out AResponseHeader, AError: String): Integer;
   public
     constructor Create(const ABaseURL, ABearerToken: String);
     function FetchObject(const ARevisionID, AObjectID, AKind: String;
       const AExpectedSize: Int64; const AExpectedDigest: String;
       const ACancellation: IArgoCancellation = nil): TArgoRemoteResult;
+    function AcquireRevisionPin(const ARevisionID: String;
+      out APinToken, AError: String): TArgoRemoteStatus;
+    function ReleaseRevisionPin(const APinToken: String;
+      out AError: String): TArgoRemoteStatus;
+    function ReloadPeer(out AError: String): TArgoRemoteStatus;
     property ConnectTimeout: Integer read FConnectTimeout write FConnectTimeout;
     property IOTimeout: Integer read FIOTimeout write FIOTimeout;
     property MaximumAttempts: Integer read FMaximumAttempts write FMaximumAttempts;
@@ -83,32 +82,17 @@ type
       read FTransportAssurance write FTransportAssurance;
   end;
 
-  TArgoPeerHandler = class
-  private
-    FBearerToken: String;
-    FSource: IArgoPeerSource;
-    FMaximumObjectBytes: Integer;
-    FDelayMilliseconds: Integer;
-    function Authorized(const AAuthorization: String): Boolean;
-    procedure SetError(const AResponse: TResponse; const ACode: Integer;
-      const AMessage: String);
-  public
-    constructor Create(const ABearerToken: String; const ASource: IArgoPeerSource);
-    procedure HandleRequest(Sender: TObject; var ARequest: TFPHTTPConnectionRequest;
-      var AResponse: TFPHTTPConnectionResponse);
-    property DelayMilliseconds: Integer read FDelayMilliseconds write FDelayMilliseconds;
-    property MaximumObjectBytes: Integer read FMaximumObjectBytes write FMaximumObjectBytes;
-  end;
-
 function ArgoSha256(const ABytes: TBytes): String;
 function ArgoRemoteStatusText(const AStatus: TArgoRemoteStatus): String;
 
 implementation
 
 uses
+  Classes,
   fphttpclient,
-  opensslsockets,
-  argo.hash;
+  ssockets,
+  argo.hash,
+  argo.identifiers;
 
 function ArgoSha256(const ABytes: TBytes): String;
 begin
@@ -142,14 +126,16 @@ end;
 
 type
   TBoundedResponse = class(TMemoryStream)
+  private
+    FLimit: Integer;
   public
-    Limit: Integer;
     function Write(const ABuffer; ACount: Integer): Integer; override;
+    property Limit: Integer read FLimit write FLimit;
   end;
 
 function TBoundedResponse.Write(const ABuffer; ACount: Integer): Integer;
 begin
-  if (ACount < 0) or (ACount > Limit - Position) then
+  if (ACount < 0) or (ACount > FLimit - Position) then
   begin
     raise EWriteError.Create('Remote response exceeded the allowed object size');
   end;
@@ -169,22 +155,28 @@ begin
     (LPortText = IntToStr(LPort));
 end;
 
-function IsSafeIdentifier(const AValue: String): Boolean;
+function IsDigestHex(const AValue: String): Boolean;
 var
-  LIndex: Integer;
+  LCharacter: Char;
 begin
-  if (AValue = '') or (Length(AValue) > 128) then
+  if Length(AValue) <> 64 then
   begin
     Exit(False);
   end;
-  for LIndex := 1 to Length(AValue) do
+  for LCharacter in AValue do
   begin
-    if not (AValue[LIndex] in ['a'..'z', 'A'..'Z', '0'..'9', '-', '_', '.']) then
+    if not (LCharacter in ['0'..'9', 'a'..'f']) then
     begin
       Exit(False);
     end;
   end;
   Result := True;
+end;
+
+function IsObjectKind(const AValue: String): Boolean;
+begin
+  Result := (AValue = 'manifest') or (AValue = 'index') or
+    (AValue = 'island');
 end;
 
 constructor TArgoRemoteClient.Create(const ABaseURL, ABearerToken: String);
@@ -234,6 +226,113 @@ begin
   end;
 end;
 
+function TArgoRemoteClient.ManagementRequest(const AMethod, APath, AHeader,
+  AValue: String; out AResponseHeader, AError: String): Integer;
+var
+  LClient: TFPHTTPClient;
+  LResponse: TMemoryStream;
+begin
+  Result := 0;
+  AResponseHeader := '';
+  AError := '';
+  ValidateConfiguration;
+  LClient := TFPHTTPClient.Create(nil);
+  LResponse := TMemoryStream.Create;
+  try
+    LClient.ConnectTimeout := FConnectTimeout;
+    LClient.IOTimeout := FIOTimeout;
+    LClient.AllowRedirect := False;
+    LClient.AddHeader('Authorization', 'Bearer ' + FBearerToken);
+    LClient.AddHeader(ArgoHeaderProtocol,
+      IntToStr(ArgoRemoteProtocolVersion));
+    if AHeader <> '' then
+    begin
+      LClient.AddHeader(AHeader, AValue);
+    end;
+    try
+      LClient.HTTPMethod(AMethod, FBaseURL + APath, LResponse,
+        [201, 204, 400, 401, 403, 404, 422, 501, 503]);
+      Result := LClient.ResponseStatusCode;
+      AResponseHeader := TFPHTTPClient.GetHeader(LClient.ResponseHeaders,
+        ArgoHeaderPin);
+      if not (Result in [201, 204]) then
+      begin
+        AError := Format('peer request failed with HTTP %d', [Result]);
+      end;
+    except
+      on LException: Exception do
+      begin
+        AError := LException.Message;
+      end;
+    end;
+  finally
+    LResponse.Free;
+    LClient.Free;
+  end;
+end;
+
+function StatusForManagementCode(const ACode: Integer): TArgoRemoteStatus;
+begin
+  case ACode of
+    201, 204:
+      Result := arsAvailable;
+    400:
+      Result := arsProtocolError;
+    401, 403:
+      Result := arsUnauthorized;
+    404:
+      Result := arsNotFound;
+    422:
+      Result := arsDamaged;
+  else
+    Result := arsUnavailable;
+  end;
+end;
+
+function TArgoRemoteClient.AcquireRevisionPin(const ARevisionID: String;
+  out APinToken, AError: String): TArgoRemoteStatus;
+var
+  LCode: Integer;
+begin
+  if not IsArgoIdentifier(ARevisionID) then
+  begin
+    raise EArgumentException.Create('Argo revision identifier is invalid');
+  end;
+  LCode := ManagementRequest('POST', '/v1/pin', ArgoHeaderRevision,
+    ARevisionID, APinToken, AError);
+  Result := StatusForManagementCode(LCode);
+  if (Result = arsAvailable) and not IsArgoIdentifier(APinToken) then
+  begin
+    Result := arsProtocolError;
+    AError := 'peer returned an invalid revision pin';
+    APinToken := '';
+  end;
+end;
+
+function TArgoRemoteClient.ReleaseRevisionPin(const APinToken: String;
+  out AError: String): TArgoRemoteStatus;
+var
+  LCode: Integer;
+  LIgnored: String;
+begin
+  if not IsArgoIdentifier(APinToken) then
+  begin
+    raise EArgumentException.Create('Argo revision pin is invalid');
+  end;
+  LCode := ManagementRequest('DELETE', '/v1/pin', ArgoHeaderPin,
+    APinToken, LIgnored, AError);
+  Result := StatusForManagementCode(LCode);
+end;
+
+function TArgoRemoteClient.ReloadPeer(out AError: String): TArgoRemoteStatus;
+var
+  LCode: Integer;
+  LIgnored: String;
+begin
+  LCode := ManagementRequest('POST', '/v1/reload', '', '', LIgnored, AError);
+  Result := StatusForManagementCode(LCode);
+end;
+
 function MemoryStreamBytes(const AStream: TMemoryStream): TBytes;
 begin
   Result := nil;
@@ -260,14 +359,13 @@ var
   LDigest: String;
   LProtocol: String;
   LRetryable: Boolean;
-  LAttemptStart: QWord;
 begin
   Result := Default(TArgoRemoteResult);
   Result.Status := arsUnavailable;
   LStart := GetTickCount64;
   ValidateConfiguration;
-  if not IsSafeIdentifier(ARevisionID) or not IsSafeIdentifier(AObjectID) or
-      not IsSafeIdentifier(AKind) then
+  if not IsArgoIdentifier(ARevisionID) or not IsArgoIdentifier(AObjectID) or
+      not IsObjectKind(AKind) then
   begin
     raise EArgumentException.Create('Argo remote identifier is invalid');
   end;
@@ -275,7 +373,7 @@ begin
   begin
     raise EArgumentException.Create('Argo remote expected size is invalid');
   end;
-  if Length(AExpectedDigest) <> 64 then
+  if not IsDigestHex(LowerCase(AExpectedDigest)) then
   begin
     raise EArgumentException.Create('Argo remote expected SHA-256 is invalid');
   end;
@@ -283,6 +381,8 @@ begin
   for LAttempt := 1 to FMaximumAttempts do
   begin
     Result.Metrics.Attempts := LAttempt;
+    Result.Bytes := nil;
+    Result.Error := '';
     if Assigned(ACancellation) and ACancellation.IsCancelled then
     begin
       Result.Status := arsCancelled;
@@ -291,8 +391,11 @@ begin
     end;
     LClient := TFPHTTPClient.Create(nil);
     LStream := TBoundedResponse.Create;
-    LStream.Limit := FMaximumObjectBytes;
-    LAttemptStart := GetTickCount64;
+    LStream.Limit := Integer(AExpectedSize);
+    if LStream.Limit < 4096 then
+    begin
+      LStream.Limit := 4096;
+    end;
     try
       LClient.ConnectTimeout := FConnectTimeout;
       LClient.IOTimeout := FIOTimeout;
@@ -305,20 +408,37 @@ begin
       LRetryable := False;
       try
         LClient.HTTPMethod('GET', FBaseURL + '/v1/artifact', LStream,
-          [200, 401, 403, 404, 409, 413, 503]);
-        Inc(Result.Metrics.NetworkBytes, LStream.Size);
+          [200, 400, 401, 403, 404, 409, 413, 503]);
         case LClient.ResponseStatusCode of
+          400:
+            begin
+              Result.Status := arsProtocolError;
+              Result.Error := 'peer rejected the request protocol';
+            end;
           401, 403:
-            Result.Status := arsUnauthorized;
+            begin
+              Result.Status := arsUnauthorized;
+              Result.Error := 'peer rejected authorization';
+            end;
           404:
-            Result.Status := arsNotFound;
+            begin
+              Result.Status := arsNotFound;
+              Result.Error := 'peer does not serve the requested object';
+            end;
           409:
-            Result.Status := arsWrongRevision;
+            begin
+              Result.Status := arsWrongRevision;
+              Result.Error := 'peer rejected the pinned revision';
+            end;
           413:
-            Result.Status := arsProtocolError;
+            begin
+              Result.Status := arsDamaged;
+              Result.Error := 'peer object exceeds its configured bound';
+            end;
           503:
             begin
               Result.Status := arsUnavailable;
+              Result.Error := 'peer cannot currently read the requested object';
               LRetryable := True;
             end;
           200:
@@ -335,12 +455,16 @@ begin
                   (TFPHTTPClient.GetHeader(LClient.ResponseHeaders,
                     ArgoHeaderObject) <> AObjectID) or
                   (TFPHTTPClient.GetHeader(LClient.ResponseHeaders,
-                    ArgoHeaderKind) <> AKind) or
-                  (LSize <> AExpectedSize) or (LStream.Size <> AExpectedSize) or
-                  (LStream.Size > FMaximumObjectBytes) then
+                    ArgoHeaderKind) <> AKind) then
               begin
                 Result.Status := arsProtocolError;
-                Result.Error := 'response metadata does not match trusted manifest';
+                Result.Error := 'response identity does not match the request';
+              end
+              else if (LSize <> AExpectedSize) or
+                  (LStream.Size <> AExpectedSize) then
+              begin
+                Result.Status := arsDamaged;
+                Result.Error := 'response length does not match the trusted manifest';
               end
               else
               begin
@@ -364,13 +488,28 @@ begin
       except
         on LException: EWriteError do
         begin
-          Result.Status := arsProtocolError;
+          Result.Status := arsDamaged;
           Result.Error := LException.Message;
+        end;
+        on LException: ESocketError do
+        begin
+          if (LException.Code in [seConnectTimeOut, seIOTimeOut]) or
+              (Pos('reading data from socket',
+                LowerCase(LException.Message)) > 0) then
+          begin
+            Result.Status := arsTimeout;
+          end
+          else
+          begin
+            Result.Status := arsUnavailable;
+          end;
+          Result.Error := LException.Message;
+          LRetryable := True;
         end;
         on LException: Exception do
         begin
-          if (Pos('timed out', LowerCase(LException.Message)) > 0) or
-              (GetTickCount64 - LAttemptStart >= QWord(FIOTimeout)) then
+          if Pos('reading data from socket',
+              LowerCase(LException.Message)) > 0 then
           begin
             Result.Status := arsTimeout;
           end
@@ -388,145 +527,12 @@ begin
         Break;
       end;
     finally
+      Inc(Result.Metrics.NetworkBytes, LStream.Size);
       LStream.Free;
       LClient.Free;
     end;
   end;
   Result.Metrics.ElapsedMilliseconds := GetTickCount64 - LStart;
-end;
-
-function TArgoPeerHandler.Authorized(const AAuthorization: String): Boolean;
-var
-  LExpected: String;
-  LDifference: Byte;
-  LIndex: Integer;
-begin
-  LExpected := 'Bearer ' + FBearerToken;
-  if Length(AAuthorization) <> Length(LExpected) then
-  begin
-    Exit(False);
-  end;
-  LDifference := 0;
-  for LIndex := 1 to Length(LExpected) do
-  begin
-    LDifference := LDifference or
-      (Ord(AAuthorization[LIndex]) xor Ord(LExpected[LIndex]));
-  end;
-  Result := LDifference = 0;
-end;
-
-procedure TArgoPeerHandler.SetError(const AResponse: TResponse;
-  const ACode: Integer; const AMessage: String);
-begin
-  AResponse.Code := ACode;
-  AResponse.ContentType := 'text/plain; charset=utf-8';
-  AResponse.Content := AMessage;
-  AResponse.CacheControl := 'no-store';
-end;
-
-constructor TArgoPeerHandler.Create(const ABearerToken: String;
-  const ASource: IArgoPeerSource);
-begin
-  inherited Create;
-  if ABearerToken = '' then
-  begin
-    raise EArgumentException.Create('Argo peer bearer token is empty');
-  end;
-  if not Assigned(ASource) then
-  begin
-    raise EArgumentNilException.Create('Argo peer source is missing');
-  end;
-  FBearerToken := ABearerToken;
-  FSource := ASource;
-  FMaximumObjectBytes := ArgoRemoteMaximumObjectBytes;
-  FDelayMilliseconds := 0;
-end;
-
-procedure TArgoPeerHandler.HandleRequest(Sender: TObject;
-  var ARequest: TFPHTTPConnectionRequest;
-  var AResponse: TFPHTTPConnectionResponse);
-var
-  LBytes: TBytes;
-  LDigest: String;
-  LError: String;
-  LStream: TMemoryStream;
-  LRevision: String;
-  LObjectID: String;
-  LKind: String;
-begin
-  AResponse.CacheControl := 'no-store';
-  if (ARequest.Method <> 'GET') or (ARequest.PathInfo <> '/v1/artifact') then
-  begin
-    SetError(AResponse, 404, 'unknown endpoint');
-    Exit;
-  end;
-  if not Authorized(ARequest.Authorization) then
-  begin
-    SetError(AResponse, 401, 'unauthorized peer');
-    Exit;
-  end;
-  if ARequest.GetCustomHeader(ArgoHeaderProtocol) <>
-      IntToStr(ArgoRemoteProtocolVersion) then
-  begin
-    SetError(AResponse, 400, 'unsupported protocol');
-    Exit;
-  end;
-  LRevision := ARequest.GetCustomHeader(ArgoHeaderRevision);
-  LObjectID := ARequest.GetCustomHeader(ArgoHeaderObject);
-  LKind := ARequest.GetCustomHeader(ArgoHeaderKind);
-  if not IsSafeIdentifier(LRevision) or not IsSafeIdentifier(LObjectID) or
-      not IsSafeIdentifier(LKind) then
-  begin
-    SetError(AResponse, 400, 'invalid object identity');
-    Exit;
-  end;
-  if FDelayMilliseconds > 0 then
-  begin
-    Sleep(FDelayMilliseconds);
-  end;
-  if not FSource.ReadAuthorizedObject(LRevision, LObjectID, LKind,
-      LBytes, LDigest, LError) then
-  begin
-    if LError = 'wrong_revision' then
-    begin
-      SetError(AResponse, 409, LError);
-    end
-    else if LError = 'unavailable' then
-    begin
-      SetError(AResponse, 503, LError);
-    end
-    else
-    begin
-      SetError(AResponse, 404, 'object unavailable');
-    end;
-    Exit;
-  end;
-  if Length(LBytes) > FMaximumObjectBytes then
-  begin
-    SetError(AResponse, 413, 'object exceeds peer limit');
-    Exit;
-  end;
-  if LowerCase(LDigest) <> ArgoSha256(LBytes) then
-  begin
-    SetError(AResponse, 503, 'peer object failed local verification');
-    Exit;
-  end;
-  LStream := TMemoryStream.Create;
-  if Length(LBytes) > 0 then
-  begin
-    LStream.WriteBuffer(LBytes[0], Length(LBytes));
-  end;
-  LStream.Position := 0;
-  AResponse.Code := 200;
-  AResponse.ContentType := 'application/octet-stream';
-  AResponse.SetCustomHeader(ArgoHeaderProtocol, IntToStr(ArgoRemoteProtocolVersion));
-  AResponse.SetCustomHeader(ArgoHeaderRevision, LRevision);
-  AResponse.SetCustomHeader(ArgoHeaderObject, LObjectID);
-  AResponse.SetCustomHeader(ArgoHeaderKind, LKind);
-  AResponse.SetCustomHeader(ArgoHeaderSize, IntToStr(Length(LBytes)));
-  AResponse.SetCustomHeader(ArgoHeaderDigest, LowerCase(LDigest));
-  AResponse.ContentStream := LStream;
-  AResponse.FreeContentStream := True;
 end;
 
 end.

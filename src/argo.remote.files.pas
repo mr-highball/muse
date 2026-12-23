@@ -14,23 +14,63 @@ interface
 uses
   Classes,
   SysUtils,
-  argo.remote;
+  muse.model,
+  argo.remote.server;
 
 type
-  TArgoFilePeerSource = class(TInterfacedObject, IArgoPeerSource)
+  TArgoFilePeerSource = class(TInterfacedObject, IArgoPeerSource,
+    IArgoPeerReloadable, IArgoPeerRevisionPins)
   private
     FRoot: String;
+    FAllowlistPath: String;
     FEntries: TStringList;
+    FLock: TRTLCriticalSection;
     function EntryKey(const ARevisionID, AObjectID, AKind: String): String;
     function ResolvePath(const ARelativePath: String): String;
+    function LoadEntries(out AEntries: TStringList; out AError: String): Boolean;
   public
     constructor Create(const ARoot, AAllowlistPath: String);
     destructor Destroy; override;
     function ReadAuthorizedObject(const ARevisionID, AObjectID,
       AKind: String; out ABytes: TBytes; out ADigest, AError: String): Boolean;
+    function Reload(out AError: String): Boolean;
+    function AcquireRevisionPin(const ARevisionID: String;
+      out APinToken, AError: String): TReadStatus;
+    function ReleaseRevisionPin(const APinToken: String;
+      out AError: String): Boolean;
   end;
 
 implementation
+
+uses
+  argo.hash,
+  argo.identifiers,
+  argo.remote,
+  argo.store;
+
+function IsObjectKind(const AValue: String): Boolean;
+begin
+  Result := (AValue = 'manifest') or (AValue = 'index') or
+    (AValue = 'island');
+end;
+
+function IsDigest(const AValue: String): Boolean;
+var
+  LCharacter: Char;
+begin
+  if Length(AValue) <> 64 then
+  begin
+    Exit(False);
+  end;
+  for LCharacter in AValue do
+  begin
+    if not (LCharacter in ['0'..'9', 'a'..'f']) then
+    begin
+      Exit(False);
+    end;
+  end;
+  Result := True;
+end;
 
 function TArgoFilePeerSource.EntryKey(const ARevisionID, AObjectID,
   AKind: String): String;
@@ -63,13 +103,16 @@ var
   LIndex: Integer;
   LKey: String;
   LValue: String;
+  LSize: Int64;
 begin
   inherited Create;
   FRoot := ExpandFileName(ARoot);
+  FAllowlistPath := ExpandFileName(AAllowlistPath);
   if not DirectoryExists(FRoot) then
   begin
     raise EArgumentException.Create('Argo peer root does not exist');
   end;
+  InitCriticalSection(FLock);
   FEntries := TStringList.Create;
   FEntries.NameValueSeparator := '=';
   FEntries.Sorted := True;
@@ -77,7 +120,7 @@ begin
   LInput := TStringList.Create;
   LFields := TStringList.Create;
   try
-    LInput.LoadFromFile(AAllowlistPath);
+    LInput.LoadFromFile(FAllowlistPath);
     LFields.StrictDelimiter := True;
     LFields.Delimiter := '|';
     for LIndex := 0 to LInput.Count - 1 do
@@ -92,9 +135,23 @@ begin
       begin
         raise EArgumentException.CreateFmt('Invalid Argo allowlist line %d', [LIndex + 1]);
       end;
+      if not IsArgoIdentifier(LFields[0]) or
+          not IsArgoIdentifier(LFields[1]) or
+          not IsObjectKind(LFields[2]) then
+      begin
+        raise EArgumentException.CreateFmt(
+          'Invalid Argo allowlist identity on line %d', [LIndex + 1]);
+      end;
       LKey := EntryKey(LFields[0], LFields[1], LFields[2]);
       LValue := LFields[3] + '|' + LFields[4] + '|' + LowerCase(LFields[5]);
       ResolvePath(LFields[3]);
+      if not TryStrToInt64(LFields[4], LSize) or (LSize < 0) or
+          (LSize > ArgoRemoteMaximumObjectBytes) or
+          not IsDigest(LFields[5]) then
+      begin
+        raise EArgumentException.CreateFmt(
+          'Invalid Argo allowlist metadata on line %d', [LIndex + 1]);
+      end;
       FEntries.Add(LKey + '=' + LValue);
     end;
   finally
@@ -106,6 +163,7 @@ end;
 destructor TArgoFilePeerSource.Destroy;
 begin
   FEntries.Free;
+  DoneCriticalSection(FLock);
   inherited Destroy;
 end;
 
@@ -114,7 +172,6 @@ function TArgoFilePeerSource.ReadAuthorizedObject(const ARevisionID,
   AError: String): Boolean;
 var
   LIndex: Integer;
-  LCandidate: Integer;
   LFields: TStringList;
   LStream: TFileStream;
   LPath: String;
@@ -123,25 +180,32 @@ begin
   ABytes := nil;
   ADigest := '';
   AError := '';
-  LIndex := FEntries.IndexOfName(EntryKey(ARevisionID, AObjectID, AKind));
+  if not IsArgoIdentifier(ARevisionID) or
+      not IsArgoIdentifier(AObjectID) then
+  begin
+    AError := 'not_found';
+    Exit(False);
+  end;
+  EnterCriticalSection(FLock);
+  try
+    LIndex := FEntries.IndexOfName(EntryKey(ARevisionID, AObjectID, AKind));
+    if LIndex >= 0 then
+    begin
+      LPath := FEntries.ValueFromIndex[LIndex];
+    end;
+  finally
+    LeaveCriticalSection(FLock);
+  end;
   if LIndex < 0 then
   begin
     AError := 'not_found';
-    for LCandidate := 0 to FEntries.Count - 1 do
-    begin
-      if FEntries.Names[LCandidate].EndsWith('|' + AKind + '|' + AObjectID) then
-      begin
-        AError := 'wrong_revision';
-        Break;
-      end;
-    end;
     Exit(False);
   end;
   LFields := TStringList.Create;
   try
     LFields.StrictDelimiter := True;
     LFields.Delimiter := '|';
-    LFields.DelimitedText := FEntries.ValueFromIndex[LIndex];
+    LFields.DelimitedText := LPath;
     if LFields.Count <> 3 then
     begin
       AError := 'unavailable';
@@ -182,6 +246,62 @@ begin
   finally
     LFields.Free;
   end;
+end;
+
+function TArgoFilePeerSource.LoadEntries(out AEntries: TStringList;
+  out AError: String): Boolean;
+var
+  LSource: TArgoFilePeerSource;
+begin
+  AEntries := nil;
+  AError := '';
+  LSource := nil;
+  try
+    LSource := TArgoFilePeerSource.Create(FRoot, FAllowlistPath);
+    AEntries := LSource.FEntries;
+    LSource.FEntries := nil;
+    Result := True;
+  except
+    on LException: Exception do
+    begin
+      AError := LException.Message;
+      Result := False;
+    end;
+  end;
+  LSource.Free;
+end;
+
+function TArgoFilePeerSource.Reload(out AError: String): Boolean;
+var
+  LNewEntries: TStringList;
+  LOldEntries: TStringList;
+begin
+  Result := LoadEntries(LNewEntries, AError);
+  if not Result then
+  begin
+    Exit;
+  end;
+  EnterCriticalSection(FLock);
+  try
+    LOldEntries := FEntries;
+    FEntries := LNewEntries;
+  finally
+    LeaveCriticalSection(FLock);
+  end;
+  LOldEntries.Free;
+end;
+
+function TArgoFilePeerSource.AcquireRevisionPin(const ARevisionID: String;
+  out APinToken, AError: String): TReadStatus;
+begin
+  Result := TArgoWriter.AcquireRevisionPin(FRoot, ARevisionID,
+    APinToken, AError);
+end;
+
+function TArgoFilePeerSource.ReleaseRevisionPin(const APinToken: String;
+  out AError: String): Boolean;
+begin
+  Result := TArgoWriter.ReleaseRevisionPin(FRoot, APinToken, AError);
 end;
 
 end.

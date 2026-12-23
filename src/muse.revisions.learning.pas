@@ -12,118 +12,216 @@ unit muse.revisions.learning;
 interface
 
 uses
-  SysUtils,
   muse.learning,
   muse.model,
   muse.revisions;
 
 type
-  TCachedLearningResult = record
-    ContentId: String;
-    Bytes: TBytes;
-    Result: TLearningResult;
-  end;
-
   TLearningRevisionBuilder = class(TRevisionBuilder)
   private
     FLimits: TLearningLimits;
-    FCache: array of TCachedLearningResult;
-    function FindCached(const AContentId: String; const ABytes: TBytes): Integer;
+    FCacheIds: array of String;
+    FCacheResult: TLearningResult;
+    FCacheValid: Boolean;
+    function CachedPrefix(const ASources: TRevisionSources): Integer;
+    procedure Remember(const ASources: TRevisionSources;
+      const AResult: TLearningResult);
   public
     constructor Create(const ALimits: TLearningLimits);
-    function Build(const ASources: TRevisionSources; out AIslands: TMuseIslands;
+    function Fingerprint: String; override;
+    function Build(const ASources: TRevisionSources; const AMode: TStageMode;
+      const AControl: IRevisionBuildControl; out AIslands: TMuseIslands;
       out AStats: TRevisionBuildStats; out AError: String): Boolean; override;
   end;
 
 implementation
 
 uses
-  Classes;
+  Classes,
+  SysUtils;
+
+const
+  MaximumCachedSelectionBytes = 8 * 1024 * 1024;
 
 constructor TLearningRevisionBuilder.Create(const ALimits: TLearningLimits);
 begin
   inherited Create;
-  FLimits := ALimits;
+  FLimits := EffectiveLearningLimits(ALimits);
 end;
 
-function TLearningRevisionBuilder.FindCached(const AContentId: String;
-  const ABytes: TBytes): Integer;
+function TLearningRevisionBuilder.Fingerprint: String;
 begin
-  for Result := 0 to High(FCache) do
+  Result := LearningVersion + ':span=' + IntToStr(FLimits.MaxSpan) +
+    ':distance=' + IntToStr(FLimits.MaxDistance) + ':evidence=' +
+    IntToStr(FLimits.MaxEvidence) + ':links=' + IntToStr(FLimits.MaxLinks) +
+    ':provenance=' + IntToStr(FLimits.MaxProvenance);
+end;
+
+function TLearningRevisionBuilder.CachedPrefix(
+  const ASources: TRevisionSources): Integer;
+var
+  LIndex: Integer;
+begin
+  if not FCacheValid or (Length(FCacheIds) > Length(ASources)) then
   begin
-    if (FCache[Result].ContentId = AContentId) and
-      (Length(FCache[Result].Bytes) = Length(ABytes)) and
-      ((Length(ABytes) = 0) or
-      CompareMem(@FCache[Result].Bytes[0], @ABytes[0], Length(ABytes))) then
+    Exit(0);
+  end;
+  for LIndex := 0 to High(FCacheIds) do
+  begin
+    if FCacheIds[LIndex] <> ASources[LIndex].ContentId then
+    begin
+      Exit(0);
+    end;
+  end;
+  Result := Length(FCacheIds);
+end;
+
+procedure TLearningRevisionBuilder.Remember(const ASources: TRevisionSources;
+  const AResult: TLearningResult);
+var
+  LBytes: Int64;
+  LIndex: Integer;
+begin
+  FCacheValid := False;
+  FCacheIds := nil;
+  if (AResult.PrunedEvidence <> 0) or (AResult.PrunedLinks <> 0) then
+  begin
+    Exit;
+  end;
+  LBytes := 0;
+  for LIndex := 0 to High(ASources) do
+  begin
+    Inc(LBytes, Length(ASources[LIndex].Bytes));
+    if LBytes > MaximumCachedSelectionBytes then
     begin
       Exit;
     end;
   end;
-  Result := -1;
+  SetLength(FCacheIds, Length(ASources));
+  for LIndex := 0 to High(ASources) do
+  begin
+    FCacheIds[LIndex] := ASources[LIndex].ContentId;
+  end;
+  FCacheResult := AResult;
+  FCacheValid := True;
 end;
 
 function TLearningRevisionBuilder.Build(const ASources: TRevisionSources;
+  const AMode: TStageMode; const AControl: IRevisionBuildControl;
   out AIslands: TMuseIslands; out AStats: TRevisionBuildStats;
   out AError: String): Boolean;
 var
-  LLearningSources: array[0..0] of TLearningSource;
-  LStream: TMemoryStream;
   LParts: array of TLearningResult;
+  LPrefix: Integer;
   LResult: TLearningResult;
-  LCacheIndex: Integer;
-  LSourceIndex: Integer;
+  LReused: Integer;
   LIsland: TMuseIsland;
+
+  function LearnRange(const AFirst: Integer): TLearningResult;
+  var
+    LLearningSources: array of TLearningSource;
+    LStreams: array of TMemoryStream;
+    LIndex: Integer;
+    LSource: Integer;
+  begin
+    SetLength(LLearningSources, Length(ASources) - AFirst);
+    SetLength(LStreams, Length(LLearningSources));
+    try
+      for LIndex := 0 to High(LLearningSources) do
+      begin
+        if (AControl <> nil) and AControl.Cancelled then
+        begin
+          raise EAbort.Create('Learning cancelled while preparing sources');
+        end;
+        LSource := AFirst + LIndex;
+        LStreams[LIndex] := TMemoryStream.Create;
+        if Length(ASources[LSource].Bytes) > 0 then
+        begin
+          LStreams[LIndex].WriteBuffer(ASources[LSource].Bytes[0],
+            Length(ASources[LSource].Bytes));
+        end;
+        LStreams[LIndex].Position := 0;
+        LLearningSources[LIndex].ContentId := ASources[LSource].ContentId;
+        LLearningSources[LIndex].Stream := LStreams[LIndex];
+        LLearningSources[LIndex].Selected := True;
+        if AControl <> nil then
+        begin
+          AControl.Report('prepare', LSource + 1, Length(ASources));
+        end;
+      end;
+      Result := LearnIslands(LLearningSources, FLimits);
+    finally
+      for LIndex := 0 to High(LStreams) do
+      begin
+        LStreams[LIndex].Free;
+      end;
+    end;
+  end;
+
 begin
   AIslands := nil;
   AStats := Default(TRevisionBuildStats);
   AError := '';
-  SetLength(LParts, Length(ASources));
+  LReused := 0;
   try
-    for LSourceIndex := 0 to High(ASources) do
+    if AControl <> nil then
     begin
-      LCacheIndex := FindCached(ASources[LSourceIndex].ContentId,
-        ASources[LSourceIndex].Bytes);
-      if LCacheIndex >= 0 then
-      begin
-        LParts[LSourceIndex] := FCache[LCacheIndex].Result;
-        Inc(AStats.ReusedSourceCount);
-        Continue;
-      end;
-      LStream := TMemoryStream.Create;
-      try
-        if Length(ASources[LSourceIndex].Bytes) > 0 then
-        begin
-          LStream.WriteBuffer(ASources[LSourceIndex].Bytes[0],
-            Length(ASources[LSourceIndex].Bytes));
-        end;
-        LStream.Position := 0;
-        LLearningSources[0].ContentId := ASources[LSourceIndex].ContentId;
-        LLearningSources[0].Stream := LStream;
-        LLearningSources[0].Selected := True;
-        LParts[LSourceIndex] := LearnIslands(LLearningSources, FLimits);
-      finally
-        LStream.Free;
-      end;
-      LCacheIndex := Length(FCache);
-      SetLength(FCache, LCacheIndex + 1);
-      FCache[LCacheIndex].ContentId := ASources[LSourceIndex].ContentId;
-      SetLength(FCache[LCacheIndex].Bytes, Length(ASources[LSourceIndex].Bytes));
-      if Length(ASources[LSourceIndex].Bytes) > 0 then
-      begin
-        Move(ASources[LSourceIndex].Bytes[0], FCache[LCacheIndex].Bytes[0],
-          Length(ASources[LSourceIndex].Bytes));
-      end;
-      FCache[LCacheIndex].Result := LParts[LSourceIndex];
-      Inc(AStats.LearnedSourceCount);
+      AControl.Report('learn', 0, Length(ASources));
     end;
-    LResult := MergeLearningResults(LParts);
+    LPrefix := 0;
+    if AMode = smIncremental then
+    begin
+      LPrefix := CachedPrefix(ASources);
+    end;
+    if LPrefix > 0 then
+    begin
+      try
+        if LPrefix = Length(ASources) then
+        begin
+          LResult := FCacheResult;
+        end
+        else
+        begin
+          SetLength(LParts, 2);
+          LParts[0] := FCacheResult;
+          LParts[1] := LearnRange(LPrefix);
+          LResult := MergeLearningResults(LParts);
+        end;
+        LReused := LPrefix;
+      except
+        on EInvalidOperation do
+        begin
+          LResult := LearnRange(0);
+          LReused := 0;
+        end;
+      end;
+    end
+    else
+    begin
+      LResult := LearnRange(0);
+    end;
+    if (AControl <> nil) and AControl.Cancelled then
+    begin
+      AError := 'Learning cancelled after aggregation';
+      Exit(False);
+    end;
     AIslands := LResult.Islands;
     AStats.SourceCount := Length(ASources);
+    AStats.ReusedSourceCount := LReused;
+    AStats.LearnedSourceCount := Length(ASources) - LReused;
     AStats.ObservationCount := LResult.SelectedBytes;
     AStats.IslandCount := Length(AIslands);
+    AStats.PrunedEvidence := LResult.PrunedEvidence;
+    AStats.PrunedLinks := LResult.PrunedLinks;
+    AStats.DroppedProvenance := LResult.DroppedProvenance;
     for LIsland in AIslands do
     begin
       Inc(AStats.LinkCount, Length(LIsland.Links));
+    end;
+    Remember(ASources, LResult);
+    if AControl <> nil then
+    begin
+      AControl.Report('learn', Length(ASources), Length(ASources));
     end;
     Result := True;
   except

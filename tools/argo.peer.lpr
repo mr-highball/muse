@@ -10,10 +10,14 @@ program ArgoPeer;
 {$H+}
 
 uses
+  {$IFDEF UNIX}
+  cthreads,
+  {$ENDIF}
   Classes,
   SysUtils,
   fphttpserver,
   argo.remote,
+  argo.remote.server,
   argo.remote.files;
 
 function ArgumentValue(const AName: String): String;
@@ -25,6 +29,10 @@ begin
   begin
     if ParamStr(LIndex) = AName then
     begin
+      if ParamStr(LIndex + 1).StartsWith('--') then
+      begin
+        Exit('');
+      end;
       Exit(ParamStr(LIndex + 1));
     end;
   end;
@@ -45,8 +53,14 @@ var
   LTokenFile: String;
   LPortText: String;
   LDelayText: String;
+  LMaximumText: String;
+  LFaultText: String;
+  LAuditPath: String;
+  LSignalPath: String;
   LPort: Integer;
   LDelay: Integer;
+  LMaximum: Integer;
+  LFault: TArgoPeerFault;
   LTokenLines: TStringList;
   LSource: IArgoPeerSource;
   LHandler: TArgoPeerHandler;
@@ -58,19 +72,46 @@ begin
   LTokenFile := ArgumentValue('--token-file');
   LPortText := ArgumentValue('--port');
   LDelayText := ArgumentValue('--delay-ms');
+  LMaximumText := ArgumentValue('--max-object-bytes');
+  LFaultText := ArgumentValue('--fault');
+  LAuditPath := ArgumentValue('--audit-file');
+  LSignalPath := ArgumentValue('--request-signal');
   RequireValue('--root', LRoot);
   RequireValue('--allowlist', LAllowlist);
   RequireValue('--token-file', LTokenFile);
   RequireValue('--port', LPortText);
-  LPort := StrToInt(LPortText);
-  if (LPort < 1024) or (LPort > 65535) then
+  if not TryStrToInt(LPortText, LPort) or
+      (LPort < 1024) or (LPort > 65535) then
   begin
     raise EArgumentException.Create('Argo peer port must be between 1024 and 65535');
   end;
-  LDelay := StrToIntDef(LDelayText, 0);
+  if LDelayText = '' then
+  begin
+    LDelay := 0;
+  end
+  else if not TryStrToInt(LDelayText, LDelay) then
+  begin
+    raise EArgumentException.Create('Argo peer delay is invalid');
+  end;
   if (LDelay < 0) or (LDelay > 60000) then
   begin
     raise EArgumentException.Create('Argo peer delay is invalid');
+  end;
+  if LMaximumText = '' then
+  begin
+    LMaximum := ArgoRemoteMaximumObjectBytes;
+  end
+  else if not TryStrToInt(LMaximumText, LMaximum) then
+  begin
+    raise EArgumentException.Create('Argo peer object limit is invalid');
+  end;
+  if (LMaximum < 1) or (LMaximum > ArgoRemoteMaximumObjectBytes) then
+  begin
+    raise EArgumentException.Create('Argo peer object limit is invalid');
+  end;
+  if not ParseArgoPeerFault(LFaultText, LFault) then
+  begin
+    raise EArgumentException.Create('Argo peer fault mode is invalid');
   end;
   LTokenLines := TStringList.Create;
   try
@@ -90,6 +131,10 @@ begin
   LServer := TFPHTTPServer.Create(nil);
   try
     LHandler.DelayMilliseconds := LDelay;
+    LHandler.MaximumObjectBytes := LMaximum;
+    LHandler.Fault := LFault;
+    LHandler.AuditPath := LAuditPath;
+    LHandler.RequestSignalPath := LSignalPath;
     LServer.Address := '127.0.0.1';
     LServer.Port := LPort;
     LServer.Threaded := True;

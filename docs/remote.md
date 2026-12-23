@@ -29,7 +29,8 @@ revision, kind and artifact ID against its allowlist.
 
 ## Trusted object flow
 
-The local manifest supplies the expected object size and SHA-256 digest.
+The caller-supplied trust-anchor file supplies the manifest size and SHA-256;
+the validated manifest supplies those values for every other object.
 `TArgoRemoteClient.FetchObject` downloads the whole bounded object, compares
 the response metadata, recomputes SHA-256 with Free Pascal's maintained implementation
 and publishes bytes only after both checks pass. A failed, partial, oversized
@@ -49,6 +50,22 @@ Requests are pinned to one explicit revision. There is no default-revision
 request. Changing a model default while a read is in progress cannot redirect
 the request to another revision.
 
+Opening `TArgoStore` acquires a peer-side revision pin before reading the
+manifest and releases it when the reader is destroyed. Peer garbage collection
+therefore retains a revision during an active remote reader, including across
+a concurrent publication. Pin acquisition, release and collection use the
+same storage lifecycle lock.
+
+Pins deliberately fail closed. If a client disappears before `DELETE /v1/pin`,
+the peer restarts, or a release request cannot be confirmed, the durable pin is
+retained indefinitely and collection keeps the revision. Muse does not apply a
+time-to-live because an expired lease could delete objects beneath a slow but
+live reader. Operators may remove an abandoned file from the model's `pins/`
+directory only after independently confirming that no reader still owns that
+token. An unreadable or malformed pin record blocks collection and revision
+removal until repaired; it never causes an early unpin. New pins are flushed to
+a temporary file and atomically published while holding the storage lease.
+
 Cancellation is checked before each bounded attempt. A cancellation that
 arrives during a blocking socket operation takes effect after that operation's
 connect or I/O timeout. The client does not claim immediate socket preemption.
@@ -57,16 +74,26 @@ bounded by the configured connect and I/O timeouts across those attempts.
 
 ## Peer allowlist
 
-The peer reads a six-field UTF-8 file.
+The peer reads a six-field UTF-8 file into an exact-key index.
 
 ```text
 revision-v3|island-bridge|island|bridge.island|20|<sha256>
 ```
 
 The fields are revision ID, object ID, kind, root-relative path, exact size and
-SHA-256. Paths remain private to the peer. The peer rereads and hashes the file
-on every response, which catches damage after startup. The allowlist itself
-should be generated from a fully validated, immutable Argo revision.
+SHA-256. Paths remain private to the peer. Generate the allowlist and its
+manifest trust anchor only from a fully validated immutable revision:
+
+```powershell
+./build/m12/argo.export-peer.exe --root E:\models\argo `
+  --revision revision-v3 --allowlist E:\argo-peer\allowlist.txt `
+  --anchor E:\argo-peer\revision-v3.anchor
+```
+
+After atomically replacing the file, an authenticated `POST /v1/reload`
+validates a new index before swapping it into service. A failed reload leaves
+the prior index active. Missing objects always return the same not-found result;
+the peer does not reveal that an object exists under another revision.
 
 ## Build and loopback verification
 
@@ -76,6 +103,8 @@ Compile with the same checked options as the native build.
 New-Item -ItemType Directory -Force -Path build/m12 | Out-Null
 fpc -B -Mdelphi -Sa -Cr -Co -Ci -gl -Fusrc `
   -FUbuild/m12 -FEbuild/m12 tools/argo.peer.lpr
+fpc -B -Mdelphi -Sa -Cr -Co -Ci -gl -Fusrc `
+  -FUbuild/m12 -FEbuild/m12 tools/argo.export-peer.lpr
 fpc -B -Mdelphi -Sa -Cr -Co -Ci -gl -Fusrc -Fusrc/internal `
   -Fuvendor/wfc/src `
   -FUbuild/m12 -FEbuild/m12 tests/muse.remote.lpr
@@ -90,19 +119,32 @@ real `TArgoStore` over the remote transport, performs a two-island generation,
 compares output and decision graph with a local store and fully validates the
 remote revision.
 
-On the checked i386-win32 run the cold generation made six requests, received
-512 response bytes and recorded 15 ms. The immediate warm generation made no
-requests, received no bytes and recorded no additional remote time. The store
-reported 57 cache hits after full validation. These are diagnostic observations
-from one loopback run, not cross-machine performance claims.
+A checked loopback run made five cold object requests (540 bytes) and
+zero further requests for the warm generation. Tests compare the full reply
+graph and diagnostics. During a delayed v1 read the parent publishes v2 and
+collects. The peer pin keeps v1 available until release. Another collection
+then removes v1.
 
-The pinned-reader check models publication by changing a separate default
-revision pointer from v3 to v4 after the remote v3 reader is open. A second
-generation through that reader stays on v3 and is byte-and-graph identical.
-M11 owns the durable publication transaction itself.
+## Release procedure
 
-The loopback run proves process and protocol behavior. It does not establish
-the M12 real-machine latency or mTLS evidence. Run the same client through a
-configured mTLS tunnel to a peer on a second machine before making that claim.
-Record network bytes and elapsed time from the result separately from Muse
-generation time.
+1. Validate the staged revision, retain it on every serving host and export
+   versioned allowlists plus a manifest trust anchor. Include the prior
+   revision wherever it still has readers. Keep the anchor under authenticated
+   release control independent of the data endpoint.
+2. Replace the complete allowlist atomically on each peer and request
+   authenticated reload. Verify the pinned manifest and all required
+   artifacts from a client before the guarded default switch. On failure
+   retain the old release and restore its index on changed peers.
+3. Keep old objects while any reader, branch, job or rollback policy needs
+   them. Coordinate retirement across all hosts before changing allowlists
+   and collecting. The draft implements peer-local retention. A service
+   must coordinate this sequence across machines.
+4. Preserve the detailed remote status for an administrator via
+   `LastRemoteStatus`. Cancellation, timeout and authorization failure
+   reach ordinary callers as unavailability. Avoid exposing peer paths,
+   tokens or the existence of another account's resources.
+
+Physical deployment remains unverified. Before claiming readiness run this
+through a mutually authenticated tunnel on two hosts. Record certificate
+checks, output and graph parity, network bytes and elapsed time separately
+from generation time. Repeat a delayed read across publication and collection.
