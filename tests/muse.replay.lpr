@@ -266,6 +266,10 @@ begin
   LReceipt := RunLocalBaseline(Request(['AB'], 'A', 2));
   Check((LReceipt.Status = bsComplete) and (LReceipt.Output[0] = Ord('B')),
     'Order-2 sample cannot predict');
+  LReceipt := RunLocalBaseline(Request(['XXX'], 'z', 1));
+  Check((LReceipt.Status = bsComplete) and (LReceipt.Output[0] = Ord('X')) and
+    (LReceipt.MatchedObservationCount = 3) and (LReceipt.BackoffLength = 0),
+    'Order-1 model did not count all byte positions');
   LXCount := 0;
   for LIndex := 1 to 64 do
   begin

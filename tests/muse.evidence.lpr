@@ -535,6 +535,14 @@ begin
   LLimits := DefaultLearningLimits;
   LLimits.MaxSpan := 1;
   LLimits.MaxDistance := 4;
+  LAfter := LearnExamples(['AB', 'AB', 'AB', 'AB', 'AB', 'AB', 'AB',
+    'AC', 'AC', 'AC'], LLimits);
+  Check(FindIsland(LAfter.Islands, 'A', LA) and FindIsland(LAfter.Islands, 'B', LB)
+    and (LA = LB), 'Exact 7/10 attraction threshold was rounded away');
+  LAfter := LearnExamples(['AB', 'AB', 'AB', 'AB', 'AB', 'AB',
+    'AC', 'AC', 'AC', 'AC'], LLimits);
+  Check(FindIsland(LAfter.Islands, 'A', LA) and FindIsland(LAfter.Islands, 'B', LB)
+    and (LA <> LB), 'Below-threshold attraction forced a union');
   LBefore := LearnExamples(['AB', 'AB', 'CD', 'CD', 'EF', 'EF'], LLimits);
   Check(FindIsland(LBefore.Islands, 'A', LA) and FindIsland(LBefore.Islands, 'B', LB)
     and FindIsland(LBefore.Islands, 'C', LC) and FindIsland(LBefore.Islands, 'D', LD)

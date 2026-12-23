@@ -168,17 +168,32 @@ procedure TArgoPeerHandler.Audit(const ARequest: TFPHTTPConnectionRequest;
 var
   LLine: String;
   LStream: TFileStream;
+  LIndex: Integer;
+  LName: String;
+  LExtra: Boolean;
 begin
   if FAuditPath = '' then
   begin
     Exit;
+  end;
+  { Record only the presence of unexpected data, never its contents. }
+  LExtra := (ARequest.ContentLength > 0) or (ARequest.QueryString <> '');
+  for LIndex := 0 to ARequest.CustomHeaders.Count - 1 do
+  begin
+    LName := ARequest.CustomHeaders.Names[LIndex];
+    if not (SameText(LName, ArgoHeaderProtocol) or SameText(LName, ArgoHeaderRevision)
+      or SameText(LName, ArgoHeaderObject) or SameText(LName, ArgoHeaderKind)
+      or SameText(LName, ArgoHeaderPin)) then
+    begin
+      LExtra := True;
+    end;
   end;
   LLine := ARequest.Method + '|' + ARequest.PathInfo + '|' +
     ARequest.GetCustomHeader(ArgoHeaderProtocol) + '|' +
     ARequest.GetCustomHeader(ArgoHeaderRevision) + '|' +
     ARequest.GetCustomHeader(ArgoHeaderObject) + '|' +
     ARequest.GetCustomHeader(ArgoHeaderKind) + '|authorization=' +
-    BoolToStr(AAuthorizationPresent, True) + LineEnding;
+    BoolToStr(AAuthorizationPresent, True) + '|extra=' + IntToStr(Ord(LExtra)) + LineEnding;
   EnterCriticalSection(FAuditLock);
   try
     if FileExists(FAuditPath) then

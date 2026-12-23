@@ -159,7 +159,7 @@ end;
 function StartPeer(const APeerPath, ARoot, AAllowlist, ATokenFile: String;
   const APort, ADelay: Integer; const AFault: String = '';
   const AMaximum: Integer = ArgoRemoteMaximumObjectBytes;
-  const ASignal: String = ''): TProcess;
+  const ASignal: String = ''; const AAudit: String = ''): TProcess;
 begin
   Result := TProcess.Create(nil);
   Result.Executable := APeerPath;
@@ -175,6 +175,11 @@ begin
   Result.Parameters.Add(IntToStr(ADelay));
   Result.Parameters.Add('--max-object-bytes');
   Result.Parameters.Add(IntToStr(AMaximum));
+  if AAudit <> '' then
+  begin
+    Result.Parameters.Add('--audit-file');
+    Result.Parameters.Add(AAudit);
+  end;
   if AFault <> '' then
   begin
     Result.Parameters.Add('--fault');
@@ -467,7 +472,11 @@ end;
 procedure CheckStoreIntegration(const APeerPath, ARuntime, ATokenFile: String);
 const
   CStoreRevision = 'remote-store-v3';
+  CPrompt = 'private-prompt-A';
+  CHistory = 'private-previous';
 var
+  LAudit: TStringList;
+  LAuditPath: String;
   LAllowlist: String;
   LClient: TArgoRemoteClient;
   LError: String;
@@ -495,6 +504,7 @@ begin
   LRoot := IncludeTrailingPathDelimiter(ARuntime) + 'store-' +
     IntToStr(GetTickCount64);
   LAllowlist := LRoot + '-allowlist.txt';
+  LAuditPath := LRoot + '-audit.txt';
   SetLength(LIslands, 2);
   LIslands[0].Id := 1;
   SetLength(LIslands[0].Spans, 1);
@@ -540,11 +550,11 @@ begin
   try
     Check(LLocal.OpenStatus = rsReady, 'Local integration store did not open');
     LOptions := DefaultGenerationOptions;
-    LLocalReply := Generate(LLocal, 'A', [], LOptions);
+    LLocalReply := Generate(LLocal, CPrompt, [CHistory], LOptions);
     Check(LLocalReply.Output = 'B', 'Local integration reply did not reach target island');
 
     LPeer := StartPeer(APeerPath, LRoot, LAllowlist, ATokenFile,
-      TestPort(1), 0);
+      TestPort(1), 0, '', ArgoRemoteMaximumObjectBytes, '', LAuditPath);
     try
       LClient := Client(TestPort(1), CToken);
       LClient.TransportAssurance := ataTestLoopback;
@@ -561,7 +571,7 @@ begin
         Check(TArgoWriter.RevisionExists(LRoot, CStoreRevision),
           'Collection removed a remotely pinned revision');
         LMetricsBefore := LTransportObject.Metrics;
-        LRemoteReply := Generate(LRemote, 'A', [], LOptions);
+        LRemoteReply := Generate(LRemote, CPrompt, [CHistory], LOptions);
         CheckReplyParity(LLocalReply, LRemoteReply);
         LMetrics := LTransportObject.Metrics;
         LDefault := TStringList.Create;
@@ -575,7 +585,7 @@ begin
         finally
           LDefault.Free;
         end;
-        LWarmReply := Generate(LRemote, 'A', [], LOptions);
+        LWarmReply := Generate(LRemote, CPrompt, [CHistory], LOptions);
         CheckReplyParity(LRemoteReply, LWarmReply);
         Check(LRemote.Revision = CStoreRevision,
           'Default switch changed a pinned remote reader');
@@ -587,6 +597,17 @@ begin
         Check((LMetrics.Attempts > 0) and (LMetrics.NetworkBytes > LManifestSize),
           'Remote generation did not read island artifacts over the peer');
         LStats := LRemote.Stats;
+        LAudit := TStringList.Create;
+        try
+          LAudit.LoadFromFile(LAuditPath);
+          Check((Pos('GET|/v1/artifact|', LAudit.Text) > 0) and
+            (Pos('|extra=1', LAudit.Text) = 0) and (Pos(CToken, LAudit.Text) = 0) and
+            (Pos(CPrompt, LAudit.Text) = 0) and (Pos(CHistory, LAudit.Text) = 0),
+            'Unexpected request body, query, header or private field in peer audit');
+          WriteLn('remote-audit=artifact-only, records=', LAudit.Count);
+        finally
+          LAudit.Free;
+        end;
         WriteLn('remote-cold-attempts=', LMetrics.Attempts - LMetricsBefore.Attempts,
           ' bytes=', LMetrics.NetworkBytes - LMetricsBefore.NetworkBytes,
           ' elapsed-ms=', LMetrics.ElapsedMilliseconds - LMetricsBefore.ElapsedMilliseconds);

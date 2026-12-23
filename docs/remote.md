@@ -41,6 +41,12 @@ digest. The M07 store can cache a verified object and satisfy smaller range
 reads locally. Introducing remote byte ranges will require per-page digests or
 a Merkle proof in a later format revision.
 
+The optional `--audit-file` record includes the route, protocol and object
+identifiers. It flags query, body or unrecognized custom header presence
+without recording those values. The authorization field records presence
+only. The loopback test checks the audit using distinctive prompt and
+history bytes. Protect this file as operational metadata.
+
 `TArgoRemoteArtifactTransport` plugs directly into `TArgoStore`. Its
 constructor requires the revision, size and digest of the trusted manifest.
 This trust anchor closes the otherwise circular problem of downloading the
