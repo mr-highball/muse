@@ -32,6 +32,7 @@ type
 
 function Observed(const ASpan, APrompt: RawByteString; const AContext: TMuseSpans): Boolean;
 function Strength(const ALink: TIslandLink): Double;
+function SegmentScore(const AProbability, AStopChance: Double; const AStop: Boolean): Double;
 function Predict(const AIslands: TMuseIslands; const APrompt: RawByteString;
   const AContext: TMuseSpans): TPredictions;
 function ProposeLengths(const APredictions: TPredictions; const AMaximum: Integer): TExtents;
@@ -68,6 +69,18 @@ begin
     Exit(0);
   end;
   Result := ALink.Support / (Double(ALink.Support) + ALink.Conflict);
+end;
+
+function SegmentScore(const AProbability, AStopChance: Double; const AStop: Boolean): Double;
+begin
+  if AStop then
+  begin
+    Result := AProbability * AStopChance;
+  end
+  else
+  begin
+    Result := AProbability * (1 - AStopChance);
+  end;
 end;
 
 function Better(const ALeft, ARight: TPrediction): Boolean;
@@ -217,10 +230,10 @@ begin
       begin
         Continue;
       end;
-      LScore := LBest[LIndex] * LChoice.Probability;
+      LScore := LBest[LIndex] * SegmentScore(LChoice.Probability,
+        LChoice.StopChance, LEnd = Length(ACandidate));
       if LEnd = Length(ACandidate) then
       begin
-        LScore := LScore * LChoice.StopChance;
         if LScore > Result then
         begin
           Result := LScore;
@@ -228,7 +241,6 @@ begin
       end
       else if LEnd > LIndex then
       begin
-        LScore := LScore * (1 - LChoice.StopChance);
         if LScore > LBest[LEnd] then
         begin
           LBest[LEnd] := LScore;

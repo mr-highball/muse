@@ -7,7 +7,7 @@ Commercial use requires written permission. See LICENSE and NOTICE.md.
 [CmdletBinding()]
 param(
   [string] $Compiler = $(if ($env:FPC) { $env:FPC } else { 'fpc' }),
-  [string[]] $Tests = @('smoke', 'replay', 'evidence', 'ranking')
+  [string[]] $Tests = @('smoke', 'replay', 'evidence', 'ranking', 'argo', 'routing', 'collapse')
 )
 
 $ErrorActionPreference = 'Stop'
