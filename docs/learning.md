@@ -1,0 +1,64 @@
+# Learning source evidence and islands
+
+Muse learns from the bytes of selected streams. `ContentId`, selection state and
+other provenance never enter the learned sequence. Each stream is a separate
+history. A span or context cannot cross into another source. Reads are borrowed
+from their current position and leave the stream at end of input.
+
+`SourceDigests` identifies raw source bytes with SHA-256 independently of the caller’s source label.
+`LearnIslands` records every rolling span from one through `MaxSpan` bytes and
+retains its source index, content identity and 64-bit byte offset. This makes a
+learned pattern auditable without replaying the collection. Unselected streams
+are read and length-framed but produce no observations. The implementation's
+first storage path buffers one source at a time. It supports sources beyond the
+4,096-byte probe but does not yet claim bounded memory for arbitrarily large
+files.
+
+An unconditioned link means that `Cue` immediately precedes `Value`. `Value` can
+contain one through `MaxSpan` bytes, so local alternatives can be passed to a
+sequence solver. A conditioned link keeps the same local edge and records an
+earlier one-byte `Given` within `MaxDistance`. `Support` counts that exact
+observation. `Conflict` counts other values observed under the same cue and
+condition including shorter outcomes that end before this value could finish. `Stops` counts observations where the complete value ends its source.
+Distances within the configured window are currently aggregated.
+
+Islands are learned connected groups of recurrent byte spans. A repeated local
+transition joins groups only when it accounts for at least three quarters of
+the observed outgoing local support. Ambiguous and weaker relationships remain
+links. IDs begin at one, are local to the learned result and must not be reused
+across revisions. Every retained span belongs to exactly one island.
+
+The work is bounded by `MaxSpan`, `MaxDistance`, `MaxEvidence` and `MaxLinks`.
+Zero selects defaults of 16, 16, 65,536 and 65,536. The result reports selected
+bytes, span/pair/joint observations and pruned evidence or links. The current
+reference implementation favors auditable small experiments. Evidence and link
+lookup are linear, and increasing span or distance raises work substantially.
+Callers must treat any nonzero pruning count as a changed learning corpus.
+
+`LinkEvidence` retains additive cue/condition/value support and stop counts before
+grouping. A caller can learn one selected source at a time and pass the results
+to `MergeLearningResults`. The merge rebases source ordinals, combines exact
+evidence and then rebuilds islands and conflicts, so it matches a rebuild over
+the same ordered sources. Exact merge rejects pruned inputs.
+
+`DisableLink` and `RestoreLink` are controlled-intervention helpers. They zero
+and restore one exact link's learned counts without changing its identity. They
+exist to compare a held-out prediction with one relationship removed. Generated
+answers are never fed back as learning evidence.
+
+## Candidate ranking
+
+`RankCandidates` in [muse.evaluation](../src/muse.evaluation.pas) compares complete
+byte strings. It backs off from observed joint contexts to local evidence,
+using support divided by all observations at that context. A dynamic program
+takes the highest-scoring segmentation, with a learned stop probability on the
+last span and continuation probability on interior spans. A score of zero
+indicates no complete supporting path. Uncertainty is the share of the summed
+candidate scores outside the winner. It is uncalibrated and depends on the
+candidate set.
+
+Run `./build.ps1 -Tests evidence,ranking` to replay the source checks, interventions,
+fixed-choice comparisons and order reversals. The two crane preferences switch
+when their training associations switch. The question test counts response form
+separately from the one forced-choice factual match. These small experiments
+cannot establish open-ended reasoning or factual reliability.
