@@ -46,8 +46,19 @@ type
     Probes: Integer;
     Reads: Integer;
     Links: Integer;
+    Scanned: Integer;
+    ReadStatus: TReadStatus;
     Limited: Boolean;
     Unavailable: Boolean;
+  end;
+
+  { Request-scoped raw data. Link eligibility is rebuilt per pass. }
+  TExplorationCache = record
+    Reader: TMuseReader;
+    ModelId: String;
+    Revision: String;
+    Probes: TReadEvents;
+    Islands: TMuseIslands;
   end;
 
   { Query-local ablation. Zero FromId leaves every bridge enabled. }
@@ -60,6 +71,10 @@ function DefaultLookupLimits: TLookupLimits;
 function Explore(const AReader: TMuseReader; const APrompt: RawByteString;
   const AHistory, APartial: TMuseSpans; const ALimits: TLookupLimits;
   const AMask: TBridgeMask): TActivation;
+
+function ExploreCached(const AReader: TMuseReader; const APrompt: RawByteString;
+  const AHistory, APartial: TMuseSpans; const ALimits: TLookupLimits;
+  const AMask: TBridgeMask; var ACache: TExplorationCache): TActivation;
 
 implementation
 
@@ -80,48 +95,79 @@ function Explore(const AReader: TMuseReader; const APrompt: RawByteString;
   const AHistory, APartial: TMuseSpans; const ALimits: TLookupLimits;
   const AMask: TBridgeMask): TActivation;
 var
+  LCache: TExplorationCache;
+begin
+  LCache := Default(TExplorationCache);
+  Result := ExploreCached(AReader, APrompt, AHistory, APartial, ALimits, AMask, LCache);
+end;
+
+function ExploreCached(const AReader: TMuseReader; const APrompt: RawByteString;
+  const AHistory, APartial: TMuseSpans; const ALimits: TLookupLimits;
+  const AMask: TBridgeMask; var ACache: TExplorationCache): TActivation;
+type
+  TCursor = record
+    Frame: Integer;
+    Last: Integer;
+    Width: Integer;
+  end;
+var
   LGraph: TActivation;
   LQueue: TReadEvents;
-  LVisited: array of Cardinal;
+  LExpanded: TReadEvents;
+  LSeen: TMuseSpans;
+  LRaw: TMuseIslands;
+  LEventCount: Integer;
+  LMaxWidth: Integer;
+  LScanCap: Int64;
 
   procedure LogEvent(const AEvent: TReadEvent; const AAction: TReadAction);
-  var
-    LIndex: Integer;
   begin
-    LIndex := Length(LGraph.Events);
-    SetLength(LGraph.Events, LIndex + 1);
-    LGraph.Events[LIndex] := AEvent;
-    LGraph.Events[LIndex].Action := AAction;
     if AAction = raUnavailable then
     begin
       LGraph.Unavailable := True;
+      if (LGraph.ReadStatus = rsReady) or (AEvent.Status in [rsDamaged, rsIncompatible]) then
+      begin
+        LGraph.ReadStatus := AEvent.Status;
+      end;
     end;
     if AAction = raPruned then
     begin
       LGraph.Limited := True;
     end;
+    if LEventCount = Length(LGraph.Events) then
+    begin
+      SetLength(LGraph.Events, Max(16, 2 * LEventCount));
+    end;
+    LGraph.Events[LEventCount] := AEvent;
+    LGraph.Events[LEventCount].Action := AAction;
+    Inc(LEventCount);
   end;
 
   procedure Enqueue(const AEvent: TReadEvent);
   var
-    LId: Cardinal;
-    LIndex: Integer;
+    LItem: TReadEvent;
+    I: Integer;
   begin
-    for LId in LVisited do
+    if AEvent.Span = '' then
     begin
-      if LId = AEvent.Island then
+      Exit;
+    end;
+    for LItem in LExpanded do
+    begin
+      if (LItem.Island = AEvent.Island) and (LItem.Span = AEvent.Span) then
       begin
         LogEvent(AEvent, raReused);
         Exit;
       end;
     end;
-    for LIndex := 0 to High(LQueue) do
+    for I := 0 to High(LQueue) do
     begin
-      if LQueue[LIndex].Island = AEvent.Island then
+      if (LQueue[I].Island = AEvent.Island) and (LQueue[I].Span = AEvent.Span) then
       begin
-        if AEvent.Weight > LQueue[LIndex].Weight then
+        if (AEvent.Depth < LQueue[I].Depth) or
+          ((AEvent.Depth = LQueue[I].Depth) and (AEvent.Weight > LQueue[I].Weight)) then
         begin
-          LQueue[LIndex] := AEvent;
+          LQueue[I] := AEvent;
         end;
         LogEvent(AEvent, raReused);
         Exit;
@@ -136,160 +182,306 @@ var
     LQueue[High(LQueue)] := AEvent;
   end;
 
-  procedure Match(const ABytes: RawByteString; const ACause: TReadCause; const AFrame: Integer);
+  procedure Probe(var AEvent: TReadEvent);
   var
-    LEvent: TReadEvent;
-    LEnd: Integer;
-    LWidth: Integer;
+    LItem: TReadEvent;
   begin
-    LEvent := Default(TReadEvent);
-    LEvent.Cause := ACause;
-    LEvent.Frame := AFrame;
-    LEvent.Weight := 1;
-    { Visit suffixes first. Keep all overlapping matches and their byte offsets. }
-    for LEnd := Length(ABytes) downto 1 do
+    for LItem in ACache.Probes do
     begin
-      for LWidth := Min(AReader.MaxSpan, LEnd) downto 1 do
+      if LItem.Span = AEvent.Span then
       begin
-        LEvent.Offset := LEnd - LWidth;
-        LEvent.Island := 0;
-        if LGraph.Probes >= ALimits.Probes then
-        begin
-          LEvent.Span := '';
-          LogEvent(LEvent, raPruned);
-          Exit;
-        end;
-        LEvent.Span := Copy(ABytes, LEvent.Offset + 1, LWidth);
-        Inc(LGraph.Probes);
-        LEvent.Status := AReader.FindSpan(LEvent.Span, LEvent.Island);
-        case LEvent.Status of
-          rsReady:
-          begin
-            LogEvent(LEvent, raMatched);
-            Enqueue(LEvent);
-          end;
-          rsMissing:
-          begin
-            LogEvent(LEvent, raAbsent);
-          end;
-        else
-          LogEvent(LEvent, raUnavailable);
-        end;
+        AEvent.Island := LItem.Island;
+        AEvent.Status := LItem.Status;
+        Exit;
       end;
+    end;
+    AEvent.Status := AReader.FindSpan(AEvent.Span, AEvent.Island);
+    if (AEvent.Status in [rsReady, rsMissing]) and
+      (Length(ACache.Probes) < ALimits.Probes) then
+    begin
+      SetLength(ACache.Probes, Length(ACache.Probes) + 1);
+      ACache.Probes[High(ACache.Probes)] := AEvent;
     end;
   end;
 
-  function Active(const ASpan: RawByteString): Boolean;
+  function NextMatch(var ACursor: TCursor; const ACause: TReadCause;
+    const AFrames: TMuseSpans): Boolean;
+  var
+    LEvent: TReadEvent;
+    I: Integer;
   begin
-    Result := Observed(ASpan, APrompt, AHistory) or Observed(ASpan, '', APartial);
+    Result := False;
+    LEvent := Default(TReadEvent);
+    LEvent.Cause := ACause;
+    LEvent.Weight := 1;
+    while ACursor.Frame >= 0 do
+    begin
+      if ACursor.Last < 0 then
+      begin
+        ACursor.Last := Length(AFrames[ACursor.Frame]);
+      end;
+      if ACursor.Last = 0 then
+      begin
+        Dec(ACursor.Frame);
+        ACursor.Last := -1;
+        Continue;
+      end;
+      if ACursor.Width >= Min(LMaxWidth, ACursor.Last) then
+      begin
+        Dec(ACursor.Last);
+        ACursor.Width := 0;
+        Continue;
+      end;
+      Inc(ACursor.Width);
+      LEvent.Frame := ACursor.Frame;
+      LEvent.Offset := ACursor.Last - ACursor.Width;
+      LEvent.Span := Copy(AFrames[ACursor.Frame], LEvent.Offset + 1, ACursor.Width);
+      Result := True;
+      for I := 0 to LGraph.Probes - 1 do
+      begin
+        if LSeen[I] = LEvent.Span then
+        begin
+          Exit;
+        end;
+      end;
+      if LGraph.Probes >= ALimits.Probes then
+      begin
+        LEvent.Span := '';
+        LogEvent(LEvent, raPruned);
+        ACursor.Frame := -1;
+        Exit;
+      end;
+      if Length(LSeen) = LGraph.Probes then
+      begin
+        SetLength(LSeen, Max(8, 2 * LGraph.Probes));
+      end;
+      LSeen[LGraph.Probes] := LEvent.Span;
+      Inc(LGraph.Probes);
+      Probe(LEvent);
+      case LEvent.Status of
+        rsReady:
+        begin
+          LogEvent(LEvent, raMatched);
+          Enqueue(LEvent);
+        end;
+        rsMissing:
+        begin
+          LogEvent(LEvent, raAbsent);
+        end;
+      else
+        LogEvent(LEvent, raUnavailable);
+      end;
+      Exit;
+    end;
   end;
 
-  procedure Expand(const AEvent: TReadEvent; const AIsland: TMuseIsland);
+  procedure MatchFrames;
   var
-    LLink: TIslandLink;
-    LNext: TReadEvent;
-    LAllowed: TIslandLinks;
-    LCount: Integer;
-    LIndex: Integer;
+    LCursors: array[0..2] of TCursor;
+    LPrompt: TMuseSpans;
+    LWork: Boolean;
+    LRemaining: Int64;
+    I: Integer;
+    LEvent: TReadEvent;
   begin
-    LIndex := Length(LGraph.Islands);
-    SetLength(LGraph.Islands, LIndex + 1);
-    LGraph.Islands[LIndex] := AIsland;
-    LAllowed := nil;
-    LCount := 0;
-    LNext := Default(TReadEvent);
-    LNext.Cause := rcBridge;
-    LNext.Parent := AIsland.Id;
-    LNext.Depth := AEvent.Depth + 1;
-    for LLink in AIsland.Links do
+    SetLength(LPrompt, 1);
+    LPrompt[0] := APrompt;
+    for I := 0 to 2 do
     begin
-      if LGraph.Links >= ALimits.Links then
+      LCursors[I] := Default(TCursor);
+      LCursors[I].Last := -1;
+    end;
+    LCursors[1].Frame := High(APartial);
+    LCursors[2].Frame := High(AHistory);
+    LRemaining := Int64(ALimits.Probes) * 8 + 16;
+    repeat
+      LWork := NextMatch(LCursors[0], rcPrompt, LPrompt);
+      LWork := NextMatch(LCursors[1], rcOutput, APartial) or LWork;
+      LWork := NextMatch(LCursors[2], rcHistory, AHistory) or LWork;
+      Dec(LRemaining);
+    until not LWork or (LRemaining <= 0);
+    if LWork then
+    begin
+      LEvent := Default(TReadEvent);
+      LogEvent(LEvent, raPruned);
+    end;
+  end;
+
+  function OpenIsland(var AEvent: TReadEvent): Integer;
+  var
+    LIsland: TMuseIsland;
+    I: Integer;
+    LFound: Boolean;
+  begin
+    for I := 0 to High(LRaw) do
+    begin
+      if LRaw[I].Id = AEvent.Island then
       begin
-        LNext.Island := 0;
-        LNext.Span := '';
-        LogEvent(LNext, raPruned);
+        LogEvent(AEvent, raReused);
+        Exit(I);
+      end;
+    end;
+    if LGraph.Reads >= ALimits.Islands then
+    begin
+      LogEvent(AEvent, raPruned);
+      Exit(-1);
+    end;
+    Inc(LGraph.Reads);
+    LFound := False;
+    for LIsland in ACache.Islands do
+    begin
+      if LIsland.Id = AEvent.Island then
+      begin
+        LFound := True;
         Break;
       end;
-      Inc(LGraph.Links);
+    end;
+    if not LFound then
+    begin
+      AEvent.Status := AReader.ReadIsland(AEvent.Island, LIsland);
+      if AEvent.Status <> rsReady then
+      begin
+        LogEvent(AEvent, raUnavailable);
+        Exit(-1);
+      end;
+      if Length(ACache.Islands) < ALimits.Islands then
+      begin
+        SetLength(ACache.Islands, Length(ACache.Islands) + 1);
+        ACache.Islands[High(ACache.Islands)] := LIsland;
+      end;
+    end;
+    AEvent.Status := rsReady;
+    LogEvent(AEvent, raOpened);
+    Result := Length(LRaw);
+    SetLength(LRaw, Result + 1);
+    LRaw[Result] := LIsland;
+    SetLength(LGraph.Islands, Result + 1);
+    LGraph.Islands[Result] := LIsland;
+    LGraph.Islands[Result].Links := nil;
+  end;
+
+  function ConditionActive(const AEvent: TReadEvent; const ALink: TIslandLink): Boolean;
+  var
+    LPosition: Integer;
+    LFirst: Integer;
+  begin
+    if (ALink.Given = '') or Observed(ALink.Given, '', AHistory) or
+      Observed(ALink.Given, '', APartial) then
+    begin
+      Exit(True);
+    end;
+    if AEvent.Cause <> rcPrompt then
+    begin
+      Exit(Pos(ALink.Given, APrompt) > 0);
+    end;
+    { The prompt hit carries a zero-based byte offset. Do not spend
+      retrieval budget on conditions inside or after this very cue. }
+    LFirst := 1;
+    if ALink.MaxDistance > 0 then
+    begin
+      LFirst := Max(1, AEvent.Offset - ALink.MaxDistance);
+    end;
+    LPosition := Pos(ALink.Given, APrompt, LFirst);
+    Result := (LPosition > 0) and (LPosition + Length(ALink.Given) - 1 <= AEvent.Offset);
+  end;
+
+  procedure Expand(const AEvent: TReadEvent; const AIndex: Integer);
+  var
+    LNext: TReadEvent;
+    LLink: TIslandLink;
+    LCount: Integer;
+  begin
+    LNext := Default(TReadEvent);
+    LNext.Cause := rcBridge;
+    LNext.Parent := AEvent.Island;
+    LNext.Depth := AEvent.Depth + 1;
+    for LLink in LRaw[AIndex].Links do
+    begin
+      if LGraph.Scanned >= LScanCap then
+      begin
+        LogEvent(LNext, raPruned);
+        Exit;
+      end;
+      Inc(LGraph.Scanned);
+      if LLink.Cue <> AEvent.Span then
+      begin
+        Continue;
+      end;
       LNext.Island := LLink.Target;
       LNext.Span := LLink.Value;
       LNext.Weight := AEvent.Weight * Strength(LLink);
-      if ((AMask.FromId = AIsland.Id) and (AMask.ToId = LLink.Target)) or
-        (LNext.Weight <= 0) or not Active(LLink.Given) or
-        ((AEvent.Span <> LLink.Cue) and not Active(LLink.Cue)) then
+      if ((AMask.FromId = AEvent.Island) and (AMask.ToId = LLink.Target)) or
+        (LNext.Weight <= 0) or not ConditionActive(AEvent, LLink) then
       begin
         LogEvent(LNext, raInactive);
         Continue;
       end;
-      if LCount = Length(LAllowed) then
+      if LGraph.Links >= ALimits.Links then
       begin
-        SetLength(LAllowed, Max(4, LCount * 2));
+        LogEvent(LNext, raPruned);
+        Exit;
       end;
-      LAllowed[LCount] := LLink;
-      Inc(LCount);
+      Inc(LGraph.Links);
+      LCount := Length(LGraph.Islands[AIndex].Links);
+      SetLength(LGraph.Islands[AIndex].Links, LCount + 1);
+      LGraph.Islands[AIndex].Links[LCount] := LLink;
       Enqueue(LNext);
     end;
-    SetLength(LAllowed, LCount);
-    { Replace only the borrowed record copy. The reader's links stay immutable. }
-    LGraph.Islands[LIndex].Links := LAllowed;
   end;
 
 var
-  LIndex: Integer;
-  LBest: Integer;
   LEvent: TReadEvent;
-  LIsland: TMuseIsland;
+  LBest: Integer;
+  I: Integer;
 begin
   if (AReader = nil) or (ALimits.Probes < 0) or (ALimits.Islands < 0) or
     (ALimits.Links < 0) or (ALimits.Depth < 0) then
   begin
     raise EArgumentException.Create('Invalid exploration request');
   end;
+  if (ACache.Reader <> AReader) or (ACache.ModelId <> AReader.ModelId) or
+    (ACache.Revision <> AReader.Revision) then
+  begin
+    ACache := Default(TExplorationCache);
+    ACache.Reader := AReader;
+    ACache.ModelId := AReader.ModelId;
+    ACache.Revision := AReader.Revision;
+  end;
   LGraph := Default(TActivation);
   LGraph.ModelId := AReader.ModelId;
   LGraph.Revision := AReader.Revision;
+  LGraph.ReadStatus := rsReady;
+  LMaxWidth := Max(1, AReader.MaxSpan);
+  LScanCap := Max(Int64(65536), Int64(ALimits.Links) * 32);
+  LEventCount := 0;
   LQueue := nil;
-  LVisited := nil;
-  Match(APrompt, rcPrompt, 0);
-  for LIndex := High(APartial) downto 0 do
-  begin
-    Match(APartial[LIndex], rcOutput, LIndex);
-  end;
-  for LIndex := High(AHistory) downto 0 do
-  begin
-    Match(AHistory[LIndex], rcHistory, LIndex);
-  end;
+  LExpanded := nil;
+  LSeen := nil;
+  LRaw := nil;
+  MatchFrames;
   while Length(LQueue) > 0 do
   begin
     LBest := 0;
-    for LIndex := 1 to High(LQueue) do
+    for I := 1 to High(LQueue) do
     begin
-      if LQueue[LIndex].Weight > LQueue[LBest].Weight then
+      if (LQueue[I].Depth < LQueue[LBest].Depth) or
+        ((LQueue[I].Depth = LQueue[LBest].Depth) and
+        (LQueue[I].Weight > LQueue[LBest].Weight)) then
       begin
-        LBest := LIndex;
+        LBest := I;
       end;
     end;
     LEvent := LQueue[LBest];
     Delete(LQueue, LBest, 1);
-    if LGraph.Reads >= ALimits.Islands then
+    SetLength(LExpanded, Length(LExpanded) + 1);
+    LExpanded[High(LExpanded)] := LEvent;
+    I := OpenIsland(LEvent);
+    if I >= 0 then
     begin
-      LogEvent(LEvent, raPruned);
-      Continue;
-    end;
-    Inc(LGraph.Reads);
-    SetLength(LVisited, LGraph.Reads);
-    LVisited[High(LVisited)] := LEvent.Island;
-    LEvent.Status := AReader.ReadIsland(LEvent.Island, LIsland);
-    if LEvent.Status = rsReady then
-    begin
-      LogEvent(LEvent, raOpened);
-      Expand(LEvent, LIsland);
-    end
-    else
-    begin
-      LogEvent(LEvent, raUnavailable);
+      Expand(LEvent, I);
     end;
   end;
+  SetLength(LGraph.Events, LEventCount);
   Result := LGraph;
 end;
 

@@ -14,6 +14,9 @@ uses
   argo.store,
   muse.checks,
   muse.model,
+  muse.learning,
+  muse.evaluation,
+  muse.internal.collapse,
   muse.generation,
   muse.training;
 
@@ -73,8 +76,25 @@ begin
     LRetry.Nodes := Copy(LDawn.Nodes);
     LRetry.Nodes[0].Domain := ['T'];
     LRetry := RefineGraph(LStore, 'd', nil, LOptions, LRetry);
-    Check((LRetry.Reason = grContradiction) and LRetry.HasCandidate and
-      (LRetry.Output = LDawn.Output), 'Failed pass overwrote last good output');
+    Check((LRetry.Reason = grIncompatible) and not LRetry.HasCandidate,
+      'Out-of-domain initial choice escaped validation');
+    LOptions.Lookup.Probes := 0;
+    LRetry := RefineGraph(LStore, 'd', nil, LOptions, LDawn);
+    Check((LRetry.Reason = grBudget) and LRetry.HasCandidate and
+      (LRetry.Diagnostics.Budget = gbLookup) and (LRetry.Output = LDawn.Output) and
+      (LRetry.Nodes[0].Value + LRetry.Nodes[1].Value + LRetry.Nodes[2].Value = LRetry.Output)
+      and (LRetry.Unresolved = 0), 'Failed pass overwrote a valid assignment');
+    LOptions := DefaultGenerationOptions;
+    LRetry := Layout('VGW');
+    LRetry.Nodes[0].Domain := ['T'];
+    LRetry := RefineGraph(LStore, 'd', nil, LOptions, LRetry);
+    Check((LRetry.Reason = grComplete) and (LRetry.Nodes[0].Value = 'T'),
+      'No backoff to a legal transition');
+    LRetry := Layout('VGW');
+    LRetry.Nodes[1].Domain := ['?'];
+    LRetry := RefineGraph(LStore, 'd', nil, LOptions, LRetry);
+    Check((LRetry.Reason = grContradiction) and not LRetry.HasCandidate and
+      (LRetry.Unresolved = 3) and (LRetry.Uncertainty = 1), 'Invalid unresolved count');
     LRetry := RefineGraph(LStore, 'd', nil, LOptions, Layout('WGV'));
     Check(LRetry.Output = 'ROB', 'Backward influence depended on node order');
 
@@ -82,11 +102,12 @@ begin
     LRetry := RefineGraph(LStore, 'd', nil, LOptions, LBase);
     Check((LRetry.Reason = grBudget) and LRetry.HasCandidate and
       (LRetry.Output = 'BCR'), 'Expected first round only');
+    WriteLn('crossing=', LBase.Output, ' -> ', LRetry.Output, ' -> ', LDawn.Output,
+      ' rounds=', LDawn.Rounds);
     LOptions := DefaultGenerationOptions;
     LRetry := Generate(LStore, '?', nil, LOptions);
     Check((LRetry.Reason = grNoEvidence) and not LRetry.HasCandidate, 'Invented evidence');
     Check(LStore.FullValidation(LOptionsError) = rsReady, 'Generation changed the model');
-    WriteLn('crossing=', LBase.Output, ' -> BCR -> ', LDawn.Output, ' rounds=', LDawn.Rounds);
   finally
     LStore.Free;
   end;
@@ -108,6 +129,8 @@ begin
     LReply := Generate(LStore, #250, nil, LOptions);
     Check((LReply.Reason = grBudget) and (LReply.Unresolved = 1) and
       (LReply.Output = #0) and (LReply.Nodes[0].Value = #0), 'Lost the valid prefix');
+    Check((LReply.Nodes[1].Cue = #0) and (Length(LReply.Nodes[1].Domain) = 1) and
+      (LReply.Nodes[1].Domain[0] = #255), 'Lost the open suffix domain');
   finally
     LStore.Free;
   end;
@@ -202,11 +225,133 @@ begin
   end;
 end;
 
+procedure CheckFreePaths(const ARoot: String);
+var
+  LOptions: TGenerationOptions;
+  LStore: TArgoStore;
+  LModel: TMuseIslands;
+  LReply: TReplyGraph;
+  LFrom: Integer;
+  LTo: Integer;
+begin
+  LOptions := DefaultGenerationOptions;
+  LOptions.MaxBytes := 2;
+  LStore := Stage(ARoot, 'deadend', Train(['AX12', 'AX12', 'AX12', 'AY1'], 1, 4));
+  try
+    LReply := Generate(LStore, 'A', nil, LOptions);
+    Check((LReply.Output = 'Y1') and (LReply.Reason = grComplete) and
+      (Length(LReply.Nodes[0].Domain) = 2), 'Preferred an unfinished local maximum');
+    WriteLn('byte-bound completion=', LReply.Output);
+  finally
+    LStore.Free;
+  end;
+
+  LModel := Train(['AXQ', 'AXQ', 'AXQ', 'AYR', 'AYR'], 1, 4);
+  Check(FindIsland(LModel, 'X', LFrom) and FindIsland(LModel, 'Q', LTo), 'Missing bridge');
+  LStore := Stage(ARoot, 'masked', LModel);
+  try
+    LOptions.Mask.FromId := LModel[LFrom].Id;
+    LOptions.Mask.ToId := LModel[LTo].Id;
+    LReply := Generate(LStore, 'A', nil, LOptions);
+    Check((LReply.Output = 'YR') and (LReply.Reason = grComplete),
+      'Masked path did not yield to a finishable alternative');
+    WriteLn('masked completion=', LReply.Output);
+  finally
+    LStore.Free;
+  end;
+
+  LOptions := DefaultGenerationOptions;
+  LOptions.MaxBytes := 2;
+  LStore := Stage(ARoot, 'progress', Train(['ABc1', 'ABd1'], 1, 4));
+  try
+    LReply := Generate(LStore, 'A', nil, LOptions);
+    Check((LReply.Reason = grBudget) and (Length(LReply.Output) = 2) and
+      (LReply.Nodes[0].Value + LReply.Nodes[1].Value = LReply.Output) and
+      (LReply.Unresolved = 1) and LReply.Nodes[2].Open and
+      (LReply.Diagnostics.Budget = gbBytes), 'Length penalty discarded valid progress');
+    LOptions.MaxRounds := 1;
+    LReply := Generate(LStore, 'A', nil, LOptions);
+    Check((LReply.Reason = grBudget) and (LReply.Diagnostics.Budget = gbRounds) and
+      (LReply.Output = 'B'), 'Round bound did not retain a partial path');
+    Check((LReply.Nodes[1].Cue = 'B') and (Length(LReply.Nodes[1].Domain) = 2),
+      'Round bound discarded an active domain');
+  finally
+    LStore.Free;
+  end;
+  LStore := Stage(ARoot, 'one', Train(['tY', 'tY', 'tY', 'tY', 'tY', 'ttX'], 1, 4));
+  try
+    LReply := Generate(LStore, 't', nil, LOptions);
+    Check((LReply.Reason = grComplete) and (LReply.Output = 'Y') and
+      (LReply.Rounds = 1) and (LReply.Unresolved = 0), 'Self-cue or one-round error');
+    LReply := Generate(LStore, '?', nil, LOptions);
+    Check((LReply.Reason = grNoEvidence) and not LReply.HasCandidate and
+      (LReply.Uncertainty = 1), 'No evidence looked certain');
+  finally
+    LStore.Free;
+  end;
+  LOptions := DefaultGenerationOptions;
+  LStore := Stage(ARoot, 'suffix', Train(['abdcX', 'abdcX', 'abdcY',
+    'adbcY', 'adbcY', 'adbcX'], 4, 4));
+  try
+    LReply := Generate(LStore, 'abd', nil, LOptions);
+    Check(LReply.Output = 'cX', 'Cross-node suffix lost the first topic');
+    LReply := Generate(LStore, 'adb', nil, LOptions);
+    Check(LReply.Output = 'cY', 'Cross-node suffix lost the second topic');
+  finally
+    LStore.Free;
+  end;
+  LStore := Stage(ARoot, 'free', Train(['dVBOR', 'sVTCR'], 1, 5));
+  try
+    LReply := Generate(LStore, 'sV', nil, LOptions);
+    Check((LReply.Output = 'TCR') and (Length(LReply.Nodes) = 3), 'Free train failed');
+    LReply := Generate(LStore, 'dV', nil, LOptions);
+    Check((LReply.Output = 'BOR') and (Length(LReply.Nodes) = 3), 'Free boat failed');
+    WriteLn('free crossing=', LReply.Output);
+  finally
+    LStore.Free;
+  end;
+end;
+
+procedure CheckMass;
+var
+  LItems: TPredictions;
+  LIndex: Integer;
+  LPick: Integer;
+  LTail: Integer;
+  LSize: Integer;
+begin
+  for LSize in [41, 50] do
+  begin
+    SetLength(LItems, LSize * 100);
+    for LIndex := 0 to High(LItems) do
+    begin
+      LItems[LIndex].Probability := 1 / Length(LItems);
+      LItems[LIndex].Link.Value := '0123456789abcdef';
+    end;
+    LTail := 0;
+    for LIndex := 0 to 999 do
+    begin
+      Check(CollapseExtent(LItems, 16, LIndex, 0, LPick) = csResolved,
+        'Wide weighted sample failed');
+      Inc(LTail, Ord(LPick >= 4096));
+    end;
+    Check(Abs(LTail - 1000 * (Length(LItems) - 4096) / Length(LItems)) < 4,
+      'Partition tail weight distorted');
+    WriteLn('wide=', Length(LItems), ' tail=', LTail, '/1000');
+  end;
+end;
+
 var
   LRoot: String;
 begin
-  LRoot := 'build/m09/fixture-' + UIntToStr(GetTickCount64);
+  LRoot := ParamStr(1);
+  if LRoot = '' then
+  begin
+    LRoot := 'build/m09/fixture-' + UIntToStr(GetTickCount64);
+  end;
   CheckCrossing(LRoot);
+  CheckFreePaths(LRoot);
+  CheckMass;
   CheckContinuation(LRoot);
   CheckCycle(LRoot);
   CheckEmpty(LRoot);

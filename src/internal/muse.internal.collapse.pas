@@ -14,90 +14,146 @@ interface
 uses
   muse.evaluation;
 
+const
+  MaximumPathStates = 512;
+
 type
   TCollapseState = (csResolved, csContradiction, csLimit);
+  TPathState = record
+    Parent: Integer;
+    Layer: Integer;
+    Terminal: Boolean;
+    Weight: Double;
+  end;
+  TPathStates = array of TPathState;
 
 function CollapseExtent(const AChoices: TPredictions; const AExtent: Integer;
   const ASeed: Cardinal; const ABacktracks: Integer; out ASelected: Integer): TCollapseState;
+function CollapsePaths(const AStates: TPathStates; const ASeed: Cardinal;
+  const ABacktracks: Integer; out ALeaf: Integer): TCollapseState;
 
 implementation
 
 uses
   SysUtils,
+  Math,
   wfc;
 
-const
-  MaximumPieceStates = 256;
-
-function StateName(const AChoice, AOffset: Integer): String;
+function CollapseExtent(const AChoices: TPredictions; const AExtent: Integer;
+  const ASeed: Cardinal; const ABacktracks: Integer; out ASelected: Integer): TCollapseState;
+var
+  LTotal: Double;
+  LPick: Double;
+  LIndex: Integer;
+  LState: QWord;
 begin
-  Result := IntToStr(AChoice) + '/' + IntToStr(AOffset);
+  { No spatial constraint exists for an independent choice. Sample its
+    original double masses once, without rounding or partitioning. }
+  ASelected := -1;
+  if ABacktracks < 0 then
+  begin
+    Exit(csLimit);
+  end;
+  LTotal := 0;
+  for LIndex := 0 to High(AChoices) do
+  begin
+    if (Length(AChoices[LIndex].Link.Value) = AExtent) and
+      (AChoices[LIndex].Probability > 0) then
+    begin
+      LTotal := LTotal + AChoices[LIndex].Probability;
+    end;
+  end;
+  if LTotal <= 0 then
+  begin
+    Exit(csContradiction);
+  end;
+  LState := (QWord(ASeed) * 2654435761 + 1013904223) and $FFFFFFFF;
+  LPick := LTotal * (LState / 4294967296.0);
+  for LIndex := 0 to High(AChoices) do
+  begin
+    if (Length(AChoices[LIndex].Link.Value) = AExtent) and
+      (AChoices[LIndex].Probability > 0) then
+    begin
+      ASelected := LIndex;
+      LPick := LPick - AChoices[LIndex].Probability;
+      if LPick < 0 then
+      begin
+        Break;
+      end;
+    end;
+  end;
+  Result := csResolved;
 end;
 
-function SolvePiece(const AChoices: TPredictions; const AExtent: Integer;
-  const ASeed: Cardinal; const ABacktracks: Integer; out ASelected: Integer): TCollapseState;
+function CollapsePaths(const AStates: TPathStates; const ASeed: Cardinal;
+  const ABacktracks: Integer; out ALeaf: Integer): TCollapseState;
+const
+  CEnd = 'end';
 var
   LGraph: TGraph;
   LOptions: TGraphSolveOptions;
   LReport: TGraphSolveReport;
   LDomains: array of TGraphValues;
-  LIndex: Integer;
-  LPosition: Integer;
-  LCount: Integer;
+  LLayer: Integer;
+  LLast: Integer;
   LState: String;
   LWeight: Integer;
+  I: Integer;
+
+  procedure Allow(const ALayer: Integer; const AValue: String);
+  var
+    LCount: Integer;
+  begin
+    LCount := Length(LDomains[ALayer]);
+    SetLength(LDomains[ALayer], LCount + 1);
+    LDomains[ALayer][LCount] := AValue;
+  end;
+
 begin
-  ASelected := -1;
-  Result := csContradiction;
-  if (Length(AChoices) = 0) or (AExtent < 0) then
+  ALeaf := -1;
+  if Length(AStates) = 0 then
   begin
-    Exit;
+    Exit(csContradiction);
   end;
-  if AExtent = 0 then
+  if Length(AStates) > MaximumPathStates then
   begin
-    if AChoices[0].Link.Value = '' then
-    begin
-      ASelected := 0;
-      Result := csResolved;
-    end;
-    Exit;
+    Exit(csLimit);
   end;
-  { One layer per output byte. Keep the originating alternative in the state
-    identity so two paths sharing a byte cannot splice unobserved transitions. }
+  { Each position contains all proposals at this depth, including dead
+    ends. Only learned predecessor edges and terminal transitions exist.
+    The final cell forces propagation back through the complete chain. }
+  LLast := AStates[High(AStates)].Layer + 1;
+  SetLength(LDomains, LLast + 1);
   LGraph := TGraph.Create;
   try
-    LGraph.Reshape(AExtent, 1, 1);
+    LGraph.Reshape(LLast + 1, 1, 1);
     LGraph.WrapNeighbors := False;
     LGraph.Seed := ASeed;
-    SetLength(LDomains, AExtent);
-    LCount := 0;
-    for LIndex := 0 to High(AChoices) do
+    LGraph.AddValue(CEnd).DenyAll([gdWest, gdEast]);
+    LGraph.AddValue(CEnd).NewRule([gdWest], CEnd);
+    for I := 0 to High(AStates) do
     begin
-      if Length(AChoices[LIndex].Link.Value) <> AExtent then
+      LState := IntToStr(I);
+      LWeight := Max(1, Round(AStates[I].Weight * 1000000));
+      LGraph.AddValue(LState, LWeight).DenyAll([gdWest, gdEast]);
+      LLayer := AStates[I].Layer;
+      Allow(LLayer, LState);
+      if AStates[I].Parent >= 0 then
       begin
-        Continue;
+        LGraph.AddValue(IntToStr(AStates[I].Parent)).NewRule([gdWest], LState);
       end;
-      LWeight := 1 + Round(AChoices[LIndex].Probability * 10000);
-      for LPosition := 0 to AExtent - 1 do
+      if AStates[I].Terminal then
       begin
-        LState := StateName(LIndex, LPosition);
-        LGraph.AddValue(LState, LWeight).DenyAll([gdWest, gdEast]);
-        SetLength(LDomains[LPosition], LCount + 1);
-        LDomains[LPosition][LCount] := LState;
-        if LPosition > 0 then
-        begin
-          LGraph.AddValue(LDomains[LPosition - 1][LCount]).NewRule([gdWest], LState);
-        end;
+        LGraph.AddValue(LState).NewRule([gdWest], CEnd);
       end;
-      Inc(LCount);
     end;
-    if LCount = 0 then
+    for I := 0 to LLast do
     begin
-      Exit;
-    end;
-    for LPosition := 0 to AExtent - 1 do
-    begin
-      LGraph.SetAllowedValues(LPosition, 0, 0, LDomains[LPosition]);
+      if I > 0 then
+      begin
+        Allow(I, CEnd);
+      end;
+      LGraph.SetAllowedValues(I, 0, 0, LDomains[I]);
     end;
     LOptions := DefaultGraphSolveOptions;
     LOptions.MaxBacktracks := ABacktracks;
@@ -105,95 +161,31 @@ begin
     begin
       if LReport.Status = gssBacktrackLimit then
       begin
-        Result := csLimit;
+        Exit(csLimit);
       end;
-      Exit;
+      Exit(csContradiction);
     end;
-    for LIndex := 0 to High(AChoices) do
+    for I := 0 to LLast - 1 do
     begin
-      if LGraph.Entry[0, 0, 0].Value = StateName(LIndex, 0) then
+      LState := LGraph.Entry[I, 0, 0].Value;
+      if LState = CEnd then
       begin
-        for LPosition := 1 to AExtent - 1 do
-        begin
-          if LGraph.Entry[LPosition, 0, 0].Value <> StateName(LIndex, LPosition) then
-          begin
-            Exit;
-          end;
-        end;
-        ASelected := LIndex;
-        Exit(csResolved);
+        Break;
       end;
+      LLayer := StrToInt(LState);
+      if AStates[LLayer].Parent <> ALeaf then
+      begin
+        Exit(csContradiction);
+      end;
+      ALeaf := LLayer;
     end;
+    if (ALeaf < 0) or not AStates[ALeaf].Terminal then
+    begin
+      Exit(csContradiction);
+    end;
+    Result := csResolved;
   finally
     LGraph.Free;
-  end;
-end;
-
-function CollapseExtent(const AChoices: TPredictions; const AExtent: Integer;
-  const ASeed: Cardinal; const ABacktracks: Integer; out ASelected: Integer): TCollapseState;
-var
-  LIndices: array of Integer;
-  LBlocks: TPredictions;
-  LPiece: TPredictions;
-  LCapacity: Integer;
-  LIndex: Integer;
-  LCount: Integer;
-  LBlock: Integer;
-  LLocal: Integer;
-begin
-  ASelected := -1;
-  if AExtent > MaximumPieceStates then
-  begin
-    Exit(csLimit);
-  end;
-  if (AExtent <= 0) or (Length(AChoices) <= MaximumPieceStates div AExtent) then
-  begin
-    Exit(SolvePiece(AChoices, AExtent, ASeed, ABacktracks, ASelected));
-  end;
-  { Partition whole paths, never the learned island. First choose a piece
-    by its aggregate support, then solve only its byte layers. }
-  LCapacity := MaximumPieceStates div AExtent;
-  SetLength(LIndices, Length(AChoices));
-  LCount := 0;
-  for LIndex := 0 to High(AChoices) do
-  begin
-    if Length(AChoices[LIndex].Link.Value) = AExtent then
-    begin
-      LIndices[LCount] := LIndex;
-      Inc(LCount);
-    end;
-  end;
-  if LCount = 0 then
-  begin
-    Exit(csContradiction);
-  end;
-  SetLength(LBlocks, (LCount - 1) div LCapacity + 1);
-  for LIndex := 0 to LCount - 1 do
-  begin
-    LBlock := LIndex div LCapacity;
-    LBlocks[LBlock].Link.Value := 'p';
-    LBlocks[LBlock].Probability := LBlocks[LBlock].Probability +
-      AChoices[LIndices[LIndex]].Probability / LCapacity;
-  end;
-  Result := CollapseExtent(LBlocks, 1, ASeed, ABacktracks, LBlock);
-  if Result <> csResolved then
-  begin
-    Exit;
-  end;
-  LIndex := LBlock * LCapacity;
-  if LCapacity > LCount - LIndex then
-  begin
-    LCapacity := LCount - LIndex;
-  end;
-  SetLength(LPiece, LCapacity);
-  for LLocal := 0 to High(LPiece) do
-  begin
-    LPiece[LLocal] := AChoices[LIndices[LIndex + LLocal]];
-  end;
-  Result := SolvePiece(LPiece, AExtent, ASeed xor Cardinal(LBlock + 1), ABacktracks, LLocal);
-  if Result = csResolved then
-  begin
-    ASelected := LIndices[LIndex + LLocal];
   end;
 end;
 

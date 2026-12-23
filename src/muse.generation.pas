@@ -28,6 +28,14 @@ type
   TGenerationReason = (grNoEvidence, grComplete, grBudget, grContradiction,
     grRepeated, grUnavailable, grIncompatible);
 
+  TGenerationBudget = (gbNone, gbBytes, gbRounds, gbBacktracks, gbLookup, gbExtent);
+  TGenerationDiagnostics = record
+    LookupLimited: Boolean;
+    LookupUnavailable: Boolean;
+    ReadStatus: TReadStatus;
+    Budget: TGenerationBudget;
+  end;
+
   TReplyNode = record
     Parent: Integer;
     Cue: RawByteString;
@@ -54,6 +62,7 @@ type
     Reopened: Integer;
     Reads: Integer;
     Unresolved: Integer;
+    Diagnostics: TGenerationDiagnostics;
   end;
 
 function DefaultGenerationOptions: TGenerationOptions;
@@ -62,6 +71,9 @@ function Generate(const AReader: TMuseReader; const APrompt: RawByteString;
 function RefineGraph(const AReader: TMuseReader; const APrompt: RawByteString;
   const AHistory: TMuseSpans; const AOptions: TGenerationOptions;
   const AGraph: TReplyGraph): TReplyGraph;
+function ContinueGraph(const AReader: TMuseReader; const APrompt: RawByteString;
+  const AHistory: TMuseSpans; const AOptions: TGenerationOptions;
+  const APrior: TReplyGraph): TReplyGraph;
 
 implementation
 
@@ -133,6 +145,10 @@ function FailureReason(const AActive: TActivation): TGenerationReason;
 begin
   if AActive.Unavailable then
   begin
+    if AActive.ReadStatus = rsIncompatible then
+    begin
+      Exit(grIncompatible);
+    end;
     Exit(grUnavailable);
   end;
   if AActive.Limited then
@@ -142,120 +158,125 @@ begin
   Result := grNoEvidence;
 end;
 
-function ResolveNode(const AActive: TActivation; const ACue: RawByteString;
-  const AContext: TMuseSpans; const AOptions: TGenerationOptions; const ARemaining: Integer;
-  var ANode: TReplyNode): TGenerationReason;
+procedure CheckOptions(const AReader: TMuseReader; const AOptions: TGenerationOptions);
+begin
+  if (AReader = nil) or (AOptions.MaxRounds < 1) or (AOptions.MaxBytes < 0) or
+    (AOptions.MaxBacktracks < 0) then
+  begin
+    raise EArgumentException.Create('Invalid generation request');
+  end;
+end;
+
+procedure ObserveRead(var AReply: TReplyGraph; const AActive: TActivation);
+begin
+  Inc(AReply.Reads, AActive.Reads);
+  AReply.Diagnostics.LookupLimited := AReply.Diagnostics.LookupLimited or AActive.Limited;
+  AReply.Diagnostics.LookupUnavailable :=
+    AReply.Diagnostics.LookupUnavailable or AActive.Unavailable;
+  if AActive.Unavailable and not
+    (AReply.Diagnostics.ReadStatus in [rsIncompatible, rsDamaged]) then
+  begin
+    AReply.Diagnostics.ReadStatus := AActive.ReadStatus;
+  end;
+end;
+
+function NodeSeed(const ASeed: Cardinal; const AIndex: Integer): Cardinal;
+begin
+  Result := Cardinal((QWord(AIndex) * 2246822519 + ASeed) and $FFFFFFFF);
+end;
+
+function Available(const AActive: TActivation; const ACue: RawByteString;
+  const AHistory, ADomain: TMuseSpans; const ARemaining: Integer;
+  out AChoices: TPredictions; var ABudget: TGenerationBudget): TGenerationReason;
 var
-  LChoices: TPredictions;
-  LAllowed: TPredictions;
-  LChoice: TPrediction;
-  LSelected: Integer;
-  LExtents: TExtents;
-  LExtent: Integer;
-  LBest: Double;
-  LScore: Double;
+  LItem: TPrediction;
+  LItems: TPredictions;
+  LCount: Integer;
   LTooLong: Boolean;
   LMissing: Boolean;
+  LLocal: TMuseSpans;
+  LLastCue: RawByteString;
 begin
-  LChoices := Predict(AActive.Islands, ACue, AContext);
-  if Length(LChoices) = 0 then
+  AChoices := nil;
+  LItems := PredictWithBackoff(AActive.Islands, ACue, AHistory);
+  if Length(LItems) = 0 then
   begin
+    if AActive.Limited then
+    begin
+      ABudget := gbLookup;
+    end;
     Exit(FailureReason(AActive));
   end;
-  if (ANode.Cue <> LChoices[0].Link.Cue) or (Length(ANode.Domain) = 0) then
-  begin
-    ANode.Cue := LChoices[0].Link.Cue;
-    ANode.Domain := OriginalDomain(AActive, ANode.Cue);
-  end;
-
-  { A conditional observation can favor an edge but cannot create a local
-    transition. Compute a fresh mask each round over the saved domain. }
-  LAllowed := nil;
-  LBest := -1;
   LTooLong := False;
   LMissing := False;
-  for LChoice in LChoices do
+  LCount := 0;
+  LLocal := nil;
+  LLastCue := '';
+  for LItem in LItems do
   begin
-    if (LChoice.Link.Cue <> ANode.Cue) or
-      not ContainsValue(ANode.Domain, LChoice.Link.Value) then
+    if (LCount > 0) and ((LItem.Link.Cue <> AChoices[0].Link.Cue) or
+      (LItem.Link.Given <> AChoices[0].Link.Given)) then
+    begin
+      Break;
+    end;
+    if LItem.Link.Cue <> LLastCue then
+    begin
+      LLocal := OriginalDomain(AActive, LItem.Link.Cue);
+      LLastCue := LItem.Link.Cue;
+    end;
+    if not ContainsValue(LLocal, LItem.Link.Value) or
+      ((Length(ADomain) > 0) and not ContainsValue(ADomain, LItem.Link.Value)) then
     begin
       Continue;
     end;
-    if not HasTarget(AActive, LChoice.Link.Target) then
+    if not HasTarget(AActive, LItem.Link.Target) then
     begin
       LMissing := True;
       Continue;
     end;
-    if Length(LChoice.Link.Value) > ARemaining then
+    if Length(LItem.Link.Value) > ARemaining then
     begin
       LTooLong := True;
       Continue;
     end;
-    LScore := SegmentScore(LChoice.Probability, LChoice.StopChance, LChoice.StopChance >= 0.5);
-    if LScore > LBest then
+    if LCount = Length(AChoices) then
     begin
-      LAllowed := nil;
-      LBest := LScore;
+      SetLength(AChoices, Max(8, 2 * LCount));
     end;
-    if LScore = LBest then
-    begin
-      SetLength(LAllowed, Length(LAllowed) + 1);
-      LAllowed[High(LAllowed)] := LChoice;
-    end;
+    AChoices[LCount] := LItem;
+    Inc(LCount);
   end;
-  if Length(LAllowed) = 0 then
+  SetLength(AChoices, LCount);
+  if LCount > 0 then
   begin
-    if LMissing then
-    begin
-      Exit(FailureReason(AActive));
-    end;
-    if LTooLong then
-    begin
-      Exit(grBudget);
-    end;
-    Exit(grContradiction);
+    Exit(grComplete);
   end;
+  if LMissing then
+  begin
+    if AActive.Limited then
+    begin
+      ABudget := gbLookup;
+    end;
+    Exit(FailureReason(AActive));
+  end;
+  if LTooLong then
+  begin
+    ABudget := gbBytes;
+    Exit(grBudget);
+  end;
+  Result := grContradiction;
+end;
 
-  { Prefer the most complete equally supported extent. A stable selection
-    stays fixed when a change elsewhere does not affect its support. }
-  LExtents := ProposeLengths(LAllowed, Length(LAllowed));
-  LExtent := 0;
-  for LSelected := 0 to High(LExtents) do
-  begin
-    LExtent := Max(LExtent, LExtents[LSelected]);
-  end;
-  for LChoice in LAllowed do
-  begin
-    if not ANode.Open and (ANode.Source = LChoice.Source) and
-      (ANode.Target = LChoice.Link.Target) and (ANode.Value = LChoice.Link.Value) and
-      (ANode.Given = LChoice.Link.Given) and (ANode.Strength = LChoice.Probability) and
-      (ANode.StopChance = LChoice.StopChance) then
-    begin
-      Exit(grComplete);
-    end;
-  end;
-  case CollapseExtent(LAllowed, LExtent, AOptions.Seed, AOptions.MaxBacktracks, LSelected) of
-    csLimit:
-    begin
-      Exit(grBudget);
-    end;
-    csContradiction:
-    begin
-      Exit(grContradiction);
-    end;
-    csResolved:
-    begin
-      LChoice := LAllowed[LSelected];
-    end;
-  end;
-  ANode.Value := LChoice.Link.Value;
-  ANode.Given := LChoice.Link.Given;
-  ANode.Source := LChoice.Source;
-  ANode.Target := LChoice.Link.Target;
-  ANode.Strength := LChoice.Probability;
-  ANode.StopChance := LChoice.StopChance;
+procedure AssignChoice(var ANode: TReplyNode; const AChoice: TPrediction);
+begin
+  ANode.Cue := AChoice.Link.Cue;
+  ANode.Value := AChoice.Link.Value;
+  ANode.Given := AChoice.Link.Given;
+  ANode.Source := AChoice.Source;
+  ANode.Target := AChoice.Link.Target;
+  ANode.Strength := AChoice.Probability;
+  ANode.StopChance := AChoice.StopChance;
   ANode.Open := False;
-  Result := grComplete;
 end;
 
 function SameNodes(const ALeft, ARight: TReplyNodes): Boolean;
@@ -303,191 +324,584 @@ begin
   ANodes[LIndex].Open := True;
 end;
 
-function RunRounds(const AReader: TMuseReader; const APrompt: RawByteString;
-  const AHistory: TMuseSpans; const AOptions: TGenerationOptions;
-  const AInitial: TReplyGraph; const AExtend: Boolean): TReplyGraph;
-var
-  LCurrent: TReplyGraph;
-  LNext: TReplyGraph;
-  LBest: TReplyGraph;
-  LSeen: array of TReplyNodes;
-  LActive: TActivation;
-  LPartial: TMuseSpans;
-  LContext: TMuseSpans;
-  LCue: RawByteString;
-  LRound: Integer;
-  LIndex: Integer;
-  LOther: Integer;
-  LParent: Integer;
-  LReason: TGenerationReason;
-  LReads: Integer;
-  LReopened: Integer;
-  LScore: Double;
-  LBestScore: Double;
-  LExtend: Boolean;
-  LChanged: Boolean;
-  LUnresolved: Integer;
-begin
-  Result := Default(TReplyGraph);
-  if (AReader = nil) or (AOptions.MaxRounds < 1) or (AOptions.MaxBytes < 0) or
-    (AOptions.MaxBacktracks < 0) then
-  begin
-    raise EArgumentException.Create('Invalid generation request');
+type
+  TProposal = record
+    Node: TReplyNode;
+    Text: RawByteString;
+    LogScore: Double;
   end;
-  Result.ModelId := AReader.ModelId;
-  Result.Revision := AReader.Revision;
-  if ((AInitial.ModelId <> '') and (AInitial.ModelId <> Result.ModelId)) or
-    ((AInitial.Revision <> '') and (AInitial.Revision <> Result.Revision)) then
-  begin
-    Result.Reason := grIncompatible;
-    Exit;
-  end;
-  LCurrent := AInitial;
-  LCurrent.ModelId := Result.ModelId;
-  LCurrent.Revision := Result.Revision;
-  LCurrent.Nodes := Copy(AInitial.Nodes);
-  LBest := LCurrent;
-  LBestScore := -1;
-  if Length(LCurrent.Nodes) = 0 then
-  begin
-    AppendOpen(LCurrent.Nodes);
-  end;
-  LReads := 0;
-  LReopened := 0;
-  LUnresolved := 0;
-  LSeen := nil;
-  LReason := grBudget;
-  LRound := 0;
-  while LRound < AOptions.MaxRounds do
-  begin
-    Inc(LRound);
-    { Only the last complete round is visible to peers in this pass. }
-    SetLength(LPartial, 2 * Length(LCurrent.Nodes));
-    for LIndex := 0 to High(LCurrent.Nodes) do
-    begin
-      LPartial[2 * LIndex] := LCurrent.Nodes[LIndex].Cue;
-      LPartial[2 * LIndex + 1] := LCurrent.Nodes[LIndex].Value;
-    end;
-    LActive := Explore(AReader, APrompt, AHistory, LPartial, AOptions.Lookup, AOptions.Mask);
-    Inc(LReads, LActive.Reads);
-    LNext := LCurrent;
-    LNext.Nodes := Copy(LCurrent.Nodes);
-    LNext.Output := '';
-    LNext.Uncertainty := 0;
-    LScore := 1;
-    LReason := grComplete;
-    for LIndex := 0 to High(LCurrent.Nodes) do
-    begin
-      LParent := LCurrent.Nodes[LIndex].Parent;
-      if (LParent >= LIndex) or (LParent < -1) then
-      begin
-        LReason := grContradiction;
-        Break;
-      end;
-      LCue := LCurrent.Nodes[LIndex].Cue;
-      if LParent >= 0 then
-      begin
-        LCue := LCurrent.Nodes[LParent].Value;
-      end
-      else if (LCue = '') or (AExtend and (LIndex = 0)) then
-      begin
-        LCue := APrompt;
-      end;
-      LContext := Copy(AHistory);
-      SetLength(LContext, Length(AHistory) + Length(LCurrent.Nodes) + 1);
-      LContext[High(LContext)] := APrompt;
-      for LOther := 0 to High(LCurrent.Nodes) do
-      begin
-        if LOther <> LIndex then
-        begin
-          LContext[Length(AHistory) + LOther] := LCurrent.Nodes[LOther].Value;
-        end;
-      end;
-      LReason := ResolveNode(LActive, LCue, LContext, AOptions,
-        AOptions.MaxBytes - Length(LNext.Output), LNext.Nodes[LIndex]);
-      if LReason <> grComplete then
-      begin
-        LUnresolved := Length(LNext.Nodes) - LIndex;
-        Break;
-      end;
-      if not LCurrent.Nodes[LIndex].Open and
-        (LCurrent.Nodes[LIndex].Value <> LNext.Nodes[LIndex].Value) then
-      begin
-        Inc(LReopened);
-      end;
-      LNext.Output := LNext.Output + LNext.Nodes[LIndex].Value;
-      LScore := LScore * SegmentScore(LNext.Nodes[LIndex].Strength,
-        LNext.Nodes[LIndex].StopChance, LNext.Nodes[LIndex].StopChance >= 0.5);
-      LNext.Uncertainty := Max(LNext.Uncertainty, 1 - LNext.Nodes[LIndex].Strength);
-    end;
-    if LReason <> grComplete then
-    begin
-      Break;
-    end;
-
-    LNext.HasCandidate := True;
-    LChanged := not SameNodes(LCurrent.Nodes, LNext.Nodes);
-    LExtend := AExtend and (LNext.Nodes[High(LNext.Nodes)].StopChance < 0.5);
-    LUnresolved := Ord(LExtend);
-    if (not LBest.HasCandidate) or (LScore >= LBestScore) then
-    begin
-      LBest := LNext;
-      LBestScore := LScore;
-    end;
-    if not LChanged and not LExtend then
-    begin
-      LBest := LNext;
-      if LActive.Unavailable or LActive.Limited then
-      begin
-        LReason := FailureReason(LActive);
-      end;
-      Break;
-    end;
-    LReason := grBudget;
-    for LIndex := 0 to High(LSeen) do
-    begin
-      if SameNodes(LSeen[LIndex], LNext.Nodes) then
-      begin
-        LReason := grRepeated;
-        Break;
-      end;
-    end;
-    if LReason = grRepeated then
-    begin
-      Break;
-    end;
-    SetLength(LSeen, Length(LSeen) + 1);
-    LSeen[High(LSeen)] := LNext.Nodes;
-    LCurrent := LNext;
-    if LExtend then
-    begin
-      LCurrent.Nodes := Copy(LNext.Nodes);
-      AppendOpen(LCurrent.Nodes);
-    end;
-  end;
-  Result := LBest;
-  Result.Reason := LReason;
-  Result.Rounds := LRound;
-  Result.Reads := LReads;
-  Result.Reopened := LReopened;
-  if LReason <> grComplete then
-  begin
-    LUnresolved := Max(1, LUnresolved);
-  end;
-  Result.Unresolved := LUnresolved;
-end;
+  TProposals = array of TProposal;
 
 function Generate(const AReader: TMuseReader; const APrompt: RawByteString;
   const AHistory: TMuseSpans; const AOptions: TGenerationOptions): TReplyGraph;
+var
+  LStates: TPathStates;
+  LPaths: TProposals;
+  LCache: TExplorationCache;
+  LCount: Integer;
+  LParent: Integer;
+  LBest: Integer;
+  LLeaf: Integer;
+  LDepth: Integer;
+  LComplete: Double;
+  LTruncated: Boolean;
+  LReason: TGenerationReason;
+  LBudget: TGenerationBudget;
+  LOpen: TReplyNode;
+  LSelected: Integer;
+  LIndex: Integer;
+  LAttempts: Integer;
+  LSolved: TCollapseState;
+
+  procedure RememberOpen(const AActive: TActivation; const APrefix: RawByteString);
+  var
+    LNext: TPredictions;
+  begin
+    LOpen := Default(TReplyNode);
+    LNext := Predict(AActive.Islands, APrefix, AHistory);
+    if Length(LNext) > 0 then
+    begin
+      LOpen.Cue := LNext[0].Link.Cue;
+      LOpen.Domain := OriginalDomain(AActive, LOpen.Cue);
+    end;
+  end;
+
+  function PreferPartial(const ALeft, ARight: Integer): Boolean;
+  var
+    LLength: Integer;
+  begin
+    if ARight < 0 then
+    begin
+      Exit(True);
+    end;
+    LLength := Length(LPaths[ALeft].Text);
+    if LLength <> Length(LPaths[ARight].Text) then
+    begin
+      Exit(LLength > Length(LPaths[ARight].Text));
+    end;
+    Result := LPaths[ALeft].LogScore / Max(1, LLength) >
+      LPaths[ARight].LogScore / Max(1, Length(LPaths[ARight].Text));
+  end;
+
+  procedure AddChoice(const AParent: Integer; const AChoice: TPrediction;
+    const ADomain: TMuseSpans; const AStop: Boolean);
+  var
+    LScore: Double;
+    LNode: TReplyNode;
+  begin
+    LScore := SegmentScore(AChoice.Probability, AChoice.StopChance, AStop);
+    if LScore <= 0 then
+    begin
+      Exit;
+    end;
+    if LCount >= MaximumPathStates then
+    begin
+      LTruncated := True;
+      Exit;
+    end;
+    LNode := Default(TReplyNode);
+    LNode.Domain := ADomain;
+    LNode.Parent := LDepth - 1;
+    AssignChoice(LNode, AChoice);
+    LPaths[LCount].Node := LNode;
+    LPaths[LCount].LogScore := Ln(LScore);
+    if AParent >= 0 then
+    begin
+      LPaths[LCount].Text := LPaths[AParent].Text + LNode.Value;
+      LPaths[LCount].LogScore := LPaths[LCount].LogScore + LPaths[AParent].LogScore;
+    end
+    else
+    begin
+      LPaths[LCount].Text := LNode.Value;
+    end;
+    LStates[LCount].Parent := AParent;
+    LStates[LCount].Layer := LDepth;
+    LStates[LCount].Weight := LScore;
+    LStates[LCount].Terminal := AStop;
+    if AStop then
+    begin
+      LComplete := Max(LComplete, LPaths[LCount].LogScore);
+    end
+    else if PreferPartial(LCount, LBest) then
+    begin
+      LBest := LCount;
+      LBudget := gbRounds;
+      LReason := grBudget;
+      LOpen := Default(TReplyNode);
+    end;
+    Inc(LCount);
+  end;
+
+  procedure Propose(const AParent: Integer; var AReply: TReplyGraph);
+  var
+    LPrefix: RawByteString;
+    LActive: TActivation;
+    LChoices: TPredictions;
+    LChoice: TPrediction;
+    LMask: TMuseSpans;
+    LRemaining: Integer;
+    LFailure: TGenerationReason;
+    LLimit: TGenerationBudget;
+    LPick: Integer;
+    LExtent: Integer;
+    LSame: Boolean;
+  begin
+    LPrefix := APrompt;
+    LRemaining := AOptions.MaxBytes;
+    if AParent >= 0 then
+    begin
+      LPrefix := LPrefix + LPaths[AParent].Text;
+      Dec(LRemaining, Length(LPaths[AParent].Text));
+    end;
+    LActive := ExploreCached(AReader, LPrefix, AHistory, nil, AOptions.Lookup,
+      AOptions.Mask, LCache);
+    ObserveRead(AReply, LActive);
+    LLimit := gbNone;
+    LFailure := Available(LActive, LPrefix, AHistory, nil, LRemaining, LChoices, LLimit);
+    if LFailure <> grComplete then
+    begin
+      if AParent = LBest then
+      begin
+        LReason := LFailure;
+        LBudget := LLimit;
+        RememberOpen(LActive, LPrefix);
+      end;
+      Exit;
+    end;
+    LMask := OriginalDomain(LActive, LChoices[0].Link.Cue);
+    if Length(LChoices) > MaximumPathStates - LCount then
+    begin
+      LExtent := Length(LChoices[0].Link.Value);
+      LSame := True;
+      for LChoice in LChoices do
+      begin
+        LSame := LSame and (Length(LChoice.Link.Value) = LExtent) and
+          (LChoice.StopChance = 1);
+      end;
+      if LSame and (CollapseExtent(LChoices, LExtent, NodeSeed(AOptions.Seed, LDepth),
+        AOptions.MaxBacktracks, LPick) = csResolved) then
+      begin
+        AddChoice(AParent, LChoices[LPick], LMask, True);
+        Exit;
+      end;
+    end;
+    for LChoice in LChoices do
+    begin
+      AddChoice(AParent, LChoice, LMask, True);
+      if LChoice.Link.Value <> '' then
+      begin
+        AddChoice(AParent, LChoice, LMask, False);
+      end;
+    end;
+    if (LBest >= 0) and (LStates[LBest].Parent = AParent) and
+      (LDepth + 1 = AOptions.MaxRounds) then
+    begin
+      { Reuse only already activated links at the round boundary. }
+      RememberOpen(LActive, APrompt + LPaths[LBest].Text);
+    end;
+  end;
+
 begin
-  Result := RunRounds(AReader, APrompt, AHistory, AOptions, Default(TReplyGraph), True);
+  CheckOptions(AReader, AOptions);
+  Result := Default(TReplyGraph);
+  Result.ModelId := AReader.ModelId;
+  Result.Revision := AReader.Revision;
+  Result.Diagnostics.ReadStatus := rsReady;
+  Result.Uncertainty := 1;
+  LCache := Default(TExplorationCache);
+  SetLength(LStates, MaximumPathStates);
+  SetLength(LPaths, MaximumPathStates);
+  LOpen := Default(TReplyNode);
+  LBest := -1;
+  LCount := 0;
+  LDepth := 0;
+  LAttempts := 0;
+  LReason := grNoEvidence;
+  LBudget := gbNone;
+  LTruncated := False;
+  LComplete := NegInfinity;
+  Result.Rounds := 1;
+  Propose(-1, Result);
+  LParent := 0;
+  while (LParent < LCount) and not LTruncated do
+  begin
+    LDepth := LStates[LParent].Layer + 1;
+    if not LStates[LParent].Terminal and (LDepth < AOptions.MaxRounds) and
+      (LPaths[LParent].LogScore >= LComplete) then
+    begin
+      if LDepth < Result.Rounds then
+      begin
+        Inc(LAttempts);
+      end;
+      if LAttempts > AOptions.MaxBacktracks then
+      begin
+        LBudget := gbBacktracks;
+        LReason := grBudget;
+        Break;
+      end;
+      Result.Rounds := LDepth + 1;
+      Propose(LParent, Result);
+    end;
+    Inc(LParent);
+  end;
+  if LTruncated then
+  begin
+    LReason := grBudget;
+    LBudget := gbExtent;
+  end;
+  SetLength(LStates, LCount);
+  LSelected := LBest;
+  if LComplete <> NegInfinity then
+  begin
+    LSolved := CollapsePaths(LStates, AOptions.Seed, AOptions.MaxBacktracks, LLeaf);
+    if (LSolved = csResolved) and (LPaths[LLeaf].LogScore < LComplete) then
+    begin
+      { A second pass tightens only the terminal objective. Interior
+        alternatives and their learned adjacency remain available. }
+      for LIndex := 0 to High(LStates) do
+      begin
+        if LPaths[LIndex].LogScore < LComplete then
+        begin
+          LStates[LIndex].Terminal := False;
+        end;
+      end;
+      LSolved := CollapsePaths(LStates, AOptions.Seed, AOptions.MaxBacktracks, LLeaf);
+    end;
+    if LSolved = csResolved then
+    begin
+      LSelected := LLeaf;
+      LReason := grComplete;
+      LBudget := gbNone;
+    end
+    else if LSolved = csLimit then
+    begin
+      LReason := grBudget;
+      LBudget := gbBacktracks;
+    end
+    else
+    begin
+      LReason := grContradiction;
+    end;
+  end;
+  Result.Reason := LReason;
+  Result.Diagnostics.Budget := LBudget;
+  if LSelected >= 0 then
+  begin
+    Result.HasCandidate := True;
+    Result.Output := LPaths[LSelected].Text;
+    Result.Uncertainty := 0;
+    SetLength(Result.Nodes, LStates[LSelected].Layer + 1);
+    while LSelected >= 0 do
+    begin
+      Result.Nodes[LStates[LSelected].Layer] := LPaths[LSelected].Node;
+      Result.Uncertainty := Max(Result.Uncertainty, 1 - LPaths[LSelected].Node.Strength);
+      LSelected := LStates[LSelected].Parent;
+    end;
+    if Result.Reason <> grComplete then
+    begin
+      LOpen.Open := True;
+      LOpen.Parent := High(Result.Nodes);
+      SetLength(Result.Nodes, Length(Result.Nodes) + 1);
+      Result.Nodes[High(Result.Nodes)] := LOpen;
+      Result.Unresolved := 1;
+    end;
+  end;
 end;
 
 function RefineGraph(const AReader: TMuseReader; const APrompt: RawByteString;
   const AHistory: TMuseSpans; const AOptions: TGenerationOptions;
   const AGraph: TReplyGraph): TReplyGraph;
+var
+  LCurrent: TReplyNodes;
+  LNext: TReplyNodes;
+  LSeen: array of TReplyNodes;
+  LCache: TExplorationCache;
+  LActive: TActivation;
+  LContext: TMuseSpans;
+  LPartial: TMuseSpans;
+  LCue: RawByteString;
+  LOutput: RawByteString;
+  LChoices: TPredictions;
+  LAllowed: TPredictions;
+  LChoice: TPrediction;
+  LScore: Double;
+  LBestScore: Double;
+  LMax: Double;
+  LIndex: Integer;
+  LOther: Integer;
+  LSelected: Integer;
+  LExtent: Integer;
+  LReason: TGenerationReason;
+  LUncertainty: Double;
+  LChanged: Integer;
+  LStable: Boolean;
+  LDomain: TMuseSpans;
 begin
-  Result := RunRounds(AReader, APrompt, AHistory, AOptions, AGraph, False);
+  CheckOptions(AReader, AOptions);
+  Result := Default(TReplyGraph);
+  Result.ModelId := AReader.ModelId;
+  Result.Revision := AReader.Revision;
+  Result.Uncertainty := 1;
+  Result.Diagnostics.ReadStatus := rsReady;
+  Result.Reason := grIncompatible;
+  if ((AGraph.ModelId <> '') and (AGraph.ModelId <> Result.ModelId)) or
+    ((AGraph.Revision <> '') and (AGraph.Revision <> Result.Revision)) then
+  begin
+    Exit;
+  end;
+  LCurrent := Copy(AGraph.Nodes);
+  if Length(LCurrent) = 0 then
+  begin
+    AppendOpen(LCurrent);
+  end;
+  LOutput := '';
+  for LIndex := 0 to High(LCurrent) do
+  begin
+    if (LCurrent[LIndex].Parent < -1) or (LCurrent[LIndex].Parent >= LIndex) or
+      ((Length(LCurrent[LIndex].Domain) > 0) and
+      (not LCurrent[LIndex].Open or (LCurrent[LIndex].Value <> '')) and
+      not ContainsValue(LCurrent[LIndex].Domain, LCurrent[LIndex].Value)) then
+    begin
+      Exit;
+    end;
+    if not LCurrent[LIndex].Open then
+    begin
+      LOutput := LOutput + LCurrent[LIndex].Value;
+    end;
+  end;
+  if AGraph.HasCandidate and ((LOutput <> AGraph.Output) or
+    (Length(LOutput) > AOptions.MaxBytes)) then
+  begin
+    Exit;
+  end;
+  Result.Nodes := Copy(LCurrent);
+  if AGraph.HasCandidate then
+  begin
+    Result.Output := LOutput;
+    Result.HasCandidate := True;
+    Result.Uncertainty := AGraph.Uncertainty;
+  end;
+  Result.Reason := grBudget;
+  LCache := Default(TExplorationCache);
+  LBestScore := NegInfinity;
+  LSeen := nil;
+  while Result.Rounds < AOptions.MaxRounds do
+  begin
+    Inc(Result.Rounds);
+    SetLength(LPartial, 2 * Length(LCurrent));
+    for LIndex := 0 to High(LCurrent) do
+    begin
+      LPartial[2 * LIndex] := LCurrent[LIndex].Cue;
+      LPartial[2 * LIndex + 1] := LCurrent[LIndex].Value;
+    end;
+    LActive := ExploreCached(AReader, APrompt, AHistory, LPartial, AOptions.Lookup,
+      AOptions.Mask, LCache);
+    ObserveRead(Result, LActive);
+    LNext := Copy(LCurrent);
+    LOutput := '';
+    LScore := 0;
+    LChanged := 0;
+    LUncertainty := 0;
+    LReason := grComplete;
+    for LIndex := 0 to High(LCurrent) do
+    begin
+      LCue := LCurrent[LIndex].Cue;
+      if LCurrent[LIndex].Parent >= 0 then
+      begin
+        LCue := LCurrent[LCurrent[LIndex].Parent].Value;
+      end
+      else if LCue = '' then
+      begin
+        LCue := APrompt;
+      end;
+      LContext := Copy(AHistory);
+      SetLength(LContext, Length(AHistory) + Length(LCurrent) + 1);
+      if LCue <> APrompt then
+      begin
+        LContext[High(LContext)] := APrompt;
+      end;
+      for LOther := 0 to High(LCurrent) do
+      begin
+        if LOther <> LIndex then
+        begin
+          LContext[Length(AHistory) + LOther] := LCurrent[LOther].Value;
+        end;
+      end;
+      LDomain := LCurrent[LIndex].Domain;
+      if (LCurrent[LIndex].Parent >= 0) and (LCue <> LCurrent[LIndex].Cue) then
+      begin
+        LDomain := nil;
+      end;
+      LReason := Available(LActive, LCue, LContext, LDomain,
+        AOptions.MaxBytes - Length(LOutput), LChoices, Result.Diagnostics.Budget);
+      if LReason <> grComplete then
+      begin
+        Break;
+      end;
+      if Length(LDomain) = 0 then
+      begin
+        LDomain := OriginalDomain(LActive, LChoices[0].Link.Cue);
+      end;
+      LNext[LIndex].Domain := LDomain;
+      LMax := LChoices[0].Probability;
+      LAllowed := nil;
+      LExtent := 0;
+      for LChoice in LChoices do
+      begin
+        if LChoice.Probability = LMax then
+        begin
+          SetLength(LAllowed, Length(LAllowed) + 1);
+          LAllowed[High(LAllowed)] := LChoice;
+          LExtent := Max(LExtent, Length(LChoice.Link.Value));
+        end;
+      end;
+      LSelected := -1;
+      for LOther := 0 to High(LAllowed) do
+      begin
+        LChoice := LAllowed[LOther];
+        if not LCurrent[LIndex].Open and (Length(LChoice.Link.Value) = LExtent) and
+          (LCurrent[LIndex].Value = LChoice.Link.Value) and
+          (LCurrent[LIndex].Given = LChoice.Link.Given) and
+          (LCurrent[LIndex].Source = LChoice.Source) and
+          (LCurrent[LIndex].Target = LChoice.Link.Target) then
+        begin
+          LSelected := LOther;
+          Break;
+        end;
+      end;
+      if (LSelected < 0) and (CollapseExtent(LAllowed, LExtent,
+        NodeSeed(AOptions.Seed, LIndex), AOptions.MaxBacktracks, LSelected)
+        <> csResolved) then
+      begin
+        LReason := grContradiction;
+        Break;
+      end;
+      AssignChoice(LNext[LIndex], LAllowed[LSelected]);
+      if not LCurrent[LIndex].Open and (LCurrent[LIndex].Value <> LNext[LIndex].Value) then
+      begin
+        Inc(LChanged);
+      end;
+      LOutput := LOutput + LNext[LIndex].Value;
+      LScore := LScore + Ln(LNext[LIndex].Strength);
+      LUncertainty := Max(LUncertainty, 1 - LNext[LIndex].Strength);
+    end;
+    if LReason <> grComplete then
+    begin
+      Result.Reason := LReason;
+      Break;
+    end;
+    Inc(Result.Reopened, LChanged);
+    LStable := SameNodes(LCurrent, LNext) or (Length(LCurrent) = 1);
+    LScore := LScore / Max(1, Length(LOutput));
+    if LStable or (LScore >= LBestScore) then
+    begin
+      LBestScore := LScore;
+      Result.HasCandidate := True;
+      Result.Output := LOutput;
+      Result.Nodes := LNext;
+      Result.Uncertainty := LUncertainty;
+    end;
+    if LStable then
+    begin
+      Result.Reason := grComplete;
+      Break;
+    end;
+    for LIndex := 0 to High(LSeen) do
+    begin
+      if SameNodes(LSeen[LIndex], LNext) then
+      begin
+        Result.Reason := grRepeated;
+        Break;
+      end;
+    end;
+    if Result.Reason = grRepeated then
+    begin
+      Break;
+    end;
+    SetLength(LSeen, Length(LSeen) + 1);
+    LSeen[High(LSeen)] := LNext;
+    LCurrent := LNext;
+  end;
+  if (Result.Reason = grBudget) and (Result.Diagnostics.Budget = gbNone) then
+  begin
+    Result.Diagnostics.Budget := gbRounds;
+  end;
+  for LIndex := 0 to High(Result.Nodes) do
+  begin
+    Inc(Result.Unresolved, Ord(Result.Nodes[LIndex].Open));
+  end;
+end;
+
+function ContinueGraph(const AReader: TMuseReader; const APrompt: RawByteString;
+  const AHistory: TMuseSpans; const AOptions: TGenerationOptions;
+  const APrior: TReplyGraph): TReplyGraph;
+var
+  LHistory: TMuseSpans;
+  LNode: TReplyNode;
+  LCount: Integer;
+  LChoice: RawByteString;
+  LMatch: RawByteString;
+  LMatches: Integer;
+
+  procedure Remember(const AValue: RawByteString);
+  var
+    LIndex: Integer;
+  begin
+    if AValue <> '' then
+    begin
+      for LIndex := Length(AHistory) to LCount - 1 do
+      begin
+        if LHistory[LIndex] = AValue then
+        begin
+          Exit;
+        end;
+      end;
+      LHistory[LCount] := AValue;
+      Inc(LCount);
+    end;
+  end;
+
+begin
+  if (AReader = nil) or (APrior.ModelId <> AReader.ModelId) or
+    (APrior.Revision <> AReader.Revision) then
+  begin
+    Result := Default(TReplyGraph);
+    Result.Reason := grIncompatible;
+    Result.Uncertainty := 1;
+    Exit;
+  end;
+  LHistory := Copy(AHistory);
+  LCount := Length(LHistory);
+  SetLength(LHistory, LCount + Length(APrior.Nodes) + 1);
+  Remember(APrior.Output);
+  for LNode in APrior.Nodes do
+  begin
+    if not LNode.Open then
+    begin
+      Remember(LNode.Value);
+    end
+    else
+    begin
+      { A unique surviving alternative, or a choice explicitly grounded
+        by the new prompt, can condition the reply without rewriting a turn. }
+      LMatches := 0;
+      for LChoice in LNode.Domain do
+      begin
+        if (Length(LNode.Domain) = 1) or
+          ((LChoice <> '') and (Pos(LChoice, APrompt) > 0)) then
+        begin
+          Inc(LMatches);
+          LMatch := LChoice;
+        end;
+      end;
+      if LMatches = 1 then
+      begin
+        Remember(LMatch);
+      end;
+    end;
+  end;
+  SetLength(LHistory, LCount);
+  Result := Generate(AReader, APrompt, LHistory, AOptions);
 end;
 
 end.

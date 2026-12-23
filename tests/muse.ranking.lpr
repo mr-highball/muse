@@ -79,6 +79,10 @@ begin
   LFirst := Choose(LModel, '1. When? 2. Where?', CQuestion, CList, CAnswer);
   LSecond := Choose(LModel, 'Q? A! Q? A!', CQuestion, CList, CAnswer);
   Check((LFirst = CList) and (LSecond = CAnswer), 'Question form regression');
+  Check((Choose(LModel, '1. Who? 2. How?', 'What is the sum of two and two?>',
+    CList, CAnswer) = CList) and
+    (Choose(LModel, 'Q? A! Q? A!', 'What is the sum of two and two?>',
+    CList, CAnswer) = CAnswer), 'Held-out question paraphrase changed the requested form');
   WriteLn('question form=', Ord(LFirst = CList) + Ord(LSecond = CAnswer),
     '/2 factual match on answer turn=', Ord(LSecond = '4'), '/1 (fixed choices)');
 end;

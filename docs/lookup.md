@@ -1,37 +1,36 @@
 # Adaptive island lookup
 
-`Explore` turns prompt bytes, prior frames and controlled partial-output frames
-into a query-local active set. It probes Argo's span index, opens matching
-islands and follows learned links by descending strength. The reader remains
-pinned to one model revision throughout a request.
+`Explore` maps prompt bytes, prior frames and partial replies to a request-local
+graph through a revision-pinned [Argo reader](argo.md). It interleaves the
+three streams, starting with recent positions and short suffixes. Repeated
+spans consume one probe. A separate work bound prevents a long repetitive
+input from monopolizing lookup.
 
-A link is active when its cue is the matched bridge or appears in the supplied
-evidence, its optional `Given` span appears in the prompt/history/partial output,
-and its learned strength is positive. A query-local `TBridgeMask` can disable
-one source/target edge for a causal comparison. It changes neither the persisted
-island nor a cached copy.
+Queue entries are keyed by **island and matched span**. Traversal prefers
+shallower paths, then stronger evidence. Returning to a different span in
+an open island can activate its outgoing links without another artifact read.
+The visited keys bound cycles. A query-local `TBridgeMask` can remove one
+source/target connection for an ablation. Conditions matched in the prompt
+must precede the prompt hit. History and partial-output frames can also
+activate bridges. Prediction applies its own positional and recency checks.
 
-The trace records why each lookup occurred and distinguishes matches, opened
-islands, absent spans, reused islands, inactive links, unavailable reads and
-budget pruning. `Limited` means a probe, island, link or depth budget prevented
-further exploration. `Unavailable` means indexed evidence existed but could not
-be read. An absent span produces a separate event.
+The default limits are 1,024 distinct probes, 64 island opens, 4,096 active
+links and depth 3. Unrelated or inactive links consume a separate scan
+allowance of `max(65536, 32 × Links)`. `Limited` records truncation.
+`Unavailable` and `ReadStatus` preserve storage errors, with separate
+events for absent evidence. Inspect the trace for the triggering frame,
+offset, cause, island, parent, depth and action.
 
-Probe, island, link and depth budgets bound common spans, fanout and cycles.
-Visited and queued island IDs are opened at most once per exploration. Added
-unrelated islands may enlarge index pages, but they must not increase decoded
-islands in proportion to total model size. `TArgoReadStats` reports physical
-manifest/page/artifact reads, bytes, decoded islands, cache hits, evictions and
-elapsed milliseconds so cold, warm and topic-switch behavior can be compared.
+`ExploreCached` reuses a bounded set of successful raw island reads and
+resolved or absent span IDs for one reader, model and revision within a
+request. Each pass rebuilds the filtered graph as evidence changes.
+Activation counts are logical. `TArgoReadStats` measures transport reads,
+bytes, cache hits, evictions and decodes. A warm reader can do no physical
+reads while processing many active spans. Root bytes can still grow with
+total model size.
 
-The M08 test persists a small and a 160-island-expanded revision with the real
-Argo writer. Marsh and building-site cues activate different bridges while a
-fixed local suffix remains present. It checks bridge ablation/restoration,
-partial-output activation, unavailable reads, rare and common probes, fanout,
-cycles and cold/warm/topic-switch costs. A separate model produced by the raw
-byte learner is persisted and routed through the same Argo path.
-
-Activation is transient. Prompt, history and partial-output bytes are not stored
-inside Argo and cannot alter a manifest, island or learned link. M09 can feed
-successive partial outputs into the same contract while keeping collapse state
-and private graph data on the requesting machine.
+Run `./build.ps1 -Tests routing`. Tests compare learned grouped and flattened
+versions of the same evidence, add 4,096 unrelated islands, switch topics,
+ablate and restore a bridge, exercise every limit, and compare artifact
+digests before and after retrieval. Generation leaves training counts and
+island membership unchanged.

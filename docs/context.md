@@ -1,64 +1,101 @@
 # Context snapshots and sessions
 
-`muse.context` preserves conversation bytes and a generated reply graph without
-changing the learned model. It uses the public `muse.generation` contract and saves
-portable decisions independently of live WFC solver state.
+`muse.context` owns reusable conversation state without changing a learned
+model. A snapshot contains immutable authored bytes plus the actual reply graph
+that generation can continue. Sessions are only a convenience pointer to the
+latest snapshot; explicit snapshots remain the authoritative API.
 
-## API
+## Continuation and roles
 
-- `StartContext` generates the first reply and stores two authored frames
-  containing the caller prompt and Muse output. Its snapshot can be passed
-  directly to `ContinueContext` without a session. Empty prompts and empty successful outputs are
-  retained as real frames.
-- `ContinueContext` takes an explicit immutable snapshot. It reconstructs the
-  ordered history from the stored frame bytes and calls `Generate` with the new
-  prompt and options.
-- `ContinueContextReference` resolves an opaque reference through
-  `TContextStore`. A missing reference returns `csMissing` and leaves the
-  parent unchanged.
-- `TContextSession` is optional convenience state. It stores only the latest
-  reference and publishes a new snapshot after a successful continuation.
-- `EncodeContextSnapshot` and `DecodeContextSnapshot` provide restart-safe
-  binary persistence. They preserve frame authorship, empty and arbitrary byte
-  strings, parent reference, model identity, graph nodes and domains, unresolved
-  state, and generation/lookup settings.
+`StartContext` records one caller/Muse pair. `ContinueContext` enforces complete,
+strictly alternating pairs and branches from an immutable parent. On the same
+model revision it calls `ContinueGraph`, passing the prior graph and history
+before its final Muse frame. The graph therefore supplies that final output,
+unique closed component spans and unresolved choices without repeating identical
+spans. On another revision it
+calls `Generate` over every original frame byte and the new prompt: revision-local
+island IDs are never copied across the boundary.
 
-Snapshots are copied deeply before storage or retrieval. Branches therefore
-share history by value and cannot mutate their parent or siblings. The in-memory
-store is not an account boundary and is not thread-safe. A service must enforce
-ownership and synchronize access.
+Authors are structural metadata, not hidden text tokens. Each version 2 frame
+stores its turn ID, author, raw bytes, producing model/revision, and (for Muse
+frames) candidate/reason metadata. Caller frames have no outcome. A decoded
+snapshot with missing, reordered or forged roles is invalid. No caller or Muse
+byte is silently added to learning evidence.
 
-## Revision changes
+`RebindContext` explicitly rebuilds a saved conversation against a pinned reader
+without accepting a new caller turn. A successful rebind has the old snapshot as
+its parent, preserves all authored frames byte-for-byte, and replaces only the
+revision-bound graph and options. If the target would regenerate the final turn
+differently, rebinding publishes a neutral, node-free target graph whose output
+is the original Muse frame. The next turn can use those bytes as history without
+carrying stale source-revision assignments.
 
-Every continuation calls `Generate`. If the reader uses another model or
-revision, `muse.context` marks the operation as rebound and reconstructs links
-from the original authored bytes under that reader. It does not restore prior
-island IDs, latent states, assignments, exclusions, or random state. The new
-graph must identify the target reader. An unavailable or incompatible rebuild
-returns a diagnostic and leaves the source snapshot byte-identical.
+## Outcome and persistence contract
 
-Prior Muse outputs are context only. This API has no learner call and does not
-turn prompts or replies into model evidence.
+Use the following priority order for a new turn. Validate the parent and
+request first. A valid candidate wins over incidental lookup warnings.
+Persist the caller and Muse frames together only for `csReady`. Retry from
+the original parent in `RetryReference` (empty for a fresh chat), using an
+authorized service-side handle. A failed turn can have a separate request
+log entry. It never advances the branch tip.
 
-## Limits and identity
+| Native outcome | Context status | Save and advance | Nyx response |
+| --- | --- | --- | --- |
+| Candidate, `grComplete`, including zero bytes | `csReady` | Yes | Show the reply. For zero bytes show “Empty reply”. |
+| Complete, `LookupLimited` or `LookupUnavailable` | `csReady` | Yes | Keep the reply. Show “Limited search” or “Some model data unavailable” in details. |
+| Candidate with budget, contradiction, repetition, outage or missing evidence | `csReady` | Yes | Keep best bytes and open nodes. Show “Partial reply” and Retry. |
+| No candidate, damaged read | `csDamaged` | No | “Model data failed verification. Ask an administrator.” |
+| No candidate, incompatible revision or reader | `csIncompatible` | No | “This branch cannot be used with the selected model.” |
+| No candidate, unavailable reader | `csUnavailable` | No | “The model is temporarily unavailable. Try again.” |
+| No candidate, lookup budget | `csNoCandidate` | No | “Search limit reached. Retry with a larger budget.” |
+| No candidate, other budget | `csNoCandidate` | No | “Reply limit reached. Retry with a larger budget.” |
+| No candidate, contradiction, repetition or no evidence | `csNoCandidate` | No | “Muse could not form a reply. Edit the prompt or retry.” |
+| Missing reference | `csMissing` | No | “This branch is no longer available.” |
+| Invalid snapshot | `csInvalidSnapshot` | No | “This saved conversation failed integrity checks.” |
+| No room for another pair | `csFrameLimit` | No | “This conversation reached its turn limit. Start a new chat.” |
+| Encoded-size limit | `csTooLarge` | No | “This conversation is too large to save. Start a new chat.” |
 
-The version 1 snapshot allows 4,096 frames, 16 MiB of encoded data and 65,536
-nodes or entries in a node domain. Generated `ctx-*` references use the SHA-256
-digest of the encoded snapshot before its reference is filled in. The store
-compares complete bytes on a collision. A reference identifies a snapshot.
-Authorization belongs to the calling service.
+Keep the composer unchanged on failures. Never try an inaccessible or corrupt
+parent automatically. A user can choose a different authorized parent or a
+fresh chat. A rebind creates a branch snapshot without appending a turn. Show
+the model change once, including for a neutral rebind. Preserve the exact
+read status and budget in diagnostics, away from transcript bytes.
 
-## Native checks
+## Persistence and validation
 
-The normal test covers empty frames, nonempty generation, explicit/session
-parity, branch isolation, revision rebinding, unavailable models and malformed
-snapshots. Run the restart check in two processes.
+Snapshot version 2 is length-delimited and binary-safe, including NUL and high
+bytes. The encoder grows its buffer geometrically and the decoder copies byte
+ranges in blocks. Limits are 4,096 frames, 65,536 graph nodes/domain entries and
+16 MiB encoded bytes.
 
-```text
-muse.sessions emit build/m10/context.snapshot
-muse.sessions verify build/m10/context.snapshot
-```
+The `ctx-*` reference is SHA-256 over a canonical encoding with the reference
+field empty. Decode and `TContextStore.Add` recompute it. They also reject:
 
-The verification resumes the saved `dawn -> boat` reply with the identical
-prompt `next` through both explicit and session APIs. Both must produce the
-history-conditioned output `port`, while the saved frames remain unchanged.
+- non-finite graph scores and stop chances outside `0..1`;
+- negative counters or generation/lookup limits, and `MaxRounds < 1`;
+- forward or out-of-range parent links;
+- graph/snapshot identity disagreement, invalid enums, trailing bytes, and
+  malformed frame order.
+
+Version 1 snapshots are intentionally not interpreted as version 2 because they
+lack per-turn outcomes and cannot prove the role/graph invariants. A service
+upgrading old data should replay its original authored turns against a pinned
+revision and publish a new version 2 snapshot.
+
+Snapshots and store reads are deep copies, so sibling branches cannot mutate a
+parent or one another. The in-memory store is neither an account boundary nor
+thread-safe; a service must enforce ownership and synchronization.
+
+## Native evidence
+
+`muse.sessions` covers explicit/session parity, fork isolation, restart,
+authorship and per-turn metadata, no-candidate retry behavior, binary frames,
+digest forgery, invalid numeric/options data, revision rebinding and unavailable
+readers. Its `emit` and `verify` modes exercise a restart in separate processes.
+
+`muse.pipeline` trains and publishes two real Argo revisions, saves two branches,
+forked from one shared parent for `dawn` and `train`, reopens them cold, and
+obtains distinct NUL/high-byte replies from the same follow-up prompt. The target
+revision has different learned island membership. Every resumed binding is read
+back from that target, the shared parent remains byte-identical, and branching
+does not alter the immutable Argo manifest.

@@ -12,8 +12,11 @@ program MuseRouting;
 uses
   Classes,
   SysUtils,
+  argo.hash,
   argo.store,
   muse.checks,
+  muse.evaluation,
+  muse.generation,
   muse.learning,
   muse.lookup,
   muse.model;
@@ -23,8 +26,10 @@ type
   private
     FInner: TMuseReader;
     FUnavailable: Cardinal;
+    FStatus: TReadStatus;
   public
-    constructor Create(const AInner: TMuseReader; const AUnavailable: Cardinal);
+    constructor Create(const AInner: TMuseReader; const AUnavailable: Cardinal;
+      const AStatus: TReadStatus = rsUnavailable);
     function ModelId: String; override;
     function Revision: String; override;
     function MaxSpan: Integer; override;
@@ -32,12 +37,81 @@ type
     function ReadIsland(const AId: Cardinal; out AIsland: TMuseIsland): TReadStatus; override;
   end;
 
+function FileDigest(const APath: String): String;
+var
+  LBytes: TBytes;
+  LStream: TFileStream;
+begin
+  LStream := TFileStream.Create(APath, fmOpenRead or fmShareDenyWrite);
+  try
+    Check(LStream.Size <= High(Integer), 'Manifest is unexpectedly large');
+    SetLength(LBytes, Integer(LStream.Size));
+    if Length(LBytes) > 0 then
+    begin
+      LStream.ReadBuffer(LBytes[0], Length(LBytes));
+    end;
+  finally
+    LStream.Free;
+  end;
+  Result := ArgoSha256(LBytes);
+end;
+
+procedure AddArtifactDigests(const ADirectory, AMask: String;
+  const AItems: TStringList);
+var
+  LFound: TSearchRec;
+begin
+  if FindFirst(IncludeTrailingPathDelimiter(ADirectory) + AMask,
+    faAnyFile and not faDirectory, LFound) = 0 then
+  begin
+    repeat
+      AItems.Add(LFound.Name + '=' + FileDigest(
+        IncludeTrailingPathDelimiter(ADirectory) + LFound.Name));
+    until FindNext(LFound) <> 0;
+    FindClose(LFound);
+  end;
+end;
+
+function ArtifactsDigest(const ARoot: String): String;
+const
+  CRevisions: array[0..7] of String =
+    ('small', 'large', 'huge', 'singletons', 'one', 'learned',
+    'learned-grouped', 'learned-flat');
+var
+  LBytes: TBytes;
+  LItems: TStringList;
+  LRevision: String;
+  LText: RawByteString;
+begin
+  LItems := TStringList.Create;
+  try
+    LItems.Sorted := True;
+    AddArtifactDigests(IncludeTrailingPathDelimiter(ARoot) + 'objects',
+      '*.argo', LItems);
+    for LRevision in CRevisions do
+    begin
+      AddArtifactDigests(IncludeTrailingPathDelimiter(ARoot) + 'revisions' +
+        PathDelim + LRevision, '*.argo', LItems);
+    end;
+    LText := RawByteString(LItems.Text);
+    SetLength(LBytes, Length(LText));
+    if Length(LText) > 0 then
+    begin
+      Move(LText[1], LBytes[0], Length(LText));
+    end;
+    Result := ArgoSha256(LBytes);
+  finally
+    LItems.Free;
+  end;
+end;
+
 constructor TUnavailableReader.Create(const AInner: TMuseReader;
-  const AUnavailable: Cardinal);
+  const AUnavailable: Cardinal; const AStatus: TReadStatus);
 begin
   inherited Create;
   FInner := AInner;
   FUnavailable := AUnavailable;
+  FStatus := AStatus;
 end;
 
 function TUnavailableReader.ModelId: String;
@@ -67,9 +141,31 @@ begin
   if AId = FUnavailable then
   begin
     AIsland := Default(TMuseIsland);
-    Exit(rsUnavailable);
+    Exit(FStatus);
   end;
   Result := FInner.ReadIsland(AId, AIsland);
+end;
+
+procedure CheckReadFailures(const AReader: TMuseReader);
+var
+  LStatus: TReadStatus;
+  LFailing: TUnavailableReader;
+  LReply: TReplyGraph;
+begin
+  for LStatus in [rsUnavailable, rsDamaged, rsIncompatible] do
+  begin
+    LFailing := TUnavailableReader.Create(AReader, 1, LStatus);
+    try
+      LReply := Generate(LFailing, 'crane', nil, DefaultGenerationOptions);
+      Check(not LReply.HasCandidate and (LReply.Uncertainty = 1) and
+        LReply.Diagnostics.LookupUnavailable and (LReply.Diagnostics.ReadStatus = LStatus)
+        and (LReply.Reason in [grUnavailable, grIncompatible])
+        and ((LReply.Reason = grIncompatible) = (LStatus = rsIncompatible)),
+        'Generation lost the failed reader status');
+    finally
+      LFailing.Free;
+    end;
+  end;
 end;
 
 procedure AddSpan(var AIsland: TMuseIsland; const ASpan: RawByteString);
@@ -95,6 +191,7 @@ begin
   AIsland.Links[LIndex].Value := AValue;
   AIsland.Links[LIndex].Support := ASupport;
   AIsland.Links[LIndex].Conflict := AConflict;
+  AIsland.Links[LIndex].Stops := ASupport;
 end;
 
 function ControlledModel(const AExtras: Integer): TMuseIslands;
@@ -109,6 +206,7 @@ begin
   end;
   AddSpan(Result[0], 'crane');
   AddSpan(Result[0], 'e');
+  AddSpan(Result[0], '0123456789abcdef');
   AddLink(Result[0], 2, 'crane', 'marsh', 'reeds', 9, 1);
   AddLink(Result[0], 3, 'crane', 'site', 'beam', 8, 2);
   AddSpan(Result[1], 'reeds');
@@ -123,6 +221,99 @@ begin
   for LIndex := 0 to AExtras - 1 do
   begin
     AddSpan(Result[7 + LIndex], RawByteString(Format('unique%.3d', [LIndex])));
+  end;
+end;
+
+function AllSingletonsModel(const AExtras: Integer): TMuseIslands;
+begin
+  Result := ControlledModel(AExtras);
+  SetLength(Result, Length(Result) + 1);
+  Result[High(Result)].Id := Length(Result);
+  AddSpan(Result[High(Result)], 'e');
+  SetLength(Result[0].Spans, 1);
+end;
+
+function AllInOneModel(const AExtras: Integer): TMuseIslands;
+var
+  LCopy: TIslandLink;
+  LIsland: TMuseIsland;
+  LLink: TIslandLink;
+  LOriginal: TMuseIslands;
+  LSpan: RawByteString;
+begin
+  LOriginal := ControlledModel(AExtras);
+  Result := nil;
+  SetLength(Result, 1);
+  Result[0].Id := 1;
+  for LIsland in LOriginal do
+  begin
+    for LSpan in LIsland.Spans do
+    begin
+      AddSpan(Result[0], LSpan);
+    end;
+    for LLink in LIsland.Links do
+    begin
+      LCopy := LLink;
+      LCopy.Target := 1;
+      SetLength(Result[0].Links, Length(Result[0].Links) + 1);
+      Result[0].Links[High(Result[0].Links)] := LCopy;
+    end;
+  end;
+end;
+
+function FindSpanIsland(const AIslands: TMuseIslands;
+  const ASpan: RawByteString): Integer;
+var
+  LIndex: Integer;
+  LSpan: RawByteString;
+begin
+  for LIndex := 0 to High(AIslands) do
+  begin
+    for LSpan in AIslands[LIndex].Spans do
+    begin
+      if LSpan = ASpan then
+      begin
+        Exit(LIndex);
+      end;
+    end;
+  end;
+  Result := -1;
+end;
+
+function FlattenModel(const ASource: TMuseIslands): TMuseIslands;
+var
+  LCopy: TIslandLink;
+  LIsland: TMuseIsland;
+  LLink: TIslandLink;
+  LSource: Integer;
+  LSpan: RawByteString;
+  LTarget: Integer;
+begin
+  Result := nil;
+  for LIsland in ASource do
+  begin
+    for LSpan in LIsland.Spans do
+    begin
+      SetLength(Result, Length(Result) + 1);
+      Result[High(Result)].Id := Length(Result);
+      AddSpan(Result[High(Result)], LSpan);
+    end;
+  end;
+  for LIsland in ASource do
+  begin
+    for LLink in LIsland.Links do
+    begin
+      LSource := FindSpanIsland(Result, LLink.Cue);
+      LTarget := FindSpanIsland(Result, LLink.Value);
+      if (LSource >= 0) and (LTarget >= 0) then
+      begin
+        LCopy := LLink;
+        LCopy.Target := Result[LTarget].Id;
+        SetLength(Result[LSource].Links,
+          Length(Result[LSource].Links) + 1);
+        Result[LSource].Links[High(Result[LSource].Links)] := LCopy;
+      end;
+    end;
   end;
 end;
 
@@ -156,11 +347,153 @@ begin
   Result := False;
 end;
 
+function ReedsPreference(const AActivation: TActivation;
+  const APrompt: RawByteString; const AContext: TMuseSpans): Double;
+var
+  LPrediction: TPrediction;
+begin
+  for LPrediction in PredictWithBackoff(AActivation.Islands, APrompt,
+    AContext) do
+  begin
+    if LPrediction.Link.Value = 'reeds' then
+    begin
+      Exit(LPrediction.Preference);
+    end;
+  end;
+  Result := -1;
+end;
+
+procedure CheckTopologyInvariance(const ARoot: String);
+var
+  LActivation: array[0..2] of TActivation;
+  LCandidates: TMuseSpans;
+  LContext: TMuseSpans;
+  LIndex: Integer;
+  LLimits: TLookupLimits;
+  LMask: TBridgeMask;
+  LRank: array[0..2] of TRanking;
+  LReaders: array[0..2] of TArgoStore;
+  LRevisions: array[0..2] of String;
+begin
+  LRevisions[0] := 'small';
+  LRevisions[1] := 'singletons';
+  LRevisions[2] := 'one';
+  LContext := nil;
+  SetLength(LCandidates, 2);
+  LCandidates[0] := 'reeds';
+  LCandidates[1] := 'beam';
+  LLimits := DefaultLookupLimits;
+  LMask := Default(TBridgeMask);
+  for LIndex := 0 to High(LReaders) do
+  begin
+    LReaders[LIndex] := TArgoStore.Create(ARoot, LRevisions[LIndex], 64);
+  end;
+  try
+    for LIndex := 0 to High(LReaders) do
+    begin
+      Check(LReaders[LIndex].OpenStatus = rsReady,
+        'Topology revision did not open');
+      LActivation[LIndex] := Explore(LReaders[LIndex], 'marsh crane',
+        LContext, LContext, LLimits, LMask);
+      LRank[LIndex] := RankCandidates(LActivation[LIndex].Islands,
+        'marsh crane', LContext, LCandidates);
+      Check(LRank[LIndex].Winner = 0,
+        'Topology changed the M06 winning alternative at ' +
+        LRevisions[LIndex] + ': ' + IntToStr(LRank[LIndex].Winner));
+    end;
+    for LIndex := 1 to High(LReaders) do
+    begin
+      Check(Abs(LRank[LIndex].Scores[0] - LRank[0].Scores[0]) < 1E-12,
+        'Topology changed the M06 candidate score');
+      Check(Abs(ReedsPreference(LActivation[LIndex], 'marsh crane',
+        LContext) - ReedsPreference(LActivation[0], 'marsh crane',
+        LContext)) < 1E-12, 'Topology changed exploratory preference');
+    end;
+  finally
+    for LIndex := 0 to High(LReaders) do
+    begin
+      LReaders[LIndex].Free;
+    end;
+  end;
+end;
+
+procedure CheckLearnedGrouping(const ARoot: String);
+var
+  LActivation: array[0..1] of TActivation;
+  LCandidates: TMuseSpans;
+  LEmpty: TMuseSpans;
+  LError: String;
+  LGrouped: TLearningResult;
+  LIndex: Integer;
+  LLimits: TLearningLimits;
+  LLookup: TLookupLimits;
+  LMask: TBridgeMask;
+  LRank: array[0..1] of TRanking;
+  LReaders: array[0..1] of TArgoStore;
+  LSources: array[0..2] of TLearningSource;
+  LStreams: array[0..2] of TStringStream;
+begin
+  LEmpty := nil;
+  LStreams[0] := TStringStream.Create('abc');
+  LStreams[1] := TStringStream.Create('abc');
+  LStreams[2] := TStringStream.Create('abd');
+  try
+    for LIndex := 0 to High(LSources) do
+    begin
+      LSources[LIndex].ContentId := 'group-' + IntToStr(LIndex);
+      LSources[LIndex].Stream := LStreams[LIndex];
+      LSources[LIndex].Selected := True;
+    end;
+    LLimits := Default(TLearningLimits);
+    LLimits.MaxSpan := 1;
+    LLimits.MaxDistance := 4;
+    LGrouped := LearnIslands(LSources, LLimits);
+  finally
+    for LIndex := 0 to High(LStreams) do
+    begin
+      LStreams[LIndex].Free;
+    end;
+  end;
+  Check(TArgoWriter.WriteModel(ARoot, 'routing', 'learned-grouped',
+    LGrouped.Islands, LError), 'Could not write learned grouped model');
+  Check(TArgoWriter.WriteModel(ARoot, 'routing', 'learned-flat',
+    FlattenModel(LGrouped.Islands), LError),
+    'Could not write learned flat model');
+  LReaders[0] := TArgoStore.Create(ARoot, 'learned-grouped', 32);
+  LReaders[1] := TArgoStore.Create(ARoot, 'learned-flat', 32);
+  try
+    Check(LReaders[0].IslandCount < LReaders[1].IslandCount,
+      'Learned grouping fixture did not create different topology');
+    SetLength(LCandidates, 2);
+    LCandidates[0] := 'bc';
+    LCandidates[1] := 'bd';
+    LLookup := DefaultLookupLimits;
+    LMask := Default(TBridgeMask);
+    for LIndex := 0 to High(LReaders) do
+    begin
+      LActivation[LIndex] := Explore(LReaders[LIndex], 'a', LEmpty,
+        LEmpty, LLookup, LMask);
+      LRank[LIndex] := RankCandidates(LActivation[LIndex].Islands, 'a',
+        LEmpty, LCandidates);
+      Check(LRank[LIndex].Winner = 0,
+        'Learned topology lost the reachable winning path');
+    end;
+    Check(Abs(LRank[0].Scores[0] - LRank[1].Scores[0]) < 1E-12,
+      'Learned grouping changed reachable candidate evidence');
+  finally
+    LReaders[1].Free;
+    LReaders[0].Free;
+  end;
+end;
+
 procedure WriteModels(const ARoot: String);
 var
   LError: String;
   LSmall: TMuseIslands;
   LLarge: TMuseIslands;
+  LHuge: TMuseIslands;
+  LOne: TMuseIslands;
+  LSingletons: TMuseIslands;
 begin
   LSmall := ControlledModel(0);
   LLarge := ControlledModel(160);
@@ -168,6 +501,15 @@ begin
     'Could not write small routing model: ' + LError);
   Check(TArgoWriter.WriteModel(ARoot, 'routing', 'large', LLarge, LError),
     'Could not write large routing model: ' + LError);
+  LHuge := ControlledModel(4096);
+  Check(TArgoWriter.WriteModel(ARoot, 'routing', 'huge', LHuge, LError),
+    'Could not write huge routing model: ' + LError);
+  LSingletons := AllSingletonsModel(0);
+  Check(TArgoWriter.WriteModel(ARoot, 'routing', 'singletons',
+    LSingletons, LError), 'Could not write singleton routing model: ' + LError);
+  LOne := AllInOneModel(0);
+  Check(TArgoWriter.WriteModel(ARoot, 'routing', 'one', LOne, LError),
+    'Could not write one-island routing model: ' + LError);
 end;
 
 procedure CheckLearnedStorage(const ARoot: String);
@@ -230,6 +572,8 @@ var
   LMask: TBridgeMask;
   LEmpty: TMuseSpans;
   LPartial: TMuseSpans;
+  LHistory: TMuseSpans;
+  LLongPrompt: RawByteString;
   LMarsh: TActivation;
   LSite: TActivation;
   LAblated: TActivation;
@@ -238,6 +582,12 @@ var
 begin
   LEmpty := nil;
   LPartial := nil;
+  SetLength(LHistory, 1);
+  LHistory[0] := '012345678901234567890123456789marsh' +
+    '0123456789012345678901234567890123456';
+  Check(Length(LHistory[0]) = 72, 'Long-history fixture is not 72 bytes');
+  LLongPrompt := RawByteString(StringOfChar('z', 67)) + 'crane';
+  Check(Length(LLongPrompt) = 72, 'Long-prompt fixture is not 72 bytes');
   LReader := TArgoStore.Create(ARoot, 'large', 256);
   try
     Check(LReader.OpenStatus = rsReady, 'Large routing revision did not open');
@@ -250,10 +600,20 @@ begin
     Check(HasEvent(LMarsh, raInactive, 3),
       'Inactive building-site bridge was not traced');
 
+    LSite := Explore(LReader, 'crane site', LEmpty, LEmpty, LLimits, LMask);
+    Check(not HasIsland(LSite, 3), 'A later prompt condition reached backwards');
     LSite := Explore(LReader, 'site distant words crane', LEmpty,
       LEmpty, LLimits, LMask);
     Check(HasIsland(LSite, 3), 'Building-site bridge did not open beam island');
     Check(not HasIsland(LSite, 2), 'Inactive marsh bridge opened');
+
+    LMarsh := Explore(LReader, 'crane', LHistory, LEmpty, LLimits, LMask);
+    Check(HasIsland(LMarsh, 2),
+      'Bridge evidence beyond a short history prefix was ignored');
+    LHistory[0] := 'marsh';
+    LMarsh := Explore(LReader, LLongPrompt, LHistory, LEmpty, LLimits, LMask);
+    Check(HasIsland(LMarsh, 2) and not LMarsh.Limited,
+      'Long prompt starved independent history evidence');
 
     LMask.FromId := 1;
     LMask.ToId := 2;
@@ -272,12 +632,31 @@ begin
     Check(HasIsland(LMarsh, 5),
       'Controlled partial answer did not activate downstream island');
 
+    CheckReadFailures(LReader);
     LFailing := TUnavailableReader.Create(LReader, 3);
     try
       LFailed := Explore(LFailing, 'site distant words crane', LEmpty,
         LEmpty, LLimits, LMask);
       Check(LFailed.Unavailable and HasEvent(LFailed, raUnavailable, 3),
         'Unavailable island was not distinguished from missing evidence');
+    finally
+      LFailing.Free;
+    end;
+    LFailing := TUnavailableReader.Create(LReader, 3, rsDamaged);
+    try
+      LFailed := Explore(LFailing, 'site distant words crane', LEmpty,
+        LEmpty, LLimits, LMask);
+      Check(LFailed.Unavailable and (LFailed.ReadStatus = rsDamaged),
+        'Damaged island status was not preserved');
+    finally
+      LFailing.Free;
+    end;
+    LFailing := TUnavailableReader.Create(LReader, 3, rsIncompatible);
+    try
+      LFailed := Explore(LFailing, 'site distant words crane', LEmpty,
+        LEmpty, LLimits, LMask);
+      Check(LFailed.Unavailable and (LFailed.ReadStatus = rsIncompatible),
+        'Incompatible island status was not preserved');
     finally
       LFailing.Free;
     end;
@@ -309,7 +688,7 @@ begin
   LMask := Default(TBridgeMask);
   LLimits := DefaultLookupLimits;
   LSmall := TArgoStore.Create(ARoot, 'small', 256);
-  LLarge := TArgoStore.Create(ARoot, 'large', 256);
+  LLarge := TArgoStore.Create(ARoot, 'huge', 256);
   try
     Check((LSmall.OpenStatus = rsReady) and (LLarge.OpenStatus = rsReady),
       'Cost comparison revisions did not open');
@@ -335,20 +714,21 @@ begin
       (LWarm.ArtifactReads <= LCold.ArtifactReads),
       'Warm routing did not reuse verified Argo objects');
     LLarge.ResetStats;
-    LActivation := Explore(LLarge, 'unique159', LEmpty, LEmpty,
+    LActivation := Explore(LLarge, 'unique4095', LEmpty, LEmpty,
       LLimits, LMask);
     LSwitch := LLarge.Stats;
     WriteLn('decoded small=', LSmallStats.DecodedIslands, ' large=', LCold.DecodedIslands,
       ' switched=', LSwitch.DecodedIslands, ' cold bytes=', LCold.BytesRead,
       ' warm bytes=', LWarm.BytesRead, ' warm hits=', LWarm.CacheHits);
-    Check(HasIsland(LActivation, 167), 'Topic switch missed rare indexed span');
-    Check(LSwitch.DecodedIslands <= 2,
+    Check(HasIsland(LActivation, 4103), 'Topic switch missed rare indexed span');
+    Check(LSwitch.DecodedIslands <= 3,
       'Topic switch decoded unrelated inactive islands');
 
     LLimits.Probes := 8;
     LActivation := Explore(LLarge, 'eeeeeeeeeeeeeeee', LEmpty, LEmpty,
       LLimits, LMask);
-    Check(LActivation.Limited and HasEvent(LActivation, raPruned, 0),
+    Check(LActivation.Limited and HasEvent(LActivation, raPruned, 0) and
+      (LActivation.ReadStatus = rsReady),
       'Common cue probe budget did not report limited exploration');
     LLimits := DefaultLookupLimits;
     LLimits.Islands := 2;
@@ -361,6 +741,18 @@ begin
     LActivation := Explore(LLarge, 'marsh crane', LEmpty, LEmpty,
       LLimits, LMask);
     Check(LActivation.Limited, 'Island fanout budget did not report pruning');
+    LLimits := DefaultLookupLimits;
+    LLimits.Links := 0;
+    LActivation := Explore(LLarge, 'marsh crane', LEmpty, LEmpty,
+      LLimits, LMask);
+    Check(LActivation.Limited and HasEvent(LActivation, raPruned, 0),
+      'Link budget did not report pruning');
+    LLimits := DefaultLookupLimits;
+    LLimits.Depth := 0;
+    LActivation := Explore(LLarge, 'loopa', LEmpty, LEmpty,
+      LLimits, LMask);
+    Check(LActivation.Limited and HasEvent(LActivation, raPruned, 0),
+      'Depth budget did not report pruning');
   finally
     LLarge.Free;
     LSmall.Free;
@@ -368,14 +760,27 @@ begin
 end;
 
 var
+  LHashBefore: String;
   LRoot: String;
 begin
-  LRoot := IncludeTrailingPathDelimiter('build') + 'm08' + PathDelim +
-    'store-' + IntToStr(GetTickCount64);
+  if ParamStr(1) <> '' then
+  begin
+    LRoot := ParamStr(1);
+  end
+  else
+  begin
+    LRoot := IncludeTrailingPathDelimiter('build') + 'm08' + PathDelim +
+      'store-' + IntToStr(GetTickCount64);
+  end;
   ForceDirectories(LRoot);
   WriteModels(LRoot);
+  CheckLearnedStorage(LRoot);
+  CheckLearnedGrouping(LRoot);
+  LHashBefore := ArtifactsDigest(LRoot);
+  CheckTopologyInvariance(LRoot);
   CheckRouting(LRoot);
   CheckCostsAndBounds(LRoot);
-  CheckLearnedStorage(LRoot);
+  Check(ArtifactsDigest(LRoot) = LHashBefore,
+    'Routing changed a persisted model artifact hash');
   WriteLn('PASS Muse adaptive lookup through Argo');
 end.

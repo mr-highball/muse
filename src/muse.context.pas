@@ -18,7 +18,7 @@ uses
   muse.generation;
 
 const
-  ContextSnapshotVersion = 1;
+  ContextSnapshotVersion = 2;
   MaximumContextFrames = 4096;
   MaximumContextBytes = 16 * 1024 * 1024;
   MaximumContextNodes = 65536;
@@ -27,8 +27,14 @@ type
   TContextAuthor = (caCaller, caMuse);
 
   TContextFrame = record
+    TurnId: QWord;
     Author: TContextAuthor;
     Bytes: RawByteString;
+    ModelId: String;
+    Revision: String;
+    HasOutcome: Boolean;
+    HasCandidate: Boolean;
+    Reason: TGenerationReason;
   end;
   TContextFrames = array of TContextFrame;
 
@@ -42,13 +48,16 @@ type
     Options: TGenerationOptions;
   end;
 
-  TContextStatus = (csReady, csMissing, csIncompatible, csRebuildFailed,
-    csInvalidSnapshot);
+  TContextStatus = (csReady, csMissing, csIncompatible, csUnavailable,
+    csDamaged, csNoCandidate, csFrameLimit, csTooLarge, csInvalidSnapshot);
 
   TContextDiagnostic = record
     Status: TContextStatus;
     Message: String;
     Rebound: Boolean;
+    RetryReference: String;
+    GenerationReason: TGenerationReason;
+    Generation: TGenerationDiagnostics;
   end;
 
   TContextStore = class
@@ -85,6 +94,10 @@ function ContinueContextReference(const AReader: TMuseReader;
   const AStore: TContextStore; const AReference: String;
   out ASnapshot: TContextSnapshot;
   out ADiagnostic: TContextDiagnostic): Boolean;
+function RebindContext(const AReader: TMuseReader;
+  const AOptions: TGenerationOptions; const APrior: TContextSnapshot;
+  out ASnapshot: TContextSnapshot;
+  out ADiagnostic: TContextDiagnostic): Boolean;
 function CopyContextSnapshot(const ASource: TContextSnapshot): TContextSnapshot;
 function EncodeContextSnapshot(const ASnapshot: TContextSnapshot): TBytes;
 function DecodeContextSnapshot(const ABytes: TBytes;
@@ -93,6 +106,7 @@ function DecodeContextSnapshot(const ABytes: TBytes;
 implementation
 
 uses
+  Math,
   fpsha256;
 
 const
@@ -108,6 +122,9 @@ type
 
   TContextWriter = record
     Bytes: TBytes;
+    Length: Integer;
+    procedure Reserve(const ACount: Integer);
+    function Finish: TBytes;
     procedure PutByte(const AValue: Byte);
     procedure PutCardinal(const AValue: Cardinal);
     procedure PutInteger(const AValue: Integer);
@@ -121,6 +138,7 @@ type
     Bytes: TBytes;
     Position: Integer;
     function GetByte: Byte;
+    function GetBoolean: Boolean;
     function GetCardinal: Cardinal;
     function GetInteger: Integer;
     function GetQWord: QWord;
@@ -131,12 +149,48 @@ type
 
 procedure TContextWriter.PutByte(const AValue: Byte);
 begin
-  if Length(Bytes) >= MaximumContextBytes then
+  Reserve(1);
+  Bytes[Length] := AValue;
+  Inc(Length);
+end;
+
+procedure TContextWriter.Reserve(const ACount: Integer);
+var
+  LCapacity: Integer;
+  LRequired: Integer;
+begin
+  if (ACount < 0) or (Length > MaximumContextBytes - ACount) then
   begin
     raise ERangeError.Create('Context snapshot exceeds its byte limit');
   end;
-  SetLength(Bytes, Length(Bytes) + 1);
-  Bytes[High(Bytes)] := AValue;
+  LRequired := Length + ACount;
+  if LRequired <= System.Length(Bytes) then
+  begin
+    Exit;
+  end;
+  LCapacity := System.Length(Bytes);
+  if LCapacity = 0 then
+  begin
+    LCapacity := 256;
+  end;
+  while LCapacity < LRequired do
+  begin
+    if LCapacity > MaximumContextBytes div 2 then
+    begin
+      LCapacity := MaximumContextBytes;
+    end
+    else
+    begin
+      LCapacity := LCapacity * 2;
+    end;
+  end;
+  SetLength(Bytes, LCapacity);
+end;
+
+function TContextWriter.Finish: TBytes;
+begin
+  SetLength(Bytes, Length);
+  Result := Bytes;
 end;
 
 procedure TContextWriter.PutCardinal(const AValue: Cardinal);
@@ -176,16 +230,13 @@ procedure TContextWriter.PutRaw(const AValue: RawByteString);
 var
   LOffset: Integer;
 begin
-  PutInteger(Length(AValue));
-  LOffset := Length(Bytes);
-  if Length(AValue) > MaximumContextBytes - LOffset then
-  begin
-    raise ERangeError.Create('Context snapshot exceeds its byte limit');
-  end;
+  PutInteger(System.Length(AValue));
+  LOffset := Length;
+  Reserve(System.Length(AValue));
   if AValue <> '' then
   begin
-    SetLength(Bytes, LOffset + Length(AValue));
-    Move(AValue[1], Bytes[LOffset], Length(AValue));
+    Move(AValue[1], Bytes[LOffset], System.Length(AValue));
+    Inc(Length, System.Length(AValue));
   end;
 end;
 
@@ -202,6 +253,18 @@ begin
   end;
   Result := Bytes[Position];
   Inc(Position);
+end;
+
+function TContextReader.GetBoolean: Boolean;
+var
+  LValue: Byte;
+begin
+  LValue := GetByte;
+  if LValue > 1 then
+  begin
+    raise EReadError.Create('Context Boolean value is invalid');
+  end;
+  Result := LValue = 1;
 end;
 
 function TContextReader.GetCardinal: Cardinal;
@@ -241,7 +304,6 @@ end;
 
 function TContextReader.GetRaw: RawByteString;
 var
-  LIndex: Integer;
   LLength: Integer;
 begin
   Result := '';
@@ -252,9 +314,10 @@ begin
     raise EReadError.Create('Context byte string length is invalid');
   end;
   SetLength(Result, LLength);
-  for LIndex := 1 to LLength do
+  if LLength > 0 then
   begin
-    Result[LIndex] := AnsiChar(GetByte);
+    Move(Bytes[Position], Result[1], LLength);
+    Inc(Position, LLength);
   end;
 end;
 
@@ -303,20 +366,29 @@ begin
   Result.Graph := CopyReplyGraph(ASource.Graph);
 end;
 
-function HistorySpans(const AFrames: TContextFrames): TMuseSpans;
+function HistorySpans(const AFrames: TContextFrames;
+  const AOmitFinalMuse: Boolean): TMuseSpans;
 var
+  LCount: Integer;
   LIndex: Integer;
 begin
   Result := nil;
-  SetLength(Result, Length(AFrames));
-  for LIndex := 0 to High(AFrames) do
+  LCount := Length(AFrames);
+  if AOmitFinalMuse and (LCount > 0) and
+    (AFrames[LCount - 1].Author = caMuse) then
+  begin
+    Dec(LCount);
+  end;
+  SetLength(Result, LCount);
+  for LIndex := 0 to LCount - 1 do
   begin
     Result[LIndex] := AFrames[LIndex].Bytes;
   end;
 end;
 
 procedure AppendFrame(var AFrames: TContextFrames; const AAuthor: TContextAuthor;
-  const ABytes: RawByteString);
+  const ABytes: RawByteString; const AModelId, ARevision: String;
+  const AHasOutcome, AHasCandidate: Boolean; const AReason: TGenerationReason);
 var
   LIndex: Integer;
 begin
@@ -326,11 +398,105 @@ begin
   end;
   LIndex := Length(AFrames);
   SetLength(AFrames, LIndex + 1);
+  AFrames[LIndex].TurnId := QWord(LIndex div 2) + 1;
   AFrames[LIndex].Author := AAuthor;
   AFrames[LIndex].Bytes := ABytes;
+  AFrames[LIndex].ModelId := AModelId;
+  AFrames[LIndex].Revision := ARevision;
+  AFrames[LIndex].HasOutcome := AHasOutcome;
+  AFrames[LIndex].HasCandidate := AHasCandidate;
+  AFrames[LIndex].Reason := AReason;
+end;
+
+function ValidFrameSequence(const AFrames: TContextFrames): Boolean;
+var
+  LIndex: Integer;
+begin
+  Result := (Length(AFrames) and 1) = 0;
+  if not Result then
+  begin
+    Exit;
+  end;
+  for LIndex := 0 to High(AFrames) do
+  begin
+    Result := (AFrames[LIndex].TurnId = QWord(LIndex div 2) + 1) and
+      (AFrames[LIndex].Author = TContextAuthor(LIndex and 1)) and
+      (AFrames[LIndex].HasOutcome = (AFrames[LIndex].Author = caMuse)) and
+      (AFrames[LIndex].HasCandidate =
+        (AFrames[LIndex].Author = caMuse)) and
+      (AFrames[LIndex].ModelId <> '') and
+      (AFrames[LIndex].Revision <> '');
+    if not Result then
+    begin
+      Exit;
+    end;
+  end;
+end;
+
+procedure SetGenerationFailure(const APrior: TContextSnapshot;
+  const AGraph: TReplyGraph; var ADiagnostic: TContextDiagnostic);
+begin
+  ADiagnostic.GenerationReason := AGraph.Reason;
+  ADiagnostic.Generation := AGraph.Diagnostics;
+  ADiagnostic.RetryReference := APrior.Reference;
+  if AGraph.Diagnostics.ReadStatus = rsDamaged then
+  begin
+    ADiagnostic.Status := csDamaged;
+    Exit;
+  end;
+  if AGraph.Diagnostics.ReadStatus = rsIncompatible then
+  begin
+    ADiagnostic.Status := csIncompatible;
+    Exit;
+  end;
+  case AGraph.Reason of
+    grUnavailable:
+      ADiagnostic.Status := csUnavailable;
+    grIncompatible:
+      ADiagnostic.Status := csIncompatible;
+  else
+    ADiagnostic.Status := csNoCandidate;
+  end;
 end;
 
 function SnapshotReference(const ASnapshot: TContextSnapshot): String; forward;
+
+function ValidReference(const AReference: String;
+  const AAllowEmpty: Boolean): Boolean;
+var
+  LIndex: Integer;
+begin
+  if AReference = '' then
+  begin
+    Exit(AAllowEmpty);
+  end;
+  Result := (Length(AReference) = 68) and
+    (Copy(AReference, 1, 4) = 'ctx-');
+  if not Result then
+  begin
+    Exit;
+  end;
+  for LIndex := 5 to Length(AReference) do
+  begin
+    if not (AReference[LIndex] in ['0'..'9', 'a'..'f']) then
+    begin
+      Exit(False);
+    end;
+  end;
+end;
+
+function ReferenceMatches(const ASnapshot: TContextSnapshot): Boolean;
+begin
+  try
+    Result := ValidReference(ASnapshot.Reference, False) and
+      (ASnapshot.Reference = SnapshotReference(ASnapshot));
+  except
+    on Exception do
+    begin
+      Result := False;
+    end;
+  end;
+end;
 
 function GeneratedContext(const AReader: TMuseReader;
   const APrompt: RawByteString; const AOptions: TGenerationOptions;
@@ -340,13 +506,16 @@ function GeneratedContext(const AReader: TMuseReader;
 var
   LGraph: TReplyGraph;
   LHistory: TMuseSpans;
+  LSameRevision: Boolean;
 begin
   Result := False;
   ASnapshot := Default(TContextSnapshot);
   ADiagnostic := Default(TContextDiagnostic);
-  ADiagnostic.Status := csRebuildFailed;
+  ADiagnostic.Status := csNoCandidate;
+  ADiagnostic.RetryReference := APrior.Reference;
   if AReader = nil then
   begin
+    ADiagnostic.Status := csUnavailable;
     ADiagnostic.Message := 'A model reader is required';
     Exit;
   end;
@@ -358,18 +527,56 @@ begin
       ADiagnostic.Message := 'Prior graph does not match its snapshot revision';
       Exit;
     end;
+    if not ReferenceMatches(APrior) then
+    begin
+      ADiagnostic.Status := csInvalidSnapshot;
+      ADiagnostic.Message := 'Prior context reference digest is invalid';
+      Exit;
+    end;
+    if not ValidFrameSequence(APrior.Frames) then
+    begin
+      ADiagnostic.Status := csInvalidSnapshot;
+      ADiagnostic.Message := 'Prior frame authorship is invalid';
+      Exit;
+    end;
     ASnapshot.Frames := Copy(APrior.Frames);
     ASnapshot.ParentReference := APrior.Reference;
     ADiagnostic.Rebound := (APrior.ModelId <> AReader.ModelId) or
       (APrior.Revision <> AReader.Revision);
   end;
-  LHistory := HistorySpans(ASnapshot.Frames);
+  if Length(ASnapshot.Frames) > MaximumContextFrames - 2 then
+  begin
+    ADiagnostic.Status := csFrameLimit;
+    ADiagnostic.Message := 'Context frame limit reached';
+    ASnapshot := Default(TContextSnapshot);
+    Exit;
+  end;
+  LSameRevision := AHasPrior and not ADiagnostic.Rebound;
   try
-    LGraph := Generate(AReader, APrompt, LHistory, AOptions);
+    if LSameRevision then
+    begin
+      LHistory := HistorySpans(ASnapshot.Frames, True);
+      LGraph := ContinueGraph(AReader, APrompt, LHistory, AOptions,
+        APrior.Graph);
+    end
+    else
+    begin
+      LHistory := HistorySpans(ASnapshot.Frames, False);
+      LGraph := Generate(AReader, APrompt, LHistory, AOptions);
+    end;
   except
+    on LException: ERangeError do
+    begin
+      ADiagnostic.Status := csTooLarge;
+      ADiagnostic.Message := LException.Message;
+      ASnapshot := Default(TContextSnapshot);
+      Exit;
+    end;
     on LException: Exception do
     begin
+      ADiagnostic.Status := csUnavailable;
       ADiagnostic.Message := LException.Message;
+      ASnapshot := Default(TContextSnapshot);
       Exit;
     end;
   end;
@@ -378,30 +585,39 @@ begin
   begin
     ADiagnostic.Status := csIncompatible;
     ADiagnostic.Message := 'Generated graph does not belong to the target model revision';
-    Exit;
-  end;
-  if (LGraph.Reason = grIncompatible) or ((LGraph.Reason = grUnavailable) and
-    (ADiagnostic.Rebound or not LGraph.HasCandidate)) then
-  begin
-    ADiagnostic.Status := csRebuildFailed;
-    ADiagnostic.Message := 'Target model could not rebuild the conversation graph';
-    Exit;
-  end;
-  if Length(ASnapshot.Frames) > MaximumContextFrames - 2 then
-  begin
-    ADiagnostic.Message := 'Context frame limit reached';
     ASnapshot := Default(TContextSnapshot);
     Exit;
   end;
-  AppendFrame(ASnapshot.Frames, caCaller, APrompt);
-  AppendFrame(ASnapshot.Frames, caMuse, LGraph.Output);
-  ASnapshot.ModelId := AReader.ModelId;
-  ASnapshot.Revision := AReader.Revision;
-  ASnapshot.Graph := CopyReplyGraph(LGraph);
-  ASnapshot.Options := AOptions;
-  ASnapshot.Reference := SnapshotReference(ASnapshot);
+  if not LGraph.HasCandidate then
+  begin
+    SetGenerationFailure(APrior, LGraph, ADiagnostic);
+    ADiagnostic.Message := 'Generation produced no candidate';
+    ASnapshot := Default(TContextSnapshot);
+    Exit;
+  end;
+  try
+    AppendFrame(ASnapshot.Frames, caCaller, APrompt, AReader.ModelId,
+      AReader.Revision, False, False, grNoEvidence);
+    AppendFrame(ASnapshot.Frames, caMuse, LGraph.Output, AReader.ModelId,
+      AReader.Revision, True, LGraph.HasCandidate, LGraph.Reason);
+    ASnapshot.ModelId := AReader.ModelId;
+    ASnapshot.Revision := AReader.Revision;
+    ASnapshot.Graph := CopyReplyGraph(LGraph);
+    ASnapshot.Options := AOptions;
+    ASnapshot.Reference := SnapshotReference(ASnapshot);
+  except
+    on LException: ERangeError do
+    begin
+      ADiagnostic.Status := csTooLarge;
+      ADiagnostic.Message := LException.Message;
+      ASnapshot := Default(TContextSnapshot);
+      Exit;
+    end;
+  end;
   ADiagnostic.Status := csReady;
   ADiagnostic.Message := '';
+  ADiagnostic.GenerationReason := LGraph.Reason;
+  ADiagnostic.Generation := LGraph.Diagnostics;
   Result := True;
 end;
 
@@ -447,11 +663,129 @@ begin
       not AStore.Get(AReference, LPrior) then
   begin
     ADiagnostic.Status := csMissing;
+    ADiagnostic.RetryReference := AReference;
     ADiagnostic.Message := 'Prior graph reference was not found';
     Exit(False);
   end;
   Result := ContinueContext(AReader, APrompt, AOptions, LPrior,
     ASnapshot, ADiagnostic);
+end;
+
+function RebindContext(const AReader: TMuseReader;
+  const AOptions: TGenerationOptions; const APrior: TContextSnapshot;
+  out ASnapshot: TContextSnapshot;
+  out ADiagnostic: TContextDiagnostic): Boolean;
+var
+  LGraph: TReplyGraph;
+  LHistory: TMuseSpans;
+  LIndex: Integer;
+  LPrompt: RawByteString;
+begin
+  Result := False;
+  ASnapshot := Default(TContextSnapshot);
+  ADiagnostic := Default(TContextDiagnostic);
+  ADiagnostic.RetryReference := APrior.Reference;
+  ADiagnostic.Rebound := True;
+  if AReader = nil then
+  begin
+    ADiagnostic.Status := csUnavailable;
+    ADiagnostic.Message := 'A model reader is required';
+    Exit;
+  end;
+  if APrior.Reference = '' then
+  begin
+    ADiagnostic.Status := csMissing;
+    ADiagnostic.Message := 'A reader and prior graph reference are required';
+    Exit;
+  end;
+  if not ValidFrameSequence(APrior.Frames) then
+  begin
+    ADiagnostic.Status := csInvalidSnapshot;
+    ADiagnostic.Message := 'Prior frame authorship is invalid';
+    Exit;
+  end;
+  if not ReferenceMatches(APrior) then
+  begin
+    ADiagnostic.Status := csInvalidSnapshot;
+    ADiagnostic.Message := 'Prior context reference digest is invalid';
+    Exit;
+  end;
+  if Length(APrior.Frames) < 2 then
+  begin
+    ADiagnostic.Status := csInvalidSnapshot;
+    ADiagnostic.Message := 'Prior context has no complete turn to rebind';
+    Exit;
+  end;
+  SetLength(LHistory, Length(APrior.Frames) - 2);
+  for LIndex := 0 to High(LHistory) do
+  begin
+    LHistory[LIndex] := APrior.Frames[LIndex].Bytes;
+  end;
+  LPrompt := APrior.Frames[Length(APrior.Frames) - 2].Bytes;
+  try
+    LGraph := Generate(AReader, LPrompt, LHistory, AOptions);
+  except
+    on LException: ERangeError do
+    begin
+      ADiagnostic.Status := csTooLarge;
+      ADiagnostic.Message := LException.Message;
+      Exit;
+    end;
+    on LException: Exception do
+    begin
+      ADiagnostic.Status := csUnavailable;
+      ADiagnostic.Message := LException.Message;
+      Exit;
+    end;
+  end;
+  if not LGraph.HasCandidate then
+  begin
+    SetGenerationFailure(APrior, LGraph, ADiagnostic);
+    ADiagnostic.Message := 'Target revision could not rebind the context';
+    Exit;
+  end;
+  if LGraph.Output <> APrior.Frames[High(APrior.Frames)].Bytes then
+  begin
+    LGraph.Nodes := nil;
+    LGraph.Output := APrior.Frames[High(APrior.Frames)].Bytes;
+    LGraph.Reason := grNoEvidence;
+    LGraph.HasCandidate := True;
+    LGraph.Uncertainty := 1.0;
+    LGraph.Rounds := 0;
+    LGraph.Reopened := 0;
+    LGraph.Reads := 0;
+    LGraph.Unresolved := 0;
+    ADiagnostic.Message := 'Target revision rebound with neutral graph state';
+  end;
+  try
+    ASnapshot := CopyContextSnapshot(APrior);
+    ASnapshot.ParentReference := APrior.Reference;
+    ASnapshot.ModelId := AReader.ModelId;
+    ASnapshot.Revision := AReader.Revision;
+    ASnapshot.Graph := CopyReplyGraph(LGraph);
+    ASnapshot.Options := AOptions;
+    ASnapshot.Reference := '';
+    ASnapshot.Reference := SnapshotReference(ASnapshot);
+  except
+    on LException: ERangeError do
+    begin
+      ASnapshot := Default(TContextSnapshot);
+      ADiagnostic.Status := csTooLarge;
+      ADiagnostic.Message := LException.Message;
+      Exit;
+    end;
+    on LException: Exception do
+    begin
+      ASnapshot := Default(TContextSnapshot);
+      ADiagnostic.Status := csUnavailable;
+      ADiagnostic.Message := LException.Message;
+      Exit;
+    end;
+  end;
+  ADiagnostic.Status := csReady;
+  ADiagnostic.GenerationReason := LGraph.Reason;
+  ADiagnostic.Generation := LGraph.Diagnostics;
+  Result := True;
 end;
 
 procedure PutGraph(var AWriter: TContextWriter; const AGraph: TReplyGraph);
@@ -487,6 +821,10 @@ begin
   AWriter.PutInteger(AGraph.Reopened);
   AWriter.PutInteger(AGraph.Reads);
   AWriter.PutInteger(AGraph.Unresolved);
+  AWriter.PutByte(Ord(AGraph.Diagnostics.LookupLimited));
+  AWriter.PutByte(Ord(AGraph.Diagnostics.LookupUnavailable));
+  AWriter.PutInteger(Ord(AGraph.Diagnostics.ReadStatus));
+  AWriter.PutInteger(Ord(AGraph.Diagnostics.Budget));
 end;
 
 function GetGraph(var AReader: TContextReader): TReplyGraph;
@@ -495,6 +833,7 @@ var
   LDomainCount: Integer;
   LIndex: Integer;
   LReason: Integer;
+  LStatus: Integer;
   LSpanIndex: Integer;
 begin
   Result := Default(TReplyGraph);
@@ -526,7 +865,7 @@ begin
     Result.Nodes[LIndex].Value := AReader.GetRaw;
     Result.Nodes[LIndex].Strength := AReader.GetDouble;
     Result.Nodes[LIndex].StopChance := AReader.GetDouble;
-    Result.Nodes[LIndex].Open := AReader.GetByte <> 0;
+    Result.Nodes[LIndex].Open := AReader.GetBoolean;
   end;
   Result.Output := AReader.GetRaw;
   LReason := AReader.GetInteger;
@@ -536,12 +875,89 @@ begin
     raise EReadError.Create('Context generation reason is invalid');
   end;
   Result.Reason := TGenerationReason(LReason);
-  Result.HasCandidate := AReader.GetByte <> 0;
+  Result.HasCandidate := AReader.GetBoolean;
   Result.Uncertainty := AReader.GetDouble;
   Result.Rounds := AReader.GetInteger;
   Result.Reopened := AReader.GetInteger;
   Result.Reads := AReader.GetInteger;
   Result.Unresolved := AReader.GetInteger;
+  Result.Diagnostics.LookupLimited := AReader.GetBoolean;
+  Result.Diagnostics.LookupUnavailable := AReader.GetBoolean;
+  LStatus := AReader.GetInteger;
+  if (LStatus < Ord(Low(TReadStatus))) or
+    (LStatus > Ord(High(TReadStatus))) then
+  begin
+    raise EReadError.Create('Context graph read status is invalid');
+  end;
+  Result.Diagnostics.ReadStatus := TReadStatus(LStatus);
+  LStatus := AReader.GetInteger;
+  if (LStatus < Ord(Low(TGenerationBudget))) or
+    (LStatus > Ord(High(TGenerationBudget))) then
+  begin
+    raise EReadError.Create('Context graph budget is invalid');
+  end;
+  Result.Diagnostics.Budget := TGenerationBudget(LStatus);
+end;
+
+procedure ValidateGraph(const AGraph: TReplyGraph);
+var
+  LIndex: Integer;
+  LOpen: Integer;
+  LPosition: Integer;
+  LNode: TReplyNode;
+  LSpan: RawByteString;
+  LAllowed: Boolean;
+begin
+  if IsNan(AGraph.Uncertainty) or IsInfinite(AGraph.Uncertainty) or
+    (AGraph.Uncertainty < 0) or (AGraph.Uncertainty > 1) or not AGraph.HasCandidate or
+    (AGraph.Rounds < 0) or (AGraph.Reopened < 0) or (AGraph.Reads < 0) or
+    (AGraph.Unresolved < 0) then
+  begin
+    raise EReadError.Create('Context graph summary is invalid');
+  end;
+  LOpen := 0;
+  LPosition := 0;
+  for LIndex := 0 to High(AGraph.Nodes) do
+  begin
+    if (AGraph.Nodes[LIndex].Parent < -1) or
+      (AGraph.Nodes[LIndex].Parent >= LIndex) or
+      IsNan(AGraph.Nodes[LIndex].Strength) or
+      IsInfinite(AGraph.Nodes[LIndex].Strength) or
+      (AGraph.Nodes[LIndex].Strength < 0) or (AGraph.Nodes[LIndex].Strength > 1) or
+      IsNan(AGraph.Nodes[LIndex].StopChance) or
+      IsInfinite(AGraph.Nodes[LIndex].StopChance) or
+      (AGraph.Nodes[LIndex].StopChance < 0.0) or
+      (AGraph.Nodes[LIndex].StopChance > 1.0) then
+    begin
+      raise EReadError.Create('Context graph node is invalid');
+    end;
+    LNode := AGraph.Nodes[LIndex];
+    if LNode.Open then
+    begin
+      Inc(LOpen);
+      Continue;
+    end;
+    LAllowed := Length(LNode.Domain) = 0;
+    for LSpan in LNode.Domain do
+    begin
+      if LSpan = LNode.Value then
+      begin
+        LAllowed := True;
+        Break;
+      end;
+    end;
+    if not LAllowed or (Length(LNode.Value) > Length(AGraph.Output) - LPosition) or
+      (Copy(AGraph.Output, LPosition + 1, Length(LNode.Value)) <> LNode.Value) then
+    begin
+      raise EReadError.Create('Context assignment disagrees with domain or output');
+    end;
+    Inc(LPosition, Length(LNode.Value));
+  end;
+  if (LOpen <> AGraph.Unresolved) or ((LOpen > 0) and (AGraph.Reason = grComplete)) or
+    ((Length(AGraph.Nodes) > 0) and (LPosition <> Length(AGraph.Output))) then
+  begin
+    raise EReadError.Create('Context assignments disagree with graph summary');
+  end;
 end;
 
 procedure PutOptions(var AWriter: TContextWriter;
@@ -574,6 +990,17 @@ begin
   Result.Mask.ToId := AReader.GetCardinal;
 end;
 
+procedure ValidateOptions(const AOptions: TGenerationOptions);
+begin
+  if (AOptions.MaxRounds < 1) or (AOptions.MaxBytes < 0) or
+    (AOptions.MaxBacktracks < 0) or (AOptions.Lookup.Probes < 0) or
+    (AOptions.Lookup.Islands < 0) or (AOptions.Lookup.Links < 0) or
+    (AOptions.Lookup.Depth < 0) then
+  begin
+    raise EReadError.Create('Context generation options are invalid');
+  end;
+end;
+
 function EncodeContextSnapshot(const ASnapshot: TContextSnapshot): TBytes;
 var
   LFrame: TContextFrame;
@@ -593,12 +1020,18 @@ begin
   LWriter.PutInteger(Length(ASnapshot.Frames));
   for LFrame in ASnapshot.Frames do
   begin
+    LWriter.PutQWord(LFrame.TurnId);
     LWriter.PutByte(Ord(LFrame.Author));
     LWriter.PutRaw(LFrame.Bytes);
+    LWriter.PutString(LFrame.ModelId);
+    LWriter.PutString(LFrame.Revision);
+    LWriter.PutByte(Ord(LFrame.HasOutcome));
+    LWriter.PutByte(Ord(LFrame.HasCandidate));
+    LWriter.PutInteger(Ord(LFrame.Reason));
   end;
   PutGraph(LWriter, ASnapshot.Graph);
   PutOptions(LWriter, ASnapshot.Options);
-  Result := LWriter.Bytes;
+  Result := LWriter.Finish;
 end;
 
 function DecodeContextSnapshot(const ABytes: TBytes;
@@ -607,7 +1040,9 @@ var
   LAuthor: Byte;
   LCount: Integer;
   LIndex: Integer;
+  LReason: Integer;
   LReader: TContextReader;
+  LExpectedReference: String;
 begin
   Result := False;
   ASnapshot := Default(TContextSnapshot);
@@ -633,6 +1068,11 @@ begin
     end;
     ASnapshot.Reference := LReader.GetString;
     ASnapshot.ParentReference := LReader.GetString;
+    if not ValidReference(ASnapshot.Reference, False) or
+      not ValidReference(ASnapshot.ParentReference, True) then
+    begin
+      raise EReadError.Create('Context reference format is invalid');
+    end;
     ASnapshot.ModelId := LReader.GetString;
     ASnapshot.Revision := LReader.GetString;
     LCount := LReader.GetInteger;
@@ -643,6 +1083,7 @@ begin
     SetLength(ASnapshot.Frames, LCount);
     for LIndex := 0 to LCount - 1 do
     begin
+      ASnapshot.Frames[LIndex].TurnId := LReader.GetQWord;
       LAuthor := LReader.GetByte;
       if LAuthor > Ord(High(TContextAuthor)) then
       begin
@@ -650,6 +1091,17 @@ begin
       end;
       ASnapshot.Frames[LIndex].Author := TContextAuthor(LAuthor);
       ASnapshot.Frames[LIndex].Bytes := LReader.GetRaw;
+      ASnapshot.Frames[LIndex].ModelId := LReader.GetString;
+      ASnapshot.Frames[LIndex].Revision := LReader.GetString;
+      ASnapshot.Frames[LIndex].HasOutcome := LReader.GetBoolean;
+      ASnapshot.Frames[LIndex].HasCandidate := LReader.GetBoolean;
+      LReason := LReader.GetInteger;
+      if (LReason < Ord(Low(TGenerationReason))) or
+        (LReason > Ord(High(TGenerationReason))) then
+      begin
+        raise EReadError.Create('Context frame reason is invalid');
+      end;
+      ASnapshot.Frames[LIndex].Reason := TGenerationReason(LReason);
     end;
     ASnapshot.Graph := GetGraph(LReader);
     ASnapshot.Options := GetOptions(LReader);
@@ -658,9 +1110,26 @@ begin
     begin
       raise EReadError.Create('Context snapshot and graph revisions differ');
     end;
+    if (Length(ASnapshot.Frames) = 0) or
+      (ASnapshot.Graph.Output <>
+        ASnapshot.Frames[High(ASnapshot.Frames)].Bytes) then
+    begin
+      raise EReadError.Create('Context graph output and final frame differ');
+    end;
+    if not ValidFrameSequence(ASnapshot.Frames) then
+    begin
+      raise EReadError.Create('Context frame sequence is invalid');
+    end;
+    ValidateGraph(ASnapshot.Graph);
+    ValidateOptions(ASnapshot.Options);
     if LReader.Position <> Length(ABytes) then
     begin
       raise EReadError.Create('Context snapshot has trailing bytes');
+    end;
+    LExpectedReference := SnapshotReference(ASnapshot);
+    if ASnapshot.Reference <> LExpectedReference then
+    begin
+      raise EReadError.Create('Context snapshot reference digest is invalid');
     end;
     Result := True;
   except
@@ -675,9 +1144,12 @@ end;
 function SnapshotReference(const ASnapshot: TContextSnapshot): String;
 var
   LBytes: TBytes;
+  LCanonical: TContextSnapshot;
   LDigest: AnsiString;
 begin
-  LBytes := EncodeContextSnapshot(ASnapshot);
+  LCanonical := CopyContextSnapshot(ASnapshot);
+  LCanonical.Reference := '';
+  LBytes := EncodeContextSnapshot(LCanonical);
   TSHA256.DigestHexa(LBytes, LDigest);
   Result := 'ctx-' + LowerCase(LDigest);
 end;
@@ -703,10 +1175,34 @@ var
   LIndex: Integer;
 begin
   LCandidate := CopyContextSnapshot(ASnapshot);
-  if LCandidate.Reference = '' then
+  if not ValidReference(LCandidate.ParentReference, True) then
   begin
-    LCandidate.Reference := SnapshotReference(LCandidate);
+    raise EArgumentException.Create('Invalid context parent reference');
   end;
+  if not ValidFrameSequence(LCandidate.Frames) then
+  begin
+    raise EArgumentException.Create('Context frame sequence is invalid');
+  end;
+  ValidateGraph(LCandidate.Graph);
+  ValidateOptions(LCandidate.Options);
+  if (LCandidate.ModelId <> LCandidate.Graph.ModelId) or
+    (LCandidate.Revision <> LCandidate.Graph.Revision) then
+  begin
+    raise EArgumentException.Create('Context snapshot and graph revisions differ');
+  end;
+  if (Length(LCandidate.Frames) = 0) or
+    (LCandidate.Graph.Output <>
+      LCandidate.Frames[High(LCandidate.Frames)].Bytes) then
+  begin
+    raise EArgumentException.Create(
+      'Context graph output and final frame differ');
+  end;
+  Result := SnapshotReference(LCandidate);
+  if (LCandidate.Reference <> '') and (LCandidate.Reference <> Result) then
+  begin
+    raise EArgumentException.Create('Context reference digest is invalid');
+  end;
+  LCandidate.Reference := Result;
   LCandidateBytes := EncodeContextSnapshot(LCandidate);
   for LIndex := 0 to High(FSnapshots) do
   begin
