@@ -91,8 +91,53 @@ uses
   Classes,
   fphttpclient,
   ssockets,
+  {$IFDEF MSWINDOWS}
+  WinSock2,
+  {$ELSE}
+  BaseUnix,
+  {$ENDIF}
   argo.hash,
   argo.identifiers;
+
+type
+  EArgoReadTimeout = class(EInOutError);
+
+  TArgoSocketHandler = class(TSocketHandler)
+  public
+    function Recv(const ABuffer; ACount: Integer): Integer; override;
+  end;
+
+  TArgoHttpClient = class(TFPHTTPClient)
+  protected
+    function GetSocketHandler(const AUseSSL: Boolean): TSocketHandler; override;
+  end;
+
+function TArgoSocketHandler.Recv(const ABuffer; ACount: Integer): Integer;
+begin
+  { fphttpclient turns any negative receive into the same HTTP exception.
+    Preserve the OS reason before that conversion loses it. }
+  Result := inherited Recv(ABuffer, ACount);
+  if (Result < 0) and (Socket.IOTimeout > 0) then
+  begin
+    {$IFDEF MSWINDOWS}
+    if LastError = WSAETIMEDOUT then
+    {$ELSE}
+    if (LastError = ESysEAGAIN) or (LastError = ESysETIMEDOUT) then
+    {$ENDIF}
+    begin
+      raise EArgoReadTimeout.Create('Argo socket read timed out');
+    end;
+  end;
+end;
+
+function TArgoHttpClient.GetSocketHandler(const AUseSSL: Boolean): TSocketHandler;
+begin
+  if AUseSSL then
+  begin
+    Exit(inherited GetSocketHandler(AUseSSL));
+  end;
+  Result := TArgoSocketHandler.Create;
+end;
 
 function ArgoSha256(const ABytes: TBytes): String;
 begin
@@ -239,7 +284,7 @@ begin
   ValidateConfiguration;
   for LAttempt := 1 to FMaximumAttempts do
   begin
-    LClient := TFPHTTPClient.Create(nil);
+    LClient := TArgoHttpClient.Create(nil);
     LResponse := TBoundedResponse.Create;
     LResponse.Limit := 4096;
     try
@@ -367,7 +412,6 @@ function TArgoRemoteClient.FetchObject(const ARevisionID, AObjectID,
   const ACancellation: IArgoCancellation): TArgoRemoteResult;
 var
   LAttempt: Integer;
-  LAttemptStart: QWord;
   LClient: TFPHTTPClient;
   LStream: TBoundedResponse;
   LStart: QWord;
@@ -405,7 +449,7 @@ begin
       Result.Error := 'request cancelled';
       Break;
     end;
-    LClient := TFPHTTPClient.Create(nil);
+    LClient := TArgoHttpClient.Create(nil);
     LStream := TBoundedResponse.Create;
     LStream.Limit := Integer(AExpectedSize);
     if LStream.Limit < 4096 then
@@ -422,7 +466,6 @@ begin
       LClient.AddHeader(ArgoHeaderObject, AObjectID);
       LClient.AddHeader(ArgoHeaderKind, AKind);
       LRetryable := False;
-      LAttemptStart := GetTickCount64;
       try
         LClient.HTTPMethod('GET', FBaseURL + '/v1/artifact', LStream,
           [200, 400, 401, 403, 404, 409, 413, 503]);
@@ -508,12 +551,15 @@ begin
           Result.Status := arsDamaged;
           Result.Error := LException.Message;
         end;
+        on LException: EArgoReadTimeout do
+        begin
+          Result.Status := arsTimeout;
+          Result.Error := LException.Message;
+          LRetryable := True;
+        end;
         on LException: ESocketError do
         begin
-          if (LException.Code in [seConnectTimeOut, seIOTimeOut]) or
-              ((Pos('reading data from socket',
-                LowerCase(LException.Message)) > 0) and
-              (GetTickCount64 - LAttemptStart >= QWord(FIOTimeout))) then
+          if LException.Code in [seConnectTimeOut, seIOTimeOut] then
           begin
             Result.Status := arsTimeout;
           end
@@ -526,16 +572,7 @@ begin
         end;
         on LException: Exception do
         begin
-          if (Pos('reading data from socket',
-              LowerCase(LException.Message)) > 0) and
-              (GetTickCount64 - LAttemptStart >= QWord(FIOTimeout)) then
-          begin
-            Result.Status := arsTimeout;
-          end
-          else
-          begin
-            Result.Status := arsUnavailable;
-          end;
+          Result.Status := arsUnavailable;
           Result.Error := LException.Message;
           LRetryable := True;
         end;
