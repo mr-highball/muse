@@ -29,8 +29,16 @@ type
   end;
   TIslandLinks = array of TIslandLink;
 
+  TIslandPosition = record
+    X: Integer;
+    Y: Integer;
+    Z: Integer;
+    Placed: Boolean;
+  end;
+
   TMuseIsland = record
     Id: Cardinal;
+    Position: TIslandPosition;
     Spans: TMuseSpans;
     Links: TIslandLinks;
   end;

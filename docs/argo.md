@@ -26,8 +26,13 @@ implementation. A manifest records format version 2, model and revision IDs,
 island and link totals, maximum span length, and the digest and byte length of
 the ID and span index roots.
 
+Filesystem boundaries pass absolute paths through `NativePath`. Windows uses
+the `\\?\` or `\\?\UNC\` extended-length form, so valid 128-character model
+and revision IDs do not inherit the legacy `MAX_PATH` limit.
+
 Index leaves contain at most 64 entries. The ID index maps an island ID to a
-verified pack artifact plus a bounded byte slice. Packs hold at most 64 islands,
+verified pack artifact plus a bounded byte slice. Packs hold at most 64 islands
+and flush early before the 64 MiB object limit,
 so a 100,000-island revision does not create 100,000 files. The bytewise span
 index maps one length-delimited raw span to its one
 owning island. Roots contain leaf ranges and verified object references. Island
@@ -35,6 +40,11 @@ artifacts retain all spans and links, including binary cue, given and value
 fields and the link's maximum cue distance. Numeric fields use fixed
 little-endian encoding. Strings and raw fields
 use a 32-bit byte length followed by exact bytes.
+
+A placed island appends exactly three signed 32-bit coordinates (`X`, `Y`,
+`Z`) after its links. Each coordinate is limited to ±1,000,000. An unplaced
+island appends no position bytes, preserving the compact v2 representation;
+decoders accept only an absent suffix or the complete 12-byte suffix.
 
 ## Writing and opening
 
@@ -65,7 +75,9 @@ and reachable object references needed by a remote allowlist.
 Each reader has a bounded least-recently-used object cache and a separate
 decoded island cache with the same entry limit. A cached index page retains
 its decoded keys. Lookup uses binary search for both root ranges and leaf
-entries. Capacity zero disables reuse. Operations on a reader share a lock. `ClearCache` drops cached bytes
+entries. Capacity zero disables reuse. Cache and statistics mutations share a
+short reader lock; blocking local or remote transport reads occur outside that
+lock. `ClearCache` drops cached bytes
 without changing the pinned revision. `ResetStats` clears counters.
 
 `TArgoReadStats` reports manifest, page and artifact reads, transport bytes,
@@ -74,8 +86,10 @@ hits do not add transport bytes. Damaged or incomplete content never enters the
 cache.
 
 `FullValidation` explicitly walks both indexes and every island artifact, checks
-span ownership, link targets and manifest totals, and verifies every referenced
-size and digest. Normal reads remain demand-driven. Staging and publication
+root-to-leaf range agreement, span ownership, link targets and manifest totals,
+and verifies every referenced size and digest. Wrong-kind pages are rejected
+before cache admission. A damaged pack slice evicts that pack only, preserving
+unrelated warm entries. Normal reads remain demand-driven. Staging and publication
 should require full validation rather than making every request scan a model.
 
 ## Retention
@@ -87,14 +101,23 @@ object reachable from the supplied retained revision IDs and removes only other
 published, rollback, session, branch and active-job revisions. Active reader pin
 records are added to that retained set automatically. A missing or damaged
 retained or pinned revision stops collection before deletion. Removing a pinned
-revision is refused. Writing a model, pin acquire/release, removal and collection share the
-cross-process `<root>/storage.lease`. Lifecycle mutation takes its writer lease
-first and the storage lease second. The storage layer never takes the lifecycle
-lease. The writer lease is OS-owned. Pin files are durable and can outlive
+revision is refused. Writing and pin acquisition take a shared cross-process
+`<root>/storage.lease`; removal and collection take it exclusively. Pin release
+is a lock-free deletion after the reader has stopped using the revision, so an
+exclusive collection cannot turn reader destruction into a leaked busy pin.
+Lifecycle mutation takes its writer lease first and the storage lease second.
+The storage layer never takes the lifecycle lease. The writer lease is OS-owned.
+Pin files are durable and can outlive
 a crashed reader. Follow the [pin recovery procedure](remote.md) before
 retiring a stale pin.
 
-`ListRevisions` returns canonical manifest-backed revision IDs without exposing
+`ListPinnedRevisions` returns a sorted, validated snapshot under the shared
+storage lease. Remote allowlist reloads use it to ensure every live reader's
+revision remains exported. `AcquirePinnedRevisionGuard` returns the same
+snapshot while retaining an exclusive lease through the caller's atomic
+allowlist swap; new pins cannot appear in that interval. Remote code takes its
+own source lock before this guard and never waits on that source lock while the
+guard is held. `ListRevisions` returns canonical manifest-backed revision IDs without exposing
 the private directory layout. This lets lifecycle recovery find publication
 orphans after a crash.
 
@@ -121,3 +144,15 @@ but leaves root byte growth visible here. Further scale needs another index
 level. Full validation keeps model-wide data in memory and belongs on the
 publication path. A normal request uses only its active set plus indexes.
 Flush latency matters on slower disks. Avoid extrapolation to another host.
+
+## Atlas export
+
+`tools/muse.atlas.lpr <model-root> <revision-id> <output.jsonl>` performs an
+offline, demand-driven export for spatial viewers. It reads one island at a
+time and emits one JSON object only for each placed island. Each line contains
+the island ID, integer `x`, `y`, `z`, the first span as lowercase binary hex,
+and its directed links. Link records include target ID, `support`, `conflict`,
+`stops`, and the signed `weight = support - conflict`. Targets may refer to
+unplaced islands, allowing a viewer to retain edge evidence while deciding how
+to display missing coordinates. The exporter never loads the full model into
+memory and does not modify the revision.

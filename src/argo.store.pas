@@ -41,6 +41,10 @@ type
       out AError: String): Boolean;
   end;
 
+  IArgoPinGuard = interface
+    ['{F73DFD12-C47D-43D1-A249-05BD36D0F74D}']
+  end;
+
   TArgoArtifactReference = record
     Kind: TArgoObjectKind;
     ObjectID: String;
@@ -49,6 +53,7 @@ type
   end;
   TArgoArtifactReferences = array of TArgoArtifactReference;
   TArgoRevisionIDs = array of String;
+  TArgoIslandIDs = array of Cardinal;
 
   TArgoReadStats = record
     ManifestReads: QWord;
@@ -78,6 +83,11 @@ type
       out AError: String): TReadStatus; static;
     class function ListRevisions(const ARoot: String;
       out ARevisionIDs: TArgoRevisionIDs; out AError: String): Boolean; static;
+    class function ListPinnedRevisions(const ARoot: String;
+      out ARevisionIDs: TArgoRevisionIDs; out AError: String): Boolean; static;
+    class function AcquirePinnedRevisionGuard(const ARoot: String;
+      out ARevisionIDs: TArgoRevisionIDs; out AGuard: IArgoPinGuard;
+      out AError: String): Boolean; static;
     class function CollectUnreferencedArtifacts(const ARoot: String;
       const ARetainedRevisionIDs: array of String; out ARemoved: Integer;
       out AError: String): Boolean; static;
@@ -157,7 +167,10 @@ type
     function LoadManifest: TReadStatus;
     function ReadVerifiedObject(const AKind: TArgoObjectKind;
       const AObjectID: String; const AExpectedSize: Int64;
-      out AData: TBytes; const APage: PIndexPage = nil): TReadStatus;
+      out AData: TBytes; const APage: PIndexPage = nil;
+      const AExpectedPageMagic: RawByteString = ''): TReadStatus;
+    procedure RemoveCachedObject(const AKind: TArgoObjectKind;
+      const AObjectID: String);
     function LoadPage(const AObjectID: String; const ASize: Int64;
       const AMagic: RawByteString; out APage: TIndexPage): TReadStatus;
     procedure CacheIsland(const AIsland: TMuseIsland);
@@ -188,6 +201,7 @@ type
     function OpenStatus: TReadStatus;
     function IslandCount: Cardinal;
     function LinkCount: QWord;
+    function ListIslandIDs(out AIDs: TArgoIslandIDs): TReadStatus;
   end;
 
 implementation
@@ -207,6 +221,7 @@ const
   CMaximumObjectBytes = 64 * 1024 * 1024;
   CMaximumStringBytes = 16 * 1024 * 1024;
   CMaximumIslandItems = 1024 * 1024;
+  CMaximumIslandCoordinate = 1000000;
   CMaximumRootPages = 1024 * 1024;
 
 type
@@ -240,6 +255,14 @@ type
       out AError: String): Boolean;
   end;
 
+  TArgoPinGuard = class(TInterfacedObject, IArgoPinGuard)
+  private
+    FLease: TLifecycleLease;
+  public
+    constructor Create(const ALease: TLifecycleLease);
+    destructor Destroy; override;
+  end;
+
 function IsDigest(const AValue: String): Boolean;
 var
   LCharacter: Char;
@@ -260,7 +283,7 @@ end;
 
 function Combine(const ALeft, ARight: String): String;
 begin
-  Result := IncludeTrailingPathDelimiter(ALeft) + ARight;
+  Result := NativePath(IncludeTrailingPathDelimiter(ALeft) + ARight);
 end;
 
 function RevisionDir(const ARoot, ARevision: String): String;
@@ -288,16 +311,16 @@ begin
   Result := Combine(PinDir(ARoot), APinToken + '.pin');
 end;
 
-function AcquireStorageLease(const ARoot: String;
+function AcquireStorageLease(const ARoot: String; const AMode: TLeaseMode;
   out ALease: TLifecycleLease; out AError: String): Boolean;
 begin
-  if not ForceDirectories(ARoot) then
+  if not ForceDirectories(NativePath(ARoot)) then
   begin
     AError := 'Could not create Argo storage root';
     Exit(False);
   end;
-  Result := TryAcquireLifecycleLease(Combine(ARoot, 'storage.lease'),
-    ALease, AError);
+  Result := AcquireLifecycleLease(Combine(ARoot, 'storage.lease'), AMode,
+    30000, ALease, AError);
 end;
 
 function IsRevisionPinned(const ARoot, ARevisionID: String;
@@ -360,6 +383,75 @@ begin
     until FindNext(LSearch) <> 0;
   finally
     FindClose(LSearch);
+  end;
+end;
+
+function LoadPinnedRevisions(const ARoot: String;
+  out ARevisionIDs: TArgoRevisionIDs; out AError: String): Boolean;
+var
+  LFile: TFileStream;
+  LIndex: Integer;
+  LList: TStringList;
+  LSearch: TSearchRec;
+  LText: RawByteString;
+begin
+  ARevisionIDs := nil;
+  AError := '';
+  LList := TStringList.Create;
+  try
+    try
+      LList.Sorted := True;
+      LList.Duplicates := dupIgnore;
+      if FindFirst(Combine(PinDir(ARoot), '*.pin'), faAnyFile,
+          LSearch) = 0 then
+      begin
+        try
+          repeat
+            if not IsArgoIdentifier(ChangeFileExt(LSearch.Name, '')) then
+            begin
+              AError := 'Invalid Argo pin filename';
+              Exit(False);
+            end;
+            LFile := TFileStream.Create(Combine(PinDir(ARoot), LSearch.Name),
+              fmOpenRead or fmShareDenyWrite);
+            try
+              if (LFile.Size < 1) or
+                  (LFile.Size > MaximumArgoIdentifierLength) then
+              begin
+                AError := 'Invalid Argo pin record';
+                Exit(False);
+              end;
+              SetLength(LText, LFile.Size);
+              LFile.ReadBuffer(LText[1], LFile.Size);
+            finally
+              LFile.Free;
+            end;
+            if not IsArgoIdentifier(String(LText)) then
+            begin
+              AError := 'Invalid Argo pinned revision ID';
+              Exit(False);
+            end;
+            LList.Add(String(LText));
+          until FindNext(LSearch) <> 0;
+        finally
+          FindClose(LSearch);
+        end;
+      end;
+      SetLength(ARevisionIDs, LList.Count);
+      for LIndex := 0 to LList.Count - 1 do
+      begin
+        ARevisionIDs[LIndex] := LList[LIndex];
+      end;
+      Result := True;
+    except
+      on LException: Exception do
+      begin
+        AError := 'Could not inspect Argo revision pins';
+        Result := False;
+      end;
+    end;
+  finally
+    LList.Free;
   end;
 end;
 
@@ -503,7 +595,8 @@ function GetRef(const AStream: TStream): TObjectRef;
 begin
   Result.ObjectID := GetString(AStream);
   Result.Size := GetU64(AStream);
-  if (not IsDigest(Result.ObjectID)) or (Result.Size > CMaximumObjectBytes) then
+  if (not IsDigest(Result.ObjectID)) or (Result.Size < 0) or
+      (Result.Size > CMaximumObjectBytes) then
   begin
     raise EReadError.Create('Invalid Argo object reference');
   end;
@@ -603,6 +696,18 @@ begin
       PutU64(LStream, QWord(AIsland.Links[LIndex].Stops));
       PutU32(LStream, AIsland.Links[LIndex].MaxDistance);
     end;
+    if AIsland.Position.Placed then
+    begin
+      if (Abs(Int64(AIsland.Position.X)) > CMaximumIslandCoordinate) or
+          (Abs(Int64(AIsland.Position.Y)) > CMaximumIslandCoordinate) or
+          (Abs(Int64(AIsland.Position.Z)) > CMaximumIslandCoordinate) then
+      begin
+        raise ERangeError.Create('Argo island position is outside its bound');
+      end;
+      PutU32(LStream, Cardinal(AIsland.Position.X));
+      PutU32(LStream, Cardinal(AIsland.Position.Y));
+      PutU32(LStream, Cardinal(AIsland.Position.Z));
+    end;
     Result := ToBytes(LStream);
   finally
     LStream.Free;
@@ -654,6 +759,23 @@ begin
         begin
           raise EReadError.Create('Invalid Argo island link values');
         end;
+      end;
+      if LStream.Size - LStream.Position = 12 then
+      begin
+        AIsland.Position.X := Integer(GetU32(LStream));
+        AIsland.Position.Y := Integer(GetU32(LStream));
+        AIsland.Position.Z := Integer(GetU32(LStream));
+        AIsland.Position.Placed := True;
+        if (Abs(Int64(AIsland.Position.X)) > CMaximumIslandCoordinate) or
+            (Abs(Int64(AIsland.Position.Y)) > CMaximumIslandCoordinate) or
+            (Abs(Int64(AIsland.Position.Z)) > CMaximumIslandCoordinate) then
+        begin
+          raise EReadError.Create('Argo island position is outside its bound');
+        end;
+      end
+      else if LStream.Position <> LStream.Size then
+      begin
+        raise EReadError.Create('Invalid Argo island position suffix');
       end;
       AtEnd(LStream);
       if AIsland.Id = 0 then
@@ -1289,6 +1411,7 @@ var
   LMaxSpan: Cardinal;
   LPage: Integer;
   LPack: TMemoryStream;
+  LPackStart: Integer;
   LPackReference: TObjectRef;
   LRoot: TObjectRef;
   LSpan: RawByteString;
@@ -1303,7 +1426,7 @@ var
 begin
   Result := False;
   AError := '';
-  if not AcquireStorageLease(ARoot, LLease, AError) then
+  if not AcquireStorageLease(ARoot, lmShared, LLease, AError) then
   begin
     Exit;
   end;
@@ -1376,10 +1499,6 @@ begin
     for LIndex := 0 to High(LIslands) do
     begin
       LIsland := LIslands[LIndex];
-      if (LIsland.Id = 0) or ((LIndex > 0) and
-          (LIslands[LIndex - 1].Id = LIsland.Id)) then
-        raise EArgumentException.Create('Island IDs must be unique and positive');
-      Inc(LSpanIndex, Length(LIsland.Spans));
       Inc(LLinkCount, Length(LIsland.Links));
       for LSpan in LIsland.Spans do
       begin
@@ -1388,34 +1507,8 @@ begin
           LMaxSpan := Length(LSpan);
         end;
       end;
-      for LLink in LIsland.Links do
-      begin
-        if not HasIsland(LIslands, LLink.Target) then
-        begin
-          raise EArgumentException.Create('Island link target is missing');
-        end;
-      end;
       LIslandBytes[LIndex] := EncodeIsland(LIsland);
       LIdEntries[LIndex].Id := LIsland.Id;
-    end;
-    SetLength(LSpanEntries, LSpanIndex);
-    LSpanIndex := 0;
-    for LIsland in LIslands do
-    begin
-      for LSpan in LIsland.Spans do
-      begin
-        LSpanEntries[LSpanIndex].Span := LSpan;
-        LSpanEntries[LSpanIndex].IslandID := LIsland.Id;
-        Inc(LSpanIndex);
-      end;
-    end;
-    SortSpans(LSpanEntries);
-    for LIndex := 1 to High(LSpanEntries) do
-    begin
-      if CompareRaw(LSpanEntries[LIndex - 1].Span, LSpanEntries[LIndex].Span) = 0 then
-      begin
-        raise EArgumentException.Create('A span may belong to only one island');
-      end;
     end;
 
     SetLength(LIdPages, (Length(LIdEntries) + ArgoIndexPageEntries - 1) div ArgoIndexPageEntries);
@@ -1429,8 +1522,29 @@ begin
       end;
       LPack := TMemoryStream.Create;
       try
+        LPackStart := LIndex;
         for LSpanIndex := LIndex to LIndex + LCount - 1 do
         begin
+          if Length(LIslandBytes[LSpanIndex]) > CMaximumObjectBytes then
+          begin
+            raise EWriteError.Create('Encoded Argo island exceeds object limit');
+          end;
+          if (LPack.Size > 0) and
+              (Length(LIslandBytes[LSpanIndex]) >
+              CMaximumObjectBytes - LPack.Size) then
+          begin
+            LBytes := ToBytes(LPack);
+            if not WriteObject(ARoot, LBytes, LPackReference, AError) then
+            begin
+              Exit;
+            end;
+            while LPackStart < LSpanIndex do
+            begin
+              LIdEntries[LPackStart].Artifact := LPackReference;
+              Inc(LPackStart);
+            end;
+            LPack.Clear;
+          end;
           LIdEntries[LSpanIndex].Offset := LPack.Position;
           LIdEntries[LSpanIndex].Length := Length(LIslandBytes[LSpanIndex]);
           if Length(LIslandBytes[LSpanIndex]) > 0 then
@@ -1440,16 +1554,17 @@ begin
           end;
         end;
         LBytes := ToBytes(LPack);
+        if not WriteObject(ARoot, LBytes, LPackReference, AError) then
+        begin
+          Exit;
+        end;
+        while LPackStart < LIndex + LCount do
+        begin
+          LIdEntries[LPackStart].Artifact := LPackReference;
+          Inc(LPackStart);
+        end;
       finally
         LPack.Free;
-      end;
-      if not WriteObject(ARoot, LBytes, LPackReference, AError) then
-      begin
-        Exit;
-      end;
-      for LSpanIndex := LIndex to LIndex + LCount - 1 do
-      begin
-        LIdEntries[LSpanIndex].Artifact := LPackReference;
       end;
       LBytes := EncodeIdLeaf(LIdEntries, LIndex, LCount);
       if not WriteObject(ARoot, LBytes, LIdPages[LPage].Reference, AError) then
@@ -1546,7 +1661,7 @@ begin
     AError := 'Invalid Argo revision ID';
     Exit(False);
   end;
-  if not AcquireStorageLease(ARoot, LLease, AError) then
+  if not AcquireStorageLease(ARoot, lmExclusive, LLease, AError) then
   begin
     Exit(False);
   end;
@@ -1584,7 +1699,7 @@ var
 begin
   APinToken := '';
   AError := '';
-  if not AcquireStorageLease(ARoot, LLease, AError) then
+  if not AcquireStorageLease(ARoot, lmShared, LLease, AError) then
   begin
     Exit(rsUnavailable);
   end;
@@ -1655,27 +1770,28 @@ end;
 class function TArgoWriter.ReleaseRevisionPin(const ARoot,
   APinToken: String; out AError: String): Boolean;
 var
-  LLease: TLifecycleLease;
+  LAttempt: Integer;
+  LPath: String;
 begin
   AError := '';
-  if not AcquireStorageLease(ARoot, LLease, AError) then
-  begin
-    Exit(False);
-  end;
-  try
   if not IsArgoIdentifier(APinToken) then
   begin
     AError := 'Invalid Argo pin token';
     Exit(False);
   end;
-  Result := (not FileExists(PinFile(ARoot, APinToken))) or
-    DeleteFile(PinFile(ARoot, APinToken));
+  LPath := PinFile(ARoot, APinToken);
+  for LAttempt := 0 to 99 do
+  begin
+    if (not FileExists(LPath)) or DeleteFile(LPath) then
+    begin
+      Exit(True);
+    end;
+    Sleep(10);
+  end;
+  Result := False;
   if not Result then
   begin
     AError := 'Could not release Argo revision pin';
-  end;
-  finally
-    LLease.Free;
   end;
 end;
 
@@ -1811,6 +1927,58 @@ begin
   finally
     FindClose(LSearch);
   end;
+end;
+
+class function TArgoWriter.ListPinnedRevisions(const ARoot: String;
+  out ARevisionIDs: TArgoRevisionIDs; out AError: String): Boolean;
+var
+  LLease: TLifecycleLease;
+begin
+  ARevisionIDs := nil;
+  AError := '';
+  if not AcquireStorageLease(ARoot, lmShared, LLease, AError) then
+  begin
+    Exit(False);
+  end;
+  try
+    Result := LoadPinnedRevisions(ARoot, ARevisionIDs, AError);
+  finally
+    LLease.Free;
+  end;
+end;
+
+constructor TArgoPinGuard.Create(const ALease: TLifecycleLease);
+begin
+  inherited Create;
+  FLease := ALease;
+end;
+
+destructor TArgoPinGuard.Destroy;
+begin
+  FLease.Free;
+  inherited Destroy;
+end;
+
+class function TArgoWriter.AcquirePinnedRevisionGuard(const ARoot: String;
+  out ARevisionIDs: TArgoRevisionIDs; out AGuard: IArgoPinGuard;
+  out AError: String): Boolean;
+var
+  LLease: TLifecycleLease;
+begin
+  ARevisionIDs := nil;
+  AGuard := nil;
+  AError := '';
+  if not AcquireStorageLease(ARoot, lmExclusive, LLease, AError) then
+  begin
+    Exit(False);
+  end;
+  if not LoadPinnedRevisions(ARoot, ARevisionIDs, AError) then
+  begin
+    LLease.Free;
+    Exit(False);
+  end;
+  AGuard := TArgoPinGuard.Create(LLease);
+  Result := True;
 end;
 
 constructor TLocalTransport.Create(const ARoot: String;
@@ -2049,7 +2217,8 @@ end;
 
 function TArgoStore.ReadVerifiedObject(const AKind: TArgoObjectKind;
   const AObjectID: String; const AExpectedSize: Int64;
-  out AData: TBytes; const APage: PIndexPage): TReadStatus;
+  out AData: TBytes; const APage: PIndexPage;
+  const AExpectedPageMagic: RawByteString): TReadStatus;
 var
   LPage: TIndexPage;
   LError: String;
@@ -2059,31 +2228,47 @@ var
   LTotal: Int64;
 begin
   AData := nil;
-  Inc(FClock);
-  for LIndex := 0 to High(FCache) do
-  begin
-    if (FCache[LIndex].Kind = AKind) and
-        (FCache[LIndex].ObjectID = AObjectID) then
+  FLock.Acquire;
+  try
+    Inc(FClock);
+    for LIndex := 0 to High(FCache) do
     begin
-      FCache[LIndex].LastUse := FClock;
-      if Length(FCache[LIndex].Data) <> AExpectedSize then
+      if (FCache[LIndex].Kind = AKind) and
+          (FCache[LIndex].ObjectID = AObjectID) then
       begin
-        FError := 'Argo object length disagrees with its reference';
-        Exit(rsDamaged);
+        FCache[LIndex].LastUse := FClock;
+        if Length(FCache[LIndex].Data) <> AExpectedSize then
+        begin
+          FError := 'Argo object length disagrees with its reference';
+          Exit(rsDamaged);
+        end;
+        if (AExpectedPageMagic <> '') and
+            (FCache[LIndex].Page.Magic <> AExpectedPageMagic) then
+        begin
+          FError := 'Unexpected Argo index page kind';
+          Exit(rsDamaged);
+        end;
+        AData := FCache[LIndex].Data;
+        if Assigned(APage) then
+        begin
+          APage^ := FCache[LIndex].Page;
+        end;
+        Inc(FStats.CacheHits);
+        Exit(rsReady);
       end;
-      AData := FCache[LIndex].Data;
-      if Assigned(APage) then
-      begin
-        APage^ := FCache[LIndex].Page;
-      end;
-      Inc(FStats.CacheHits);
-      Exit(rsReady);
     end;
+  finally
+    FLock.Release;
   end;
   LStarted := GetTickCount64;
   Result := FTransport.ReadObjectRange(FRevisionID, AObjectID, AKind,
     0, -1, AExpectedSize, AObjectID, AData, LTotal, LError);
-  Inc(FStats.ElapsedMilliseconds, GetTickCount64 - LStarted);
+  FLock.Acquire;
+  try
+    Inc(FStats.ElapsedMilliseconds, GetTickCount64 - LStarted);
+  finally
+    FLock.Release;
+  end;
   if Result <> rsReady then
   begin
     FError := LError;
@@ -2107,47 +2292,80 @@ begin
     end;
     Exit(rsDamaged);
   end;
-  Inc(FStats.BytesRead, Length(AData));
-  if AKind = aokIndexPage then
+  if (AExpectedPageMagic <> '') and (LPage.Magic <> AExpectedPageMagic) then
   begin
-    Inc(FStats.PageReads);
-    Inc(FStats.DecodedPages);
-    if Assigned(APage) then
-    begin
-      APage^ := LPage;
-    end;
-  end
-  else if AKind = aokIsland then
-  begin
-    Inc(FStats.ArtifactReads);
+    FError := 'Unexpected Argo index page kind';
+    AData := nil;
+    Exit(rsDamaged);
   end;
-  if FCacheCapacity = 0 then
-  begin
-    Exit(rsReady);
-  end;
-  if Length(FCache) < FCacheCapacity then
-  begin
-    LIndex := Length(FCache);
-    SetLength(FCache, LIndex + 1);
-  end
-  else
-  begin
-    LOldest := 0;
-    for LIndex := 1 to High(FCache) do
+  FLock.Acquire;
+  try
+    Inc(FStats.BytesRead, Length(AData));
+    if AKind = aokIndexPage then
     begin
-      if FCache[LIndex].LastUse < FCache[LOldest].LastUse then
+      Inc(FStats.PageReads);
+      Inc(FStats.DecodedPages);
+      if Assigned(APage) then
       begin
-        LOldest := LIndex;
+        APage^ := LPage;
+      end;
+    end
+    else if AKind = aokIsland then
+    begin
+      Inc(FStats.ArtifactReads);
+    end;
+    if FCacheCapacity = 0 then
+    begin
+      Exit(rsReady);
+    end;
+    if Length(FCache) < FCacheCapacity then
+    begin
+      LIndex := Length(FCache);
+      SetLength(FCache, LIndex + 1);
+    end
+    else
+    begin
+      LOldest := 0;
+      for LIndex := 1 to High(FCache) do
+      begin
+        if FCache[LIndex].LastUse < FCache[LOldest].LastUse then
+        begin
+          LOldest := LIndex;
+        end;
+      end;
+      LIndex := LOldest;
+      Inc(FStats.Evictions);
+    end;
+    FCache[LIndex].Kind := AKind;
+    FCache[LIndex].ObjectID := AObjectID;
+    FCache[LIndex].Data := AData;
+    FCache[LIndex].Page := LPage;
+    FCache[LIndex].LastUse := FClock;
+  finally
+    FLock.Release;
+  end;
+end;
+
+procedure TArgoStore.RemoveCachedObject(const AKind: TArgoObjectKind;
+  const AObjectID: String);
+var
+  LIndex: Integer;
+begin
+  FLock.Acquire;
+  try
+    for LIndex := 0 to High(FCache) do
+    begin
+      if (FCache[LIndex].Kind = AKind) and
+          (FCache[LIndex].ObjectID = AObjectID) then
+      begin
+        FCache[LIndex] := FCache[High(FCache)];
+        SetLength(FCache, Length(FCache) - 1);
+        Exit;
       end;
     end;
-    LIndex := LOldest;
-    Inc(FStats.Evictions);
+  finally
+    FLock.Release;
   end;
-  FCache[LIndex].Kind := AKind;
-  FCache[LIndex].ObjectID := AObjectID;
-  FCache[LIndex].Data := AData;
-  FCache[LIndex].Page := LPage;
-  FCache[LIndex].LastUse := FClock;
 end;
 
 function TArgoStore.ModelId: String;
@@ -2168,38 +2386,18 @@ end;
 function TArgoStore.FindSpan(const ASpan: RawByteString;
   out AId: Cardinal): TReadStatus;
 begin
-  FLock.Acquire;
-  try
-    Result := FindSpanUnlocked(ASpan, AId);
-  finally
-    FLock.Release;
-  end;
+  Result := FindSpanUnlocked(ASpan, AId);
 end;
 
 function TArgoStore.ReadIsland(const AId: Cardinal;
   out AIsland: TMuseIsland): TReadStatus;
 begin
-  FLock.Acquire;
-  try
-    Result := ReadIslandUnlocked(AId, AIsland);
-  finally
-    FLock.Release;
-  end;
+  Result := ReadIslandUnlocked(AId, AIsland);
 end;
 
 function TArgoStore.FullValidation(out AError: String): TReadStatus;
 begin
-  FLock.Acquire;
-  try
-    Result := FullValidationUnlocked(AError);
-    if Result in [rsDamaged, rsIncompatible] then
-    begin
-      FCache := nil;
-      FDecoded := nil;
-    end;
-  finally
-    FLock.Release;
-  end;
+  Result := FullValidationUnlocked(AError);
 end;
 
 function TArgoStore.LoadPage(const AObjectID: String; const ASize: Int64;
@@ -2207,12 +2405,8 @@ function TArgoStore.LoadPage(const AObjectID: String; const ASize: Int64;
 var
   LBytes: TBytes;
 begin
-  Result := ReadVerifiedObject(aokIndexPage, AObjectID, ASize, LBytes, @APage);
-  if (Result = rsReady) and (APage.Magic <> AMagic) then
-  begin
-    FError := 'Unexpected Argo index page kind';
-    Result := rsDamaged;
-  end;
+  Result := ReadVerifiedObject(aokIndexPage, AObjectID, ASize, LBytes,
+    @APage, AMagic);
 end;
 
 function TArgoStore.FindSpanUnlocked(const ASpan: RawByteString;
@@ -2289,28 +2483,33 @@ var
   LIndex: Integer;
   LSlot: Integer;
 begin
-  if FCacheCapacity = 0 then
-  begin
-    Exit;
-  end;
-  if Length(FDecoded) < FCacheCapacity then
-  begin
-    LSlot := Length(FDecoded);
-    SetLength(FDecoded, LSlot + 1);
-  end
-  else
-  begin
-    LSlot := 0;
-    for LIndex := 1 to High(FDecoded) do
+  FLock.Acquire;
+  try
+    if FCacheCapacity = 0 then
     begin
-      if FDecoded[LIndex].LastUse < FDecoded[LSlot].LastUse then
+      Exit;
+    end;
+    if Length(FDecoded) < FCacheCapacity then
+    begin
+      LSlot := Length(FDecoded);
+      SetLength(FDecoded, LSlot + 1);
+    end
+    else
+    begin
+      LSlot := 0;
+      for LIndex := 1 to High(FDecoded) do
       begin
-        LSlot := LIndex;
+        if FDecoded[LIndex].LastUse < FDecoded[LSlot].LastUse then
+        begin
+          LSlot := LIndex;
+        end;
       end;
     end;
+    FDecoded[LSlot].LastUse := FClock;
+    FDecoded[LSlot].Island := CopyIsland(AIsland);
+  finally
+    FLock.Release;
   end;
-  FDecoded[LSlot].LastUse := FClock;
-  FDecoded[LSlot].Island := CopyIsland(AIsland);
 end;
 
 function TArgoStore.ReadIslandUnlocked(const AId: Cardinal;
@@ -2335,16 +2534,21 @@ begin
   begin
     Exit(rsMissing);
   end;
-  for LMid := 0 to High(FDecoded) do
-  begin
-    if FDecoded[LMid].Island.Id = AId then
+  FLock.Acquire;
+  try
+    for LMid := 0 to High(FDecoded) do
     begin
-      AIsland := CopyIsland(FDecoded[LMid].Island);
-      Inc(FClock);
-      FDecoded[LMid].LastUse := FClock;
-      Inc(FStats.CacheHits);
-      Exit(rsReady);
+      if FDecoded[LMid].Island.Id = AId then
+      begin
+        AIsland := CopyIsland(FDecoded[LMid].Island);
+        Inc(FClock);
+        FDecoded[LMid].LastUse := FClock;
+        Inc(FStats.CacheHits);
+        Exit(rsReady);
+      end;
     end;
+  finally
+    FLock.Release;
   end;
   Result := LoadPage(FIdRootID, FIdRootSize, CIdRootMagic, LRoot);
   if Result <> rsReady then
@@ -2398,7 +2602,7 @@ begin
             Integer(LEntry.Length)), AIsland, FError) or (AIsland.Id <> AId) then
           begin
             AIsland := Default(TMuseIsland);
-            FCache := nil;
+            RemoveCachedObject(aokIsland, LEntry.Artifact.ObjectID);
             if FError = '' then
             begin
               FError := 'Argo island ID does not match its index';
@@ -2432,6 +2636,7 @@ var
   LIslandIndex: Integer;
   LLink: TIslandLink;
   LLinkTotal: QWord;
+  LIndexPage: TIndexPage;
   LPage: TIdPage;
   LPages: TIdPages;
   LSpan: RawByteString;
@@ -2453,31 +2658,31 @@ begin
   end;
   FError := '';
   LPackID := '';
-  Result := ReadVerifiedObject(aokIndexPage, FIdRootID, FIdRootSize, LBytes);
+  Result := LoadPage(FIdRootID, FIdRootSize, CIdRootMagic, LIndexPage);
   if Result <> rsReady then
   begin
     AError := FError;
     Exit;
   end;
-  if not DecodeIdRoot(LBytes, LPages, FError) then
-  begin
-    AError := FError;
-    Exit(rsDamaged);
-  end;
+  LPages := LIndexPage.IdPages;
   LIslandTotal := 0;
   LLinkTotal := 0;
   LSpanExpected := 0;
   LActualMaxSpan := 0;
   for LPage in LPages do
   begin
-    Result := ReadVerifiedObject(aokIndexPage, LPage.Reference.ObjectID,
-      LPage.Reference.Size, LBytes);
+    Result := LoadPage(LPage.Reference.ObjectID, LPage.Reference.Size,
+      CIdLeafMagic, LIndexPage);
     if Result <> rsReady then
     begin
       Break;
     end;
-    if not DecodeIdLeaf(LBytes, LEntries, FError) then
+    LEntries := LIndexPage.IdEntries;
+    if (Length(LEntries) = 0) or
+        (LEntries[0].Id <> LPage.FirstID) or
+        (LEntries[High(LEntries)].Id <> LPage.LastID) then
     begin
+      FError := 'Argo ID root range disagrees with its leaf';
       Result := rsDamaged;
       Break;
     end;
@@ -2560,29 +2765,32 @@ begin
   end;
   if Result = rsReady then
   begin
-    Result := ReadVerifiedObject(aokIndexPage, FSpanRootID,
-      FSpanRootSize, LBytes);
+    Result := LoadPage(FSpanRootID, FSpanRootSize,
+      CSpanRootMagic, LIndexPage);
   end;
   if Result = rsReady then
   begin
-    if not DecodeSpanRoot(LBytes, LSpanPages, FError) then
-    begin
-      Result := rsDamaged;
-    end;
+    LSpanPages := LIndexPage.SpanPages;
   end;
   LSpanTotal := 0;
   if Result = rsReady then
   begin
     for LSpanPage in LSpanPages do
     begin
-      Result := ReadVerifiedObject(aokIndexPage,
-        LSpanPage.Reference.ObjectID, LSpanPage.Reference.Size, LBytes);
+      Result := LoadPage(LSpanPage.Reference.ObjectID,
+        LSpanPage.Reference.Size, CSpanLeafMagic, LIndexPage);
       if Result <> rsReady then
       begin
         Break;
       end;
-      if not DecodeSpanLeaf(LBytes, LSpanEntries, FError) then
+      LSpanEntries := LIndexPage.SpanEntries;
+      if (Length(LSpanEntries) = 0) or
+          (CompareRaw(LSpanEntries[0].Span,
+          LSpanPage.FirstSpan) <> 0) or
+          (CompareRaw(LSpanEntries[High(LSpanEntries)].Span,
+          LSpanPage.LastSpan) <> 0) then
       begin
+        FError := 'Argo span root range disagrees with its leaf';
         Result := rsDamaged;
         Break;
       end;
@@ -2673,6 +2881,56 @@ begin
   Result := FLinkCount;
 end;
 
+function TArgoStore.ListIslandIDs(out AIDs: TArgoIslandIDs): TReadStatus;
+var
+  LEntry: TIdEntry;
+  LIndex: Integer;
+  LLeaf: TIndexPage;
+  LPage: TIdPage;
+  LRoot: TIndexPage;
+begin
+  AIDs := nil;
+  if FOpenStatus <> rsReady then
+  begin
+    Exit(FOpenStatus);
+  end;
+  Result := LoadPage(FIdRootID, FIdRootSize, CIdRootMagic, LRoot);
+  if Result <> rsReady then
+  begin
+    Exit;
+  end;
+  SetLength(AIDs, FIslandCount);
+  LIndex := 0;
+  for LPage in LRoot.IdPages do
+  begin
+    Result := LoadPage(LPage.Reference.ObjectID, LPage.Reference.Size,
+      CIdLeafMagic, LLeaf);
+    if Result <> rsReady then
+    begin
+      AIDs := nil;
+      Exit;
+    end;
+    for LEntry in LLeaf.IdEntries do
+    begin
+      if LIndex >= Length(AIDs) then
+      begin
+        AIDs := nil;
+        FError := 'Argo island index exceeds its manifest count';
+        Exit(rsDamaged);
+      end;
+      AIDs[LIndex] := LEntry.Id;
+      Inc(LIndex);
+    end;
+  end;
+  if LIndex <> Length(AIDs) then
+  begin
+    AIDs := nil;
+    FError := 'Argo island index disagrees with its manifest count';
+    Exit(rsDamaged);
+  end;
+  Result := rsReady;
+end;
+
 function Marked(const AValues: TStringList; const AValue: String): Boolean;
 begin
   Result := AValues.IndexOf(AValue) >= 0;
@@ -2711,7 +2969,7 @@ begin
   ARemoved := 0;
   AError := '';
   Result := False;
-  if not AcquireStorageLease(ARoot, LLease, AError) then
+  if not AcquireStorageLease(ARoot, lmExclusive, LLease, AError) then
   begin
     Exit;
   end;

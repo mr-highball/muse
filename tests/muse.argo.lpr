@@ -10,12 +10,139 @@ program MuseArgoChecks;
 {$H+}
 
 uses
+  {$IFDEF UNIX}
+  cthreads,
+  {$ENDIF}
   Classes,
   SysUtils,
   argo.hash,
   argo.identifiers,
   argo.store,
+  muse.lifecycle.lock,
   muse.model;
+
+type
+  TIdRootCorruption = (ircVersion, ircCount, ircWrongMagic, ircRange);
+
+  TOpenReaderThread = class(TThread)
+  private
+    FRevision: String;
+    FRoot: String;
+    FStatus: TReadStatus;
+  protected
+    procedure Execute; override;
+  public
+    constructor Create(const ARoot, ARevision: String);
+    property Status: TReadStatus read FStatus;
+  end;
+
+constructor TOpenReaderThread.Create(const ARoot, ARevision: String);
+begin
+  inherited Create(True);
+  FreeOnTerminate := False;
+  FRoot := ARoot;
+  FRevision := ARevision;
+  FStatus := rsUnavailable;
+end;
+
+procedure Check(const ACondition: Boolean; const AMessage: String); forward;
+function MakeIslands(const ACount: Integer): TMuseIslands; forward;
+
+procedure CheckConcurrency(const AScratchRoot: String);
+var
+  LError: String;
+  LGuard: IArgoPinGuard;
+  LIslands: TMuseIslands;
+  LLease: TLifecycleLease;
+  LPinned: TArgoRevisionIDs;
+  LReader: TArgoStore;
+  LRoot: String;
+  LThread: TOpenReaderThread;
+begin
+  LRoot := IncludeTrailingPathDelimiter(AScratchRoot) + 'concurrency';
+  LIslands := MakeIslands(2);
+  Check(TArgoWriter.WriteModel(LRoot, 'concurrency-model', 'revision',
+    LIslands, LError), LError);
+  Check(AcquireLifecycleLease(IncludeTrailingPathDelimiter(LRoot) +
+    'storage.lease', lmExclusive, 1000, LLease, LError), LError);
+  LThread := TOpenReaderThread.Create(LRoot, 'revision');
+  try
+    LThread.Start;
+    Sleep(100);
+    LLease.Free;
+    LLease := nil;
+    LThread.WaitFor;
+    Check(LThread.Status = rsReady,
+      'Reader open failed while waiting for exclusive collection lease');
+  finally
+    LLease.Free;
+    LThread.Free;
+  end;
+  Check(TArgoWriter.ListPinnedRevisions(LRoot, LPinned, LError), LError);
+  Check(Length(LPinned) = 0,
+    'Reader destruction leaked a revision pin');
+  LReader := TArgoStore.Create(LRoot, 'revision', 1);
+  try
+    Check(LReader.OpenStatus = rsReady, LReader.LastError);
+    Check(TArgoWriter.AcquirePinnedRevisionGuard(LRoot, LPinned,
+      LGuard, LError), LError);
+    Check((Length(LPinned) = 1) and (LPinned[0] = 'revision'),
+      'Exclusive pin guard omitted the active revision');
+    LGuard := nil;
+    Check(AcquireLifecycleLease(IncludeTrailingPathDelimiter(LRoot) +
+      'storage.lease', lmExclusive, 1000, LLease, LError), LError);
+    LReader.Free;
+    LReader := nil;
+    LLease.Free;
+    LLease := nil;
+  finally
+    LReader.Free;
+    LLease.Free;
+  end;
+  Check(TArgoWriter.ListPinnedRevisions(LRoot, LPinned, LError), LError);
+  Check(Length(LPinned) = 0,
+    'Reader destruction leaked a pin during exclusive collection');
+end;
+
+procedure CheckLongPaths(const AScratchRoot: String);
+var
+  LError: String;
+  LID: Cardinal;
+  LIslands: TMuseIslands;
+  LModelID: String;
+  LReader: TArgoStore;
+  LRevisionID: String;
+  LRoot: String;
+begin
+  LModelID := StringOfChar('m', MaximumArgoIdentifierLength);
+  LRevisionID := StringOfChar('r', MaximumArgoIdentifierLength);
+  LRoot := IncludeTrailingPathDelimiter(AScratchRoot) + 'long' +
+    DirectorySeparator + LModelID;
+  LIslands := MakeIslands(2);
+  Check(TArgoWriter.WriteModel(LRoot, LModelID, LRevisionID,
+    LIslands, LError), LError);
+  LReader := TArgoStore.Create(LRoot, LRevisionID, 2);
+  try
+    Check(LReader.OpenStatus = rsReady, LReader.LastError);
+    Check(LReader.FindSpan('span-002', LID) = rsReady,
+      'Maximum-length Windows path model was not readable');
+    Check(LID = 2, 'Maximum-length path returned the wrong island');
+  finally
+    LReader.Free;
+  end;
+end;
+
+procedure TOpenReaderThread.Execute;
+var
+  LReader: TArgoStore;
+begin
+  LReader := TArgoStore.Create(FRoot, FRevision, 1);
+  try
+    FStatus := LReader.OpenStatus;
+  finally
+    LReader.Free;
+  end;
+end;
 
 procedure Check(const ACondition: Boolean; const AMessage: String);
 begin
@@ -57,6 +184,10 @@ begin
     Result[LIndex].Links[0].MaxDistance := LIndex + 4;
   end;
   Result[0].Spans[0] := #0#$FF'A';
+  Result[0].Position.X := -123;
+  Result[0].Position.Y := 456;
+  Result[0].Position.Z := -789;
+  Result[0].Position.Placed := True;
 end;
 
 procedure CorruptManifestVersion(const ARoot, ARevision: String);
@@ -79,7 +210,8 @@ begin
   end;
 end;
 
-procedure CorruptIdRoot(const ARoot, ARevision: String; const AVersion: Boolean);
+procedure CorruptIdRoot(const ARoot, ARevision: String;
+  const ACorruption: TIdRootCorruption);
 var
   LBytes: TBytes;
   LError: String;
@@ -105,14 +237,28 @@ begin
   finally
     LFile.Free;
   end;
-  if AVersion then
-  begin
-    LBytes[8] := ArgoFormatVersion + 1;
-  end
-  else
-  begin
-    { Valid digest, implausible count. Reject before allocating pages. }
-    FillChar(LBytes[12], SizeOf(Cardinal), $FF);
+  case ACorruption of
+    ircVersion:
+      begin
+        LBytes[8] := ArgoFormatVersion + 1;
+      end;
+    ircCount:
+      begin
+        { Valid digest, implausible count. Reject before allocating pages. }
+        FillChar(LBytes[12], SizeOf(Cardinal), $FF);
+      end;
+    ircWrongMagic:
+      begin
+        LBytes[0] := Ord('X');
+      end;
+    ircRange:
+      begin
+        { Keep the root internally ordered but disagree with its first leaf. }
+        LBytes[16] := 2;
+        LBytes[17] := 0;
+        LBytes[18] := 0;
+        LBytes[19] := 0;
+      end;
   end;
   LNewDigest := ArgoSha256(LBytes);
   LRootPath := IncludeTrailingPathDelimiter(ARoot) + 'objects' +
@@ -235,6 +381,10 @@ begin
   Check(not TArgoWriter.WriteModel(LRoot, 'fixture-model', 'invalid',
     LIslands, LError), 'Impossible stop count was written');
   LIslands := MakeIslands(70);
+  LIslands[0].Position.X := 1000001;
+  Check(not TArgoWriter.WriteModel(LRoot, 'fixture-model', 'invalid',
+    LIslands, LError), 'Out-of-range island position was written');
+  LIslands := MakeIslands(70);
   Check(not TArgoWriter.WriteModel(LRoot, 'fixture-model', '..',
     LIslands, LError), 'Parent revision ID was accepted');
   Check(not TArgoWriter.WriteModel(LRoot, 'fixture-model', 'bad.',
@@ -265,6 +415,8 @@ begin
     Check(LIsland.Links[0].Target = 66, 'Linked neighbor was not preserved');
     Check(LIsland.Links[0].MaxDistance = 68,
       'Link distance bound was not preserved');
+    Check(not LIsland.Position.Placed,
+      'Unset island position was unexpectedly materialized');
     LStats := LReader.Stats;
     Check((LStats.PageReads > 0) and (LStats.ArtifactReads > 0),
       'Cold read costs were not recorded');
@@ -281,6 +433,9 @@ begin
     Check(LReader.FullValidation(LError) = rsReady, LError);
     LReader.ClearCache;
     Check(LReader.ReadIsland(1, LIsland) = rsReady, LReader.LastError);
+    Check(LIsland.Position.Placed and (LIsland.Position.X = -123) and
+      (LIsland.Position.Y = 456) and (LIsland.Position.Z = -789),
+      'Island position did not round-trip');
     Check(LReader.ReadIsland(65, LIsland) = rsReady, LReader.LastError);
     Check(LReader.Stats.Evictions > 0, 'Bounded cache did not evict');
   finally
@@ -299,6 +454,9 @@ begin
   LPinnedReader := TArgoStore.Create(LRoot, 'v2', 1);
   try
     Check(LPinnedReader.OpenStatus = rsReady, LPinnedReader.LastError);
+    Check(TArgoWriter.ListPinnedRevisions(LRoot, LRevisions, LError), LError);
+    Check((Length(LRevisions) = 1) and (LRevisions[0] = 'v2'),
+      'Pinned revision snapshot omitted the active reader');
     Check(not TArgoWriter.RemoveRevision(LRoot, 'v2', LError),
       'Pinned revision manifest was removed');
     Check(TArgoWriter.CollectUnreferencedArtifacts(LRoot, ['v1'],
@@ -389,7 +547,7 @@ begin
     'version' + DirectorySeparator + 'object';
   Check(TArgoWriter.WriteModel(LBadRoot, 'fixture-model', 'bad-object',
     LIslands, LError), LError);
-  CorruptIdRoot(LBadRoot, 'bad-object', True);
+  CorruptIdRoot(LBadRoot, 'bad-object', ircVersion);
   LReader := TArgoStore.Create(LBadRoot, 'bad-object', 3);
   try
     Check(LReader.ReadIsland(1, LIsland) = rsIncompatible,
@@ -404,12 +562,34 @@ begin
   end;
   Check(TArgoWriter.WriteModel(LBadRoot, 'fixture-model', 'bad-count',
     LIslands, LError), LError);
-  CorruptIdRoot(LBadRoot, 'bad-count', False);
+  CorruptIdRoot(LBadRoot, 'bad-count', ircCount);
   LReader := TArgoStore.Create(LBadRoot, 'bad-count', 3);
   try
     Check((LReader.ReadIsland(1, LIsland) = rsDamaged) and
       (LReader.ReadIsland(1, LIsland) = rsDamaged) and (LReader.Stats.CacheHits = 0),
       'Invalid count was accepted or cached');
+  finally
+    LReader.Free;
+  end;
+  Check(TArgoWriter.WriteModel(LBadRoot, 'fixture-model', 'wrong-magic',
+    LIslands, LError), LError);
+  CorruptIdRoot(LBadRoot, 'wrong-magic', ircWrongMagic);
+  LReader := TArgoStore.Create(LBadRoot, 'wrong-magic', 3);
+  try
+    Check((LReader.ReadIsland(1, LIsland) = rsDamaged) and
+      (LReader.ReadIsland(1, LIsland) = rsDamaged) and
+      (LReader.Stats.CacheHits = 0),
+      'Wrong-magic page was accepted or cached');
+  finally
+    LReader.Free;
+  end;
+  Check(TArgoWriter.WriteModel(LBadRoot, 'fixture-model', 'bad-range',
+    LIslands, LError), LError);
+  CorruptIdRoot(LBadRoot, 'bad-range', ircRange);
+  LReader := TArgoStore.Create(LBadRoot, 'bad-range', 3);
+  try
+    Check(LReader.FullValidation(LError) = rsDamaged,
+      'ID root range disagreement was accepted');
   finally
     LReader.Free;
   end;
@@ -454,5 +634,7 @@ begin
   CheckHash;
   CheckIdentifiers;
   CheckStore(LScratchRoot);
+  CheckConcurrency(LScratchRoot);
+  CheckLongPaths(LScratchRoot);
   WriteLn('PASS Argo local storage');
 end.
