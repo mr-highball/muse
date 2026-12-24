@@ -40,6 +40,10 @@ type
     PrunedEvidence: Int64;
     PrunedLinks: Int64;
     DroppedProvenance: Int64;
+    Adaptive: Boolean;
+    WorkersUsed: Integer;
+    InternalStops: Int64;
+    EvidenceBytes: Int64;
   end;
 
   IRevisionBuildControl = interface
@@ -164,19 +168,22 @@ type
     function LeasePath: String;
     procedure EnsureRoots;
     function AcquireWriter(out ALease: TObject; out AError: String): Boolean;
+    function LoadStageDocument(const ARevisionId: String; out AInfo: TRevisionInfo;
+      out ASources, AAdditions: TRevisionSources; out AHasAdditions: Boolean;
+      out AError: String): Boolean;
     function LoadStageMetadata(const ARevisionId: String; out AInfo: TRevisionInfo;
       out ASources: TRevisionSources; out AError: String): Boolean;
     function LoadStageSources(const ARevisionId: String; out AInfo: TRevisionInfo;
       out ASources: TRevisionSources; out AError: String): Boolean;
     function SaveStage(const ARequest: TStageRequest;
-      const ASources: TRevisionSources; const AStats: TRevisionBuildStats;
-      out AError: String): Boolean;
+      const ASources, AAdditions: TRevisionSources;
+      const AStats: TRevisionBuildStats; out AError: String): Boolean;
     function MergeSources(const ABase, AAdditions: TRevisionSources;
       out AMerged: TRevisionSources; out AAdded, ARetried: Integer;
       out AError: String): Boolean;
     function NormalizeSources(var ASources: TRevisionSources;
       out AError: String): Boolean;
-    function ReadDefault: String;
+    function TryReadDefault(out ARevisionId: String; out AError: String): Boolean;
     procedure WriteDefault(const ARevisionId: String);
     function LoadRetentions(out AItems: TRetentionInfos;
       out AError: String): Boolean;
@@ -283,28 +290,43 @@ begin
   Result := True;
 end;
 
-function SourcesContained(const ASubset, AAll: TRevisionSources): Boolean;
+function MergeSourceIdentities(const ABase, AAdditions: TRevisionSources;
+  out AMerged: TRevisionSources): Boolean;
 var
-  LAll: TRevisionSource;
-  LFound: Boolean;
-  LSubset: TRevisionSource;
+  LAddition: TRevisionSource;
+  LFound: Integer;
+  LIndex: Integer;
 begin
-  for LSubset in ASubset do
+  AMerged := nil;
+  SetLength(AMerged, Length(ABase));
+  for LIndex := 0 to High(ABase) do
   begin
-    LFound := False;
-    for LAll in AAll do
+    AMerged[LIndex].ContributionId := ABase[LIndex].ContributionId;
+    AMerged[LIndex].ContentId := ABase[LIndex].ContentId;
+  end;
+  for LAddition in AAdditions do
+  begin
+    LFound := -1;
+    for LIndex := 0 to High(AMerged) do
     begin
-      if (LSubset.ContributionId = LAll.ContributionId) and
-          (LSubset.ContentId = LAll.ContentId) then
+      if AMerged[LIndex].ContributionId = LAddition.ContributionId then
       begin
-        LFound := True;
+        LFound := LIndex;
         Break;
       end;
     end;
-    if not LFound then
+    if LFound >= 0 then
     begin
-      Exit(False);
+      if AMerged[LFound].ContentId <> LAddition.ContentId then
+      begin
+        AMerged := nil;
+        Exit(False);
+      end;
+      Continue;
     end;
+    SetLength(AMerged, Length(AMerged) + 1);
+    AMerged[High(AMerged)].ContributionId := LAddition.ContributionId;
+    AMerged[High(AMerged)].ContentId := LAddition.ContentId;
   end;
   Result := True;
 end;
@@ -483,17 +505,21 @@ begin
   ALease := LLease;
 end;
 
-function TRevisionManager.LoadStageMetadata(const ARevisionId: String;
-  out AInfo: TRevisionInfo; out ASources: TRevisionSources;
-  out AError: String): Boolean;
+function TRevisionManager.LoadStageDocument(const ARevisionId: String;
+  out AInfo: TRevisionInfo; out ASources, AAdditions: TRevisionSources;
+  out AHasAdditions: Boolean; out AError: String): Boolean;
 var
   LLines: TStringList;
   LIndex: Integer;
   LParts: TStringList;
   LSource: Integer;
+  LAddition: Integer;
+  LAdditionCount: Integer;
 begin
   AInfo := Default(TRevisionInfo);
   ASources := nil;
+  AAdditions := nil;
+  AHasAdditions := False;
   AError := '';
   try
     RequireArgoIdentifier(ARevisionId, 'Revision ID');
@@ -547,31 +573,107 @@ begin
       AInfo.Stats.PrunedLinks := ParseInt64(LLines.Values['pruned_links'], 'pruned links');
       AInfo.Stats.DroppedProvenance :=
         ParseInt64(LLines.Values['dropped_provenance'], 'dropped provenance');
+      if LLines.IndexOfName('adaptive') >= 0 then
+      begin
+        LIndex := ParseInteger(LLines.Values['adaptive'], 'adaptive flag');
+        if (LIndex <> 0) and (LIndex <> 1) then
+        begin
+          AError := 'Invalid adaptive flag';
+          Exit(False);
+        end;
+        AInfo.Stats.Adaptive := LIndex = 1;
+      end;
+      if LLines.IndexOfName('workers_used') >= 0 then
+      begin
+        AInfo.Stats.WorkersUsed :=
+          ParseInteger(LLines.Values['workers_used'], 'workers used');
+        if AInfo.Stats.WorkersUsed < 0 then
+        begin
+          AError := 'Invalid workers used count';
+          Exit(False);
+        end;
+      end;
+      if LLines.IndexOfName('internal_stops') >= 0 then
+      begin
+        AInfo.Stats.InternalStops :=
+          ParseInt64(LLines.Values['internal_stops'], 'internal stops');
+        if AInfo.Stats.InternalStops < 0 then
+        begin
+          AError := 'Invalid internal stop count';
+          Exit(False);
+        end;
+      end;
+      if LLines.IndexOfName('evidence_bytes') >= 0 then
+      begin
+        AInfo.Stats.EvidenceBytes :=
+          ParseInt64(LLines.Values['evidence_bytes'], 'evidence bytes');
+        if AInfo.Stats.EvidenceBytes < 0 then
+        begin
+          AError := 'Invalid evidence byte count';
+          Exit(False);
+        end;
+      end;
+      LAdditionCount := 0;
+      AHasAdditions := LLines.IndexOfName('addition_count') >= 0;
+      if AHasAdditions then
+      begin
+        LAdditionCount := ParseInteger(LLines.Values['addition_count'], 'addition count');
+        if LAdditionCount < 0 then
+        begin
+          AError := 'Invalid addition count';
+          Exit(False);
+        end;
+      end;
       LSource := 0;
+      LAddition := 0;
       LParts.StrictDelimiter := True;
       LParts.Delimiter := '|';
       for LIndex := 0 to LLines.Count - 1 do
       begin
-        if Pos('source=', LLines[LIndex]) <> 1 then
+        if Pos('source=', LLines[LIndex]) = 1 then
         begin
-          Continue;
-        end;
-        LParts.DelimitedText := Copy(LLines[LIndex], 8, MaxInt);
-        if LParts.Count <> 2 then
+          LParts.DelimitedText := Copy(LLines[LIndex], 8, MaxInt);
+          if LParts.Count <> 2 then
+          begin
+            AError := 'Invalid source row in stage metadata';
+            Exit(False);
+          end;
+          SetLength(ASources, LSource + 1);
+          ASources[LSource].ContributionId := LParts[0];
+          ASources[LSource].ContentId := LParts[1];
+          RequireArgoIdentifier(ASources[LSource].ContributionId, 'Contribution ID');
+          RequireArgoIdentifier(ASources[LSource].ContentId, 'Content ID');
+          Inc(LSource);
+        end
+        else if Pos('addition=', LLines[LIndex]) = 1 then
         begin
-          AError := 'Invalid source row in stage metadata';
-          Exit(False);
+          if not AHasAdditions then
+          begin
+            AError := 'Stage additions require an addition count';
+            Exit(False);
+          end;
+          LParts.DelimitedText := Copy(LLines[LIndex], 10, MaxInt);
+          if LParts.Count <> 2 then
+          begin
+            AError := 'Invalid addition row in stage metadata';
+            Exit(False);
+          end;
+          SetLength(AAdditions, LAddition + 1);
+          AAdditions[LAddition].ContributionId := LParts[0];
+          AAdditions[LAddition].ContentId := LParts[1];
+          RequireArgoIdentifier(AAdditions[LAddition].ContributionId, 'Contribution ID');
+          RequireArgoIdentifier(AAdditions[LAddition].ContentId, 'Content ID');
+          Inc(LAddition);
         end;
-        SetLength(ASources, LSource + 1);
-        ASources[LSource].ContributionId := LParts[0];
-        ASources[LSource].ContentId := LParts[1];
-        RequireArgoIdentifier(ASources[LSource].ContributionId, 'Contribution ID');
-        RequireArgoIdentifier(ASources[LSource].ContentId, 'Content ID');
-        Inc(LSource);
       end;
       if Length(ASources) <> AInfo.Stats.SourceCount then
       begin
         AError := 'Stage source count does not match its metadata';
+        Exit(False);
+      end;
+      if AHasAdditions and (Length(AAdditions) <> LAdditionCount) then
+      begin
+        AError := 'Stage addition count does not match its metadata';
         Exit(False);
       end;
       Result := True;
@@ -584,10 +686,23 @@ begin
     begin
       AInfo := Default(TRevisionInfo);
       ASources := nil;
+      AAdditions := nil;
+      AHasAdditions := False;
       AError := LException.Message;
       Result := False;
     end;
   end;
+end;
+
+function TRevisionManager.LoadStageMetadata(const ARevisionId: String;
+  out AInfo: TRevisionInfo; out ASources: TRevisionSources;
+  out AError: String): Boolean;
+var
+  LAdditions: TRevisionSources;
+  LHasAdditions: Boolean;
+begin
+  Result := LoadStageDocument(ARevisionId, AInfo, ASources, LAdditions,
+    LHasAdditions, AError);
 end;
 
 function TRevisionManager.LoadStageSources(const ARevisionId: String;
@@ -606,14 +721,16 @@ begin
     if not FSourceStore.Read(ASources[LIndex].ContentId,
         ASources[LIndex].Bytes, AError) then
     begin
+      AInfo := Default(TRevisionInfo);
+      ASources := nil;
       Exit(False);
     end;
   end;
 end;
 
 function TRevisionManager.SaveStage(const ARequest: TStageRequest;
-  const ASources: TRevisionSources; const AStats: TRevisionBuildStats;
-  out AError: String): Boolean;
+  const ASources, AAdditions: TRevisionSources;
+  const AStats: TRevisionBuildStats; out AError: String): Boolean;
 var
   LLines: TStringList;
   LSource: TRevisionSource;
@@ -636,6 +753,15 @@ begin
     LLines.Values['pruned_evidence'] := IntToStr(AStats.PrunedEvidence);
     LLines.Values['pruned_links'] := IntToStr(AStats.PrunedLinks);
     LLines.Values['dropped_provenance'] := IntToStr(AStats.DroppedProvenance);
+    LLines.Values['adaptive'] := IntToStr(Ord(AStats.Adaptive));
+    LLines.Values['workers_used'] := IntToStr(AStats.WorkersUsed);
+    LLines.Values['internal_stops'] := IntToStr(AStats.InternalStops);
+    LLines.Values['evidence_bytes'] := IntToStr(AStats.EvidenceBytes);
+    LLines.Values['addition_count'] := IntToStr(Length(AAdditions));
+    for LSource in AAdditions do
+    begin
+      LLines.Add('addition=' + LSource.ContributionId + '|' + LSource.ContentId);
+    end;
     for LSource in ASources do
     begin
       LLines.Add('source=' + LSource.ContributionId + '|' + LSource.ContentId);
@@ -729,22 +855,46 @@ begin
   end;
 end;
 
-function TRevisionManager.ReadDefault: String;
+function TRevisionManager.TryReadDefault(out ARevisionId: String;
+  out AError: String): Boolean;
 var
+  LPath: String;
   LLines: TStringList;
 begin
-  Result := '';
-  if not FileExists(DefaultPath) then
+  ARevisionId := '';
+  AError := '';
+  LPath := DefaultPath;
+  if DirectoryExists(LPath) then
   begin
-    Exit;
+    AError := 'Published default path is a directory';
+    Exit(False);
+  end;
+  if not FileExists(LPath) then
+  begin
+    Exit(True);
   end;
   LLines := TStringList.Create;
   try
-    LLines.LoadFromFile(DefaultPath, TEncoding.UTF8);
-    if LLines.Count > 0 then
-    begin
-      Result := LLines[0];
-      RequireArgoIdentifier(Result, 'Published revision ID');
+    try
+      LLines.LoadFromFile(LPath, TEncoding.UTF8);
+      if LLines.Count <> 1 then
+      begin
+        AError := 'Published default file must contain exactly one revision ID';
+        Exit(False);
+      end;
+      if not ValidIdentifier(LLines[0], 'Published revision ID', AError) then
+      begin
+        Exit(False);
+      end;
+      ARevisionId := LLines[0];
+      Result := True;
+    except
+      on LException: Exception do
+      begin
+        ARevisionId := '';
+        AError := LException.Message;
+        Result := False;
+      end;
     end;
   finally
     LLines.Free;
@@ -861,7 +1011,10 @@ begin
   begin
     Exit(False);
   end;
-  LDefault := ReadDefault;
+  if not TryReadDefault(LDefault, AError) then
+  begin
+    Exit(False);
+  end;
   if LDefault <> '' then
   begin
     SetLength(AIds, 1);
@@ -952,7 +1105,16 @@ begin
   begin
     try
       repeat
+        if (LSearch.Attr and faDirectory) <> 0 then
+        begin
+          AError := 'Unexpected directory matching stage pattern: ' + LSearch.Name;
+          Exit(False);
+        end;
         LRevisionId := ChangeFileExt(LSearch.Name, '');
+        if not ValidIdentifier(LRevisionId, 'Revision ID', AError) then
+        begin
+          Exit(False);
+        end;
         if not FArtifacts.RevisionExists(FRoot, LRevisionId) then
         begin
           if not RecoverPartial(LRevisionId, LRecovered, AError) then
@@ -1004,10 +1166,16 @@ function TRevisionManager.Stage(const ARequest: TStageRequest;
 var
   LLease: TObject;
   LBase: TRevisionSources;
+  LBaseInfo: TRevisionInfo;
   LAdditions: TRevisionSources;
   LSelection: TRevisionSources;
+  LExpected: TRevisionSources;
   LExisting: TRevisionInfo;
   LExistingSources: TRevisionSources;
+  LExistingAdditions: TRevisionSources;
+  LHasAdditions: Boolean;
+  LMatchesSources: Boolean;
+  LDefault: String;
   LIslands: TMuseIslands;
   LError: String;
   LCleanup: String;
@@ -1039,7 +1207,13 @@ begin
       begin
         RequireArgoIdentifier(ARequest.BaseRevisionId, 'Base revision ID');
       end;
-      if ARequest.ExpectedDefaultRevision <> ReadDefault then
+      if not TryReadDefault(LDefault, LError) then
+      begin
+        AReceipt.Status := ssInvalid;
+        AReceipt.Message := LError;
+        Exit;
+      end;
+      if ARequest.ExpectedDefaultRevision <> LDefault then
       begin
         AReceipt.Status := ssConflict;
         AReceipt.Message := 'Published default changed before staging';
@@ -1066,8 +1240,8 @@ begin
       end;
       if FileExists(StagePath(ARequest.RevisionId)) then
       begin
-        if not LoadStageMetadata(ARequest.RevisionId, LExisting, LExistingSources,
-            LError) then
+        if not LoadStageDocument(ARequest.RevisionId, LExisting, LExistingSources,
+            LExistingAdditions, LHasAdditions, LError) then
         begin
           AReceipt.Status := ssConflict;
           AReceipt.Message := LError;
@@ -1075,11 +1249,31 @@ begin
         end;
         if (LExisting.BaseRevisionId <> ARequest.BaseRevisionId) or
           (LExisting.Mode <> ARequest.Mode) or
-          (LExisting.BuilderFingerprint <> FBuilder.Fingerprint) or
-          ((ARequest.Mode = smRebuild) and
-          not SameSourceIdentities(LExistingSources, LAdditions)) or
-          ((ARequest.Mode = smIncremental) and
-          not SourcesContained(LAdditions, LExistingSources)) then
+          (LExisting.BuilderFingerprint <> FBuilder.Fingerprint) then
+        begin
+          AReceipt.Status := ssConflict;
+          AReceipt.Message := 'Revision retry changed persisted stage metadata';
+          Exit;
+        end;
+        if LHasAdditions then
+        begin
+          LMatchesSources := SameSourceIdentities(LExistingAdditions, LAdditions);
+        end
+        else if (ARequest.Mode = smRebuild) or (ARequest.BaseRevisionId = '') then
+        begin
+          LMatchesSources := SameSourceIdentities(LExistingSources, LAdditions);
+        end
+        else if LoadStageMetadata(ARequest.BaseRevisionId, LBaseInfo, LBase,
+            LError) then
+        begin
+          LMatchesSources := MergeSourceIdentities(LBase, LAdditions, LExpected) and
+            SameSourceIdentities(LExistingSources, LExpected);
+        end
+        else
+        begin
+          LMatchesSources := False;
+        end;
+        if not LMatchesSources then
         begin
           AReceipt.Status := ssConflict;
           AReceipt.Message := 'Revision retry changed persisted stage metadata';
@@ -1179,7 +1373,7 @@ begin
         AReceipt.Message := 'Stored revision validation failed: ' + LError;
         Exit;
       end;
-      if not SaveStage(ARequest, LSelection, AReceipt.Stats, LError) then
+      if not SaveStage(ARequest, LSelection, LAdditions, AReceipt.Stats, LError) then
       begin
         FArtifacts.RemoveRevision(FRoot, ARequest.RevisionId, LCleanup);
         AReceipt.Status := ssStoreFailed;
@@ -1215,7 +1409,10 @@ var
 begin
   AReceipt := Default(TPublicationReceipt);
   AReceipt.PublishedRevision := ARevisionId;
-  AReceipt.PreviousRevision := ReadDefault;
+  if TryReadDefault(LCurrent, LError) then
+  begin
+    AReceipt.PreviousRevision := LCurrent;
+  end;
   Result := False;
   if not AcquireWriter(LLease, LError) then
   begin
@@ -1227,7 +1424,12 @@ begin
     try
       RequireArgoIdentifier(ARevisionId, 'Revision ID');
       RequireArgoIdentifier(AActorId, 'Actor ID');
-      LCurrent := ReadDefault;
+      if not TryReadDefault(LCurrent, LError) then
+      begin
+        AReceipt.Status := psInvalidPublication;
+        AReceipt.Message := LError;
+        Exit;
+      end;
       AReceipt.PreviousRevision := LCurrent;
       if LCurrent <> AExpectedDefault then
       begin
@@ -1285,8 +1487,13 @@ begin
 end;
 
 function TRevisionManager.DefaultRevision: String;
+var
+  LError: String;
 begin
-  Result := ReadDefault;
+  if not TryReadDefault(Result, LError) then
+  begin
+    Result := '';
+  end;
 end;
 
 function TRevisionManager.Retain(const ARevisionId: String;
@@ -1393,14 +1600,22 @@ end;
 
 function TRevisionManager.IsRetained(const ARevisionId: String): Boolean;
 var
+  LDefault: String;
   LItems: TRetentionInfos;
   LItem: TRetentionInfo;
   LError: String;
 begin
-  Result := ReadDefault = ARevisionId;
-  if Result or not LoadRetentions(LItems, LError) then
+  if not TryReadDefault(LDefault, LError) then
   begin
-    Exit;
+    Exit(True);
+  end;
+  if LDefault = ARevisionId then
+  begin
+    Exit(True);
+  end;
+  if not LoadRetentions(LItems, LError) then
+  begin
+    Exit(True);
   end;
   for LItem in LItems do
   begin
@@ -1409,6 +1624,7 @@ begin
       Exit(True);
     end;
   end;
+  Result := False;
 end;
 
 function TRevisionManager.ListRevisions(out AItems: TRevisionInfos;
@@ -1418,26 +1634,53 @@ var
   LInfo: TRevisionInfo;
   LSwap: TRevisionInfo;
   LSources: TRevisionSources;
+  LRetentions: TRetentionInfos;
+  LRetention: TRetentionInfo;
   LIndex: Integer;
   LSort: Integer;
   LDefault: String;
 begin
   AItems := nil;
   AError := '';
-  LDefault := ReadDefault;
+  if not TryReadDefault(LDefault, AError) then
+  begin
+    Exit(False);
+  end;
+  if not LoadRetentions(LRetentions, AError) then
+  begin
+    Exit(False);
+  end;
   try
     if SysUtils.FindFirst(IncludeTrailingPathDelimiter(LifecycleRoot) + '*.stage',
         faAnyFile, LSearch) = 0 then
     begin
       try
         repeat
+          if (LSearch.Attr and faDirectory) <> 0 then
+          begin
+            AItems := nil;
+            AError := 'Unexpected directory matching stage pattern: ' + LSearch.Name;
+            Exit(False);
+          end;
           if not LoadStageMetadata(ChangeFileExt(LSearch.Name, ''), LInfo,
               LSources, AError) then
           begin
+            AItems := nil;
             Exit(False);
           end;
           LInfo.IsDefault := LInfo.RevisionId = LDefault;
-          LInfo.Retained := IsRetained(LInfo.RevisionId);
+          LInfo.Retained := LInfo.IsDefault;
+          if not LInfo.Retained then
+          begin
+            for LRetention in LRetentions do
+            begin
+              if LRetention.RevisionId = LInfo.RevisionId then
+              begin
+                LInfo.Retained := True;
+                Break;
+              end;
+            end;
+          end;
           LIndex := Length(AItems);
           SetLength(AItems, LIndex + 1);
           AItems[LIndex] := LInfo;
@@ -1491,26 +1734,54 @@ begin
   LLines := TStringList.Create;
   LParts := TStringList.Create;
   try
-    LLines.LoadFromFile(AuditPath, TEncoding.UTF8);
-    LParts.StrictDelimiter := True;
-    LParts.Delimiter := '|';
-    SetLength(AItems, LLines.Count);
-    for LIndex := 0 to LLines.Count - 1 do
-    begin
-      LParts.DelimitedText := LLines[LIndex];
-      if LParts.Count <> 6 then
+    try
+      LLines.LoadFromFile(AuditPath, TEncoding.UTF8);
+      LParts.StrictDelimiter := True;
+      LParts.Delimiter := '|';
+      SetLength(AItems, LLines.Count);
+      for LIndex := 0 to LLines.Count - 1 do
       begin
-        AError := 'Invalid lifecycle audit row';
-        Exit(False);
+        LParts.DelimitedText := LLines[LIndex];
+        if LParts.Count <> 6 then
+        begin
+          AItems := nil;
+          AError := 'Invalid lifecycle audit row';
+          Exit(False);
+        end;
+        AItems[LIndex].UnixTime := ParseInt64(LParts[0], 'audit timestamp');
+        if (LParts[1] = '') or (LParts[2] = '') or (LParts[5] = '') then
+        begin
+          AItems := nil;
+          AError := 'Invalid lifecycle audit field';
+          Exit(False);
+        end;
+        if (LParts[3] <> '') and
+          not ValidIdentifier(LParts[3], 'Audit source revision', AError) then
+        begin
+          AItems := nil;
+          Exit(False);
+        end;
+        if (LParts[4] <> '') and
+          not ValidIdentifier(LParts[4], 'Audit target revision', AError) then
+        begin
+          AItems := nil;
+          Exit(False);
+        end;
+        AItems[LIndex].ActorId := LParts[1];
+        AItems[LIndex].Operation := LParts[2];
+        AItems[LIndex].SourceRevision := LParts[3];
+        AItems[LIndex].TargetRevision := LParts[4];
+        AItems[LIndex].Outcome := LParts[5];
       end;
-      AItems[LIndex].UnixTime := ParseInt64(LParts[0], 'audit timestamp');
-      AItems[LIndex].ActorId := LParts[1];
-      AItems[LIndex].Operation := LParts[2];
-      AItems[LIndex].SourceRevision := LParts[3];
-      AItems[LIndex].TargetRevision := LParts[4];
-      AItems[LIndex].Outcome := LParts[5];
+      Result := True;
+    except
+      on LException: Exception do
+      begin
+        AItems := nil;
+        AError := LException.Message;
+        Result := False;
+      end;
     end;
-    Result := True;
   finally
     LParts.Free;
     LLines.Free;
@@ -1585,64 +1856,72 @@ begin
     Exit;
   end;
   try
-    if not RecoverAllOrphans(AReceipt.RecoveredOrphans, AError) then
-    begin
-      AError := 'Orphan recovery failed: ' + AError;
-      Exit;
-    end;
-    if not RetainedRevisionIds(LRetained, AError) then
-    begin
-      AError := 'Retention snapshot failed: ' + AError;
-      Exit;
-    end;
-    if not ListRevisions(LItems, AError) then
-    begin
-      AError := 'Revision snapshot failed: ' + AError;
-      Exit;
-    end;
-    for LIndex := High(LItems) downto 0 do
-    begin
-      if LItems[LIndex].Retained then
+    try
+      if not RecoverAllOrphans(AReceipt.RecoveredOrphans, AError) then
       begin
-        Continue;
+        AError := 'Orphan recovery failed: ' + AError;
+        Exit;
       end;
-      if not FArtifacts.RemoveRevision(FRoot, LItems[LIndex].RevisionId,
-          AError) then
+      if not RetainedRevisionIds(LRetained, AError) then
       begin
-        if Pos('pinned', LowerCase(AError)) > 0 then
+        AError := 'Retention snapshot failed: ' + AError;
+        Exit;
+      end;
+      if not ListRevisions(LItems, AError) then
+      begin
+        AError := 'Revision snapshot failed: ' + AError;
+        Exit;
+      end;
+      for LIndex := High(LItems) downto 0 do
+      begin
+        if LItems[LIndex].Retained then
         begin
-          AError := '';
           Continue;
         end;
-        AError := 'Revision removal failed for ' +
-          LItems[LIndex].RevisionId + ': ' + AError;
-        Exit;
+        if not FArtifacts.RemoveRevision(FRoot, LItems[LIndex].RevisionId,
+            AError) then
+        begin
+          if Pos('pinned', LowerCase(AError)) > 0 then
+          begin
+            AError := '';
+            Continue;
+          end;
+          AError := 'Revision removal failed for ' +
+            LItems[LIndex].RevisionId + ': ' + AError;
+          Exit;
+        end;
+        if not SysUtils.DeleteFile(StagePath(LItems[LIndex].RevisionId)) then
+        begin
+          AError := 'Cannot remove revision stage metadata';
+          Exit;
+        end;
+        Inc(AReceipt.RemovedRevisions);
       end;
-      if not SysUtils.DeleteFile(StagePath(LItems[LIndex].RevisionId)) then
+      if not ListRevisions(LItems, AError) then
       begin
-        AError := 'Cannot remove revision stage metadata';
+        AError := 'Post-collection revision snapshot failed: ' + AError;
         Exit;
       end;
-      Inc(AReceipt.RemovedRevisions);
+      if not FArtifacts.CollectUnreferenced(FRoot, LRetained,
+          AReceipt.RemovedArtifacts, AError) then
+      begin
+        AError := 'Artifact collection failed: ' + AError;
+        Exit;
+      end;
+      if not CollectSources(LItems, AReceipt.RemovedSources, AError) then
+      begin
+        AError := 'Source collection failed: ' + AError;
+        Exit;
+      end;
+      AppendAudit(AActorId, 'collect', '', '', 'collected');
+      Result := True;
+    except
+      on LException: Exception do
+      begin
+        AError := LException.Message;
+        Result := False;
+      end;
     end;
-    if not ListRevisions(LItems, AError) then
-    begin
-      AError := 'Post-collection revision snapshot failed: ' + AError;
-      Exit;
-    end;
-    if not FArtifacts.CollectUnreferenced(FRoot, LRetained,
-        AReceipt.RemovedArtifacts, AError) then
-    begin
-      AError := 'Artifact collection failed: ' + AError;
-      Exit;
-    end;
-    if not CollectSources(LItems, AReceipt.RemovedSources, AError) then
-    begin
-      AError := 'Source collection failed: ' + AError;
-      Exit;
-    end;
-    AppendAudit(AActorId, 'collect', '', '', 'collected');
-    Result := True;
   finally
     LLease.Free;
   end;

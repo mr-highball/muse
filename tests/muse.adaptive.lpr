@@ -403,8 +403,172 @@ begin
   Check(LFailed, 'Adaptive results were accepted by exact merge');
 end;
 
+procedure CheckBoundaryDeterminism;
+const
+  CA: array[0..11] of Integer = (1, 3, 1, 4, 1, 6, 1, 2, 3, 1, 2, 4);
+  CB: array[0..11] of Integer = (6, 4, 4, 3, 3, 2, 2, 1, 1, 1, 1, 1);
+var
+  LText: RawByteString;
+  LSource: TLearningSource;
+  LLimits: TLearningLimits;
+  LOne: TLearningResult;
+  LTwo: TLearningResult;
+  LLinkA: TLinkEvidence;
+  LLinkB: TLinkEvidence;
+  I: Integer;
+  J: Integer;
+begin
+  { Equal-collision multiset in different successor orders (c = 1/9). }
+  LText := '';
+  for I := 0 to High(CA) do
+  begin
+    for J := 1 to CA[I] do
+    begin
+      LText := LText + 'A' + AnsiChar(Ord('c') + I) + 'Z';
+    end;
+  end;
+  for I := 0 to High(CB) do
+  begin
+    for J := 1 to CB[I] do
+    begin
+      LText := LText + 'B' + AnsiChar(Ord('c') + I) + 'Z';
+    end;
+  end;
+  LText := LText + 'AB' + 'BA' + StringOfChar('Z', 2500);
+  LLimits := DefaultLearningLimits;
+  LLimits.MaxSpan := 4;
+  LLimits.MaxDistance := 2;
+  LLimits.MaxEvidence := 16;
+  LLimits.MaxLinks := 16;
+  LLimits.MaxProvenance := 0;
+  LSource := Default(TLearningSource);
+  LSource.ContentId := 'boundary-equal';
+  LSource.Selected := True;
+  LSource.Stream := TStringStream.Create(LText);
+  try
+    LLimits.Workers := 1;
+    LOne := LearnIslands([LSource], LLimits);
+    LSource.Stream.Position := 0;
+    LLimits.Workers := 2;
+    LTwo := LearnIslands([LSource], LLimits);
+    Check(LOne.Adaptive and (LOne.InternalStops = 14),
+      'Fixed-point boundary estimator diverged on equal-collision multiset');
+    CheckEqual(LOne, LTwo);
+  finally
+    LSource.Stream.Free;
+  end;
+
+  { Identity fixture checking symmetric Z->A and Z->B stop counts. }
+  LText := StringOfChar('Z', 2500) + 'ABCZBACZ';
+  for I := 0 to 11 do
+  begin
+    for J := 1 + Ord(I = 0) to CA[I] do
+    begin
+      LText := LText + 'A' + AnsiChar(Ord('C') + I) + 'Z';
+    end;
+    for J := 1 + Ord(I = 0) to CB[I] do
+    begin
+      LText := LText + 'B' + AnsiChar(Ord('C') + I) + 'Z';
+    end;
+  end;
+  LLimits.MaxEvidence := 32;
+  LLimits.MaxLinks := 128;
+  LLimits.Workers := 1;
+  LSource.ContentId := 'boundary-identity';
+  LSource.Stream := TStringStream.Create(LText);
+  try
+    LOne := LearnIslands([LSource], LLimits);
+    Check(LOne.Adaptive and (LOne.InternalStops = 12),
+      'Fixed-point boundary estimator changed identity stop total');
+    Check(FindLinkEvidence(LOne, 'Z', '', 'A', LLinkA) and
+      FindLinkEvidence(LOne, 'Z', '', 'B', LLinkB) and
+      (LLinkA.Support = 29) and (LLinkA.Stops = 5) and
+      (LLinkB.Support = 29) and (LLinkB.Stops = 6),
+      'Fixed-point boundary estimator changed Z->A / Z->B stop counts');
+  finally
+    LSource.Stream.Free;
+  end;
+end;
+
+procedure CheckSeamWorkerParity;
+const
+  CBlockSeam = 1048576;
+var
+  LFirst: RawByteString;
+  LSecond: RawByteString;
+  LThird: RawByteString;
+  LLimits: TLearningLimits;
+  LSources: array[0..2] of TLearningSource;
+  LOne: TLearningResult;
+  LTwo: TLearningResult;
+  LFour: TLearningResult;
+  LLink: TLinkEvidence;
+  LEvidence: TSpanEvidence;
+
+  function RunWorkers(const AWorkers: Integer): TLearningResult;
+  var
+    LIndex: Integer;
+  begin
+    LLimits.Workers := AWorkers;
+    LSources[0].ContentId := 'seam-0';
+    LSources[0].Selected := True;
+    LSources[0].Stream := TStringStream.Create(LFirst);
+    LSources[1].ContentId := 'seam-1';
+    LSources[1].Selected := True;
+    LSources[1].Stream := TStringStream.Create(LSecond);
+    LSources[2].ContentId := 'seam-excluded';
+    LSources[2].Selected := False;
+    LSources[2].Stream := TStringStream.Create(LThird);
+    try
+      Result := LearnIslands(LSources, LLimits);
+    finally
+      for LIndex := 0 to High(LSources) do
+      begin
+        LSources[LIndex].Stream.Free;
+        LSources[LIndex].Stream := nil;
+      end;
+    end;
+  end;
+
+begin
+  { Source 0 ends 1 byte before the 1 MiB worker block boundary; source 1
+    starts with 'U' and places a 16-byte span directly across the 1 MiB seam. }
+  LFirst := StringOfChar('A', CBlockSeam - 2) + 'Q';
+  LSecond := 'U' + StringOfChar('R', CBlockSeam - 8) +
+    '0123456789abcdef' + 'RRRRRRRR';
+  LThird := StringOfChar('Z', 4096);
+  LLimits := DefaultLearningLimits;
+  LLimits.MaxSpan := 16;
+  LLimits.MaxDistance := 2;
+  LLimits.MaxEvidence := 128;
+  LLimits.MaxLinks := 128;
+  LLimits.MaxProvenance := 4;
+  LOne := RunWorkers(1);
+  LTwo := RunWorkers(2);
+  LFour := RunWorkers(4);
+  Check(LOne.Adaptive and (LOne.WorkersUsed = 1) and
+    (LTwo.WorkersUsed = 2) and (LFour.WorkersUsed = 3),
+    'Unexpected worker count across 1 MiB seam blocks');
+  CheckEqual(LOne, LTwo);
+  CheckEqual(LOne, LFour);
+  Check(not FindLinkEvidence(LOne, 'Q', '', 'U', LLink),
+    'Cross-source seam leaked Q->U link');
+  for LEvidence in LOne.Evidence do
+  begin
+    Check(Pos('QU', LEvidence.Span) = 0, 'Cross-source seam leaked QU span');
+  end;
+  Check(FindLinkEvidence(LOne, 'A', '', 'A', LLink) and
+    (LLink.Support = CBlockSeam - 3),
+    '1 MiB seam miscounted A->A continuations');
+  Check(FindLinkEvidence(LOne, 'A', '', 'Q', LLink) and
+    (LLink.Support = 1) and (LLink.Stops = 1),
+    '1 MiB seam miscounted A->Q source end');
+end;
+
 begin
   CheckEndBudget;
   CheckAdaptive;
+  CheckBoundaryDeterminism;
+  CheckSeamWorkerParity;
   WriteLn('PASS Muse adaptive corpus');
 end.

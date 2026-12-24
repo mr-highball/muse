@@ -16,7 +16,7 @@ uses
   muse.model;
 
 const
-  LearningVersion = 'muse.learn.v5.1';
+  LearningVersion = 'muse.learn.v5.2';
   DefaultMaximumSpan = 16;
   DefaultMaximumDistance = 16;
   DefaultMaximumEvidence = 65536;

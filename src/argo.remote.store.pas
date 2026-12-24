@@ -211,7 +211,7 @@ begin
       AError := LException.Message;
       FLastError := AError;
       FLastRemoteStatus := arsProtocolError;
-      Exit(rsDamaged);
+      Exit(rsIncompatible);
     end;
   end;
   Inc(FMetrics.Attempts, LRemote.Metrics.Attempts);

@@ -19,12 +19,17 @@ uses
 
 type
   TArgoFilePeerSource = class(TInterfacedObject, IArgoPeerSource,
-    IArgoPeerReloadable, IArgoPeerRevisionPins)
+    IArgoPeerReloadable, IArgoPeerReloadStatus, IArgoPeerRevisionPins,
+    IArgoPeerIdempotentPins)
   private
     FRoot: String;
     FAllowlistPath: String;
     FEntries: TStringList;
-    FLock: TRTLCriticalSection;
+    { Lock hierarchy: FControlLock -> storage.lease -> FEntriesLock.
+      FEntriesLock is held only for in-memory pointer lookups/swaps so
+      artifact reads never block behind storage lease waits. }
+    FControlLock: TRTLCriticalSection;
+    FEntriesLock: TRTLCriticalSection;
     function EntryKey(const ARevisionID, AObjectID, AKind: String): String;
     function ResolvePath(const ARelativePath: String): String;
     function LoadEntries(out AEntries: TStringList; out AError: String): Boolean;
@@ -36,7 +41,11 @@ type
     function ReadAuthorizedObject(const ARevisionID, AObjectID,
       AKind: String; out ABytes: TBytes; out ADigest, AError: String): Boolean;
     function Reload(out AError: String): Boolean;
+    function ReloadWithStatus(out AError: String): TArgoReloadStatus;
     function AcquireRevisionPin(const ARevisionID: String;
+      out APinToken, AError: String): TReadStatus;
+    function AcquireRevisionPinForOperation(const ARevisionID,
+      AOwnerDigest, AOperationID: String;
       out APinToken, AError: String): TReadStatus;
     function ReleaseRevisionPin(const APinToken: String;
       out AError: String): Boolean;
@@ -115,7 +124,8 @@ begin
   begin
     raise EArgumentException.Create('Argo peer root does not exist');
   end;
-  InitCriticalSection(FLock);
+  InitCriticalSection(FControlLock);
+  InitCriticalSection(FEntriesLock);
   try
     FEntries := TStringList.Create;
     FEntries.NameValueSeparator := '=';
@@ -167,7 +177,8 @@ begin
   except
     FEntries.Free;
     FEntries := nil;
-    DoneCriticalSection(FLock);
+    DoneCriticalSection(FEntriesLock);
+    DoneCriticalSection(FControlLock);
     raise;
   end;
 end;
@@ -175,7 +186,8 @@ end;
 destructor TArgoFilePeerSource.Destroy;
 begin
   FEntries.Free;
-  DoneCriticalSection(FLock);
+  DoneCriticalSection(FEntriesLock);
+  DoneCriticalSection(FControlLock);
   inherited Destroy;
 end;
 
@@ -198,7 +210,7 @@ begin
     AError := 'not_found';
     Exit(False);
   end;
-  EnterCriticalSection(FLock);
+  EnterCriticalSection(FEntriesLock);
   try
     LIndex := FEntries.IndexOfName(EntryKey(ARevisionID, AObjectID, AKind));
     if LIndex >= 0 then
@@ -206,7 +218,7 @@ begin
       LPath := FEntries.ValueFromIndex[LIndex];
     end;
   finally
-    LeaveCriticalSection(FLock);
+    LeaveCriticalSection(FEntriesLock);
   end;
   if LIndex < 0 then
   begin
@@ -310,6 +322,12 @@ begin
 end;
 
 function TArgoFilePeerSource.Reload(out AError: String): Boolean;
+begin
+  Result := ReloadWithStatus(AError) = arlsReloaded;
+end;
+
+function TArgoFilePeerSource.ReloadWithStatus(
+  out AError: String): TArgoReloadStatus;
 var
   LIndex: Integer;
   LNewEntries: TStringList;
@@ -317,18 +335,18 @@ var
   LPinned: TArgoRevisionIDs;
   LPinGuard: IArgoPinGuard;
 begin
-  Result := LoadEntries(LNewEntries, AError);
-  if not Result then
+  if not LoadEntries(LNewEntries, AError) then
   begin
-    Exit;
+    Exit(arlsInvalidAllowlist);
   end;
-  EnterCriticalSection(FLock);
+  LOldEntries := nil;
+  EnterCriticalSection(FControlLock);
   try
     if not TArgoWriter.AcquirePinnedRevisionGuard(FRoot, LPinned,
         LPinGuard, AError) then
     begin
       LNewEntries.Free;
-      Exit(False);
+      Exit(arlsUnavailable);
     end;
     for LIndex := 0 to High(LPinned) do
     begin
@@ -336,13 +354,20 @@ begin
       begin
         AError := 'Reload would remove pinned revision ' + LPinned[LIndex];
         LNewEntries.Free;
-        Exit(False);
+        Exit(arlsPinnedConflict);
       end;
     end;
-    LOldEntries := FEntries;
-    FEntries := LNewEntries;
+    EnterCriticalSection(FEntriesLock);
+    try
+      LOldEntries := FEntries;
+      FEntries := LNewEntries;
+    finally
+      LeaveCriticalSection(FEntriesLock);
+    end;
+    LPinGuard := nil;
+    Result := arlsReloaded;
   finally
-    LeaveCriticalSection(FLock);
+    LeaveCriticalSection(FControlLock);
   end;
   LOldEntries.Free;
 end;
@@ -350,18 +375,34 @@ end;
 function TArgoFilePeerSource.AcquireRevisionPin(const ARevisionID: String;
   out APinToken, AError: String): TReadStatus;
 begin
-  EnterCriticalSection(FLock);
+  Result := AcquireRevisionPinForOperation(ARevisionID, '', '',
+    APinToken, AError);
+end;
+
+function TArgoFilePeerSource.AcquireRevisionPinForOperation(
+  const ARevisionID, AOwnerDigest, AOperationID: String;
+  out APinToken, AError: String): TReadStatus;
+var
+  LAllowed: Boolean;
+begin
+  EnterCriticalSection(FControlLock);
   try
-    if not ContainsRevision(FEntries, ARevisionID) then
+    EnterCriticalSection(FEntriesLock);
+    try
+      LAllowed := ContainsRevision(FEntries, ARevisionID);
+    finally
+      LeaveCriticalSection(FEntriesLock);
+    end;
+    if not LAllowed then
     begin
       APinToken := '';
       AError := 'Revision is not present in the peer allowlist';
       Exit(rsMissing);
     end;
     Result := TArgoWriter.AcquireRevisionPin(FRoot, ARevisionID,
-      APinToken, AError);
+      AOwnerDigest, AOperationID, APinToken, AError);
   finally
-    LeaveCriticalSection(FLock);
+    LeaveCriticalSection(FControlLock);
   end;
 end;
 

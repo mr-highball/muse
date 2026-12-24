@@ -84,7 +84,7 @@ begin
   {$IFDEF MSWINDOWS}
   if Copy(APath, 1, 4) = '\\?\' then
   begin
-    Exit(APath);
+    Exit(StringReplace(APath, '/', '\', [rfReplaceAll]));
   end;
   LAbsolute := ExpandFileName(APath);
   if Copy(LAbsolute, 1, 2) = '\\' then
@@ -116,7 +116,7 @@ begin
   LWidePath := UnicodeString(NativePath(APath));
   if AMode = lmShared then
   begin
-    LShareMode := FILE_SHARE_READ or FILE_SHARE_WRITE or FILE_SHARE_DELETE;
+    LShareMode := FILE_SHARE_READ or FILE_SHARE_WRITE;
   end
   else
   begin

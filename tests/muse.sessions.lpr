@@ -53,9 +53,10 @@ type
     FModelId: String;
     FRevision: String;
     FIslands: TMuseIslands;
+    FUnavailableId: Cardinal;
   public
     constructor Create(const AModelId, ARevision: String;
-      const AIslands: TMuseIslands);
+      const AIslands: TMuseIslands; const AUnavailableId: Cardinal = 0);
     function ModelId: String; override;
     function Revision: String; override;
     function MaxSpan: Integer; override;
@@ -66,12 +67,13 @@ type
   end;
 
 constructor TIslandReader.Create(const AModelId, ARevision: String;
-  const AIslands: TMuseIslands);
+  const AIslands: TMuseIslands; const AUnavailableId: Cardinal);
 begin
   inherited Create;
   FModelId := AModelId;
   FRevision := ARevision;
   FIslands := Copy(AIslands);
+  FUnavailableId := AUnavailableId;
 end;
 
 function TIslandReader.ModelId: String;
@@ -116,6 +118,10 @@ var
   LIsland: TMuseIsland;
 begin
   AIsland := Default(TMuseIsland);
+  if (FUnavailableId <> 0) and (AId = FUnavailableId) then
+  begin
+    Exit(rsUnavailable);
+  end;
   for LIsland in FIslands do
   begin
     if LIsland.Id = AId then
@@ -344,15 +350,25 @@ procedure CheckGraphContinuation;
 var
   LBaseline: TReplyGraph;
   LCross: TContextSnapshot;
+  LDecoded: TContextSnapshot;
   LDiagnostic: TContextDiagnostic;
+  LError: String;
   LExamples: TMuseSpans;
+  LFailed: TContextSnapshot;
   LFresh: TReplyGraph;
+  LFromId: Cardinal;
+  LFullOptions: TGenerationOptions;
   LIndex: Integer;
+  LModel: TMuseIslands;
   LOptions: TGenerationOptions;
   LParent: TContextSnapshot;
   LReaderV1: TIslandReader;
   LReaderV2: TIslandReader;
+  LRebound: TContextSnapshot;
+  LRejected: Boolean;
   LReply: TContextSnapshot;
+  LStore: TContextStore;
+  LToId: Cardinal;
 begin
   LExamples := ['aZt', 'aZq', 'tY', 'tY', 'tY', 'tY', 'tY', 'ttX'];
   LReaderV1 := TIslandReader.Create('organic', 'v1', Train(LExamples, 1, 4));
@@ -372,6 +388,155 @@ begin
       'Prompt-matched open choice hallucinated into prior history');
   finally
     LReaderV1.Free;
+  end;
+
+  { Two-way open domain ['t','q'] with prompt 't' must remain ambiguous and
+    must never hallucinate 'q' into history even when 'q' strongly conditions
+    't' -> 'X'. }
+  LExamples := ['aZt', 'aZq', 'q1tX', 'tY', 'tY', 'tY'];
+  LReaderV1 := TIslandReader.Create('ambig', 'v1', Train(LExamples, 1, 4));
+  try
+    LOptions := DefaultGenerationOptions;
+    LOptions.MaxBytes := 1;
+    LFullOptions := DefaultGenerationOptions;
+    Check(StartContext(LReaderV1, 'a', LOptions, LParent, LDiagnostic) and
+      (LParent.Graph.Output = 'Z') and (LParent.Graph.Unresolved = 1) and
+      (Length(LParent.Graph.Nodes) = 2) and
+      (Length(LParent.Graph.Nodes[1].Domain) = 2),
+      'Two-way open-domain fixture did not retain both choices');
+    LBaseline := Generate(LReaderV1, 't', ['a', 'Z'], LFullOptions);
+    Check(ContinueContext(LReaderV1, 't', LFullOptions, LParent, LReply,
+      LDiagnostic), 'Two-way open-domain continuation failed');
+    Check((LReply.Graph.Output = LBaseline.Output) and
+      (LReply.Graph.Output <> 'X') and
+      (LReply.Graph.Nodes[0].Given <> 'q'),
+      'Ambiguous open domain hallucinated sibling choice into history');
+  finally
+    LReaderV1.Free;
+  end;
+
+  { Organic partial replies with Open=True and Domain=nil (from MaxBacktracks=0
+    and from a masked dead end) must persist and round-trip cleanly without
+    raising unhandled EReadError. }
+  LStore := TContextStore.Create;
+  try
+    LReaderV1 := TIslandReader.Create('partial-bt', 'v1',
+      Train(['AB12', 'AC34'], 1, 4));
+    try
+      LOptions := DefaultGenerationOptions;
+      LOptions.MaxBacktracks := 0;
+      Check(StartContext(LReaderV1, 'A', LOptions, LParent, LDiagnostic) and
+        (LDiagnostic.Status = csReady) and
+        (LParent.Graph.Reason = grBudget) and
+        (LParent.Graph.Unresolved = 1) and
+        LParent.Graph.Nodes[High(LParent.Graph.Nodes)].Open and
+        (Length(LParent.Graph.Nodes[High(LParent.Graph.Nodes)].Domain) = 0) and
+        (LParent.Graph.Nodes[High(LParent.Graph.Nodes)].Value = ''),
+        'MaxBacktracks=0 organic partial reply did not persist cleanly');
+      CheckSnapshotRoundTrip(LParent);
+      Check(LStore.Add(LParent) = LParent.Reference,
+        'MaxBacktracks=0 partial snapshot failed to store');
+    finally
+      LReaderV1.Free;
+    end;
+
+    LModel := Train(['AXQ'], 1, 4);
+    LReaderV1 := TIslandReader.Create('partial-mask', 'v1', LModel);
+    try
+      Check((LReaderV1.FindSpan('X', LFromId) = rsReady) and
+        (LReaderV1.FindSpan('Q', LToId) = rsReady),
+        'Masked dead-end fixture spans missing');
+      LOptions := DefaultGenerationOptions;
+      LOptions.Mask.FromId := LFromId;
+      LOptions.Mask.ToId := LToId;
+      Check(StartContext(LReaderV1, 'A', LOptions, LParent, LDiagnostic) and
+        (LDiagnostic.Status = csReady) and
+        (LParent.Graph.Output = 'X') and
+        (LParent.Graph.Reason = grNoEvidence) and
+        (LParent.Graph.Unresolved = 1) and
+        (Length(LParent.Graph.Nodes) = 2) and
+        LParent.Graph.Nodes[1].Open and
+        (Length(LParent.Graph.Nodes[1].Domain) = 0),
+        'Masked dead-end organic partial reply did not persist cleanly');
+      CheckSnapshotRoundTrip(LParent);
+      Check(ContinueContext(LReaderV1, 'A', DefaultGenerationOptions, LParent,
+        LReply, LDiagnostic) and (LReply.Graph.Output = 'XQ'),
+        'Continuation after Domain=nil open partial reply failed');
+    finally
+      LReaderV1.Free;
+    end;
+
+    { Legitimate root empty completion keeps Length(Nodes)=1, whereas forged
+      Nodes=nil with Output='' and NeutralRebind=False must be rejected. }
+    LReaderV1 := TIslandReader.Create('empty-root', 'v1', Train(['Z'], 1, 0));
+    try
+      LOptions := DefaultGenerationOptions;
+      Check(StartContext(LReaderV1, 'Z', LOptions, LParent, LDiagnostic) and
+        (LDiagnostic.Status = csReady) and
+        (LParent.Graph.Output = '') and
+        (LParent.Graph.Reason = grComplete) and
+        (Length(LParent.Graph.Nodes) = 1) and
+        not LParent.NeutralRebind,
+        'Root empty completion did not retain its root assignment node');
+      CheckSnapshotRoundTrip(LParent);
+      LFailed := CopyContextSnapshot(LParent);
+      LFailed.Graph.Nodes := nil;
+      LFailed.Graph.Output := '';
+      LFailed.Graph.Reason := grComplete;
+      LFailed.Graph.Unresolved := 0;
+      LFailed.NeutralRebind := False;
+      LFailed.Frames[High(LFailed.Frames)].Bytes := '';
+      LFailed.Frames[High(LFailed.Frames)].Reason := grComplete;
+      LFailed.Reference := ContextReference(LFailed);
+      Check(not DecodeContextSnapshot(EncodeContextSnapshot(LFailed),
+        LDecoded, LError),
+        'Forged node-free empty non-neutral graph was accepted by decode');
+      LRejected := False;
+      try
+        LStore.Add(LFailed);
+      except
+        on EReadError do
+        begin
+          LRejected := True;
+        end;
+      end;
+      Check(LRejected,
+        'Forged node-free empty non-neutral graph was accepted by store');
+    finally
+      LReaderV1.Free;
+    end;
+
+    { Same-revision rebind keeps Rebound=False, and a mid-turn unavailable
+      partial reply fails rebind with csUnavailable rather than becoming a
+      neutral rebind. }
+    LModel := Train(['ABQ'], 1, 4);
+    LReaderV1 := TIslandReader.Create('rebind-edge', 'v1', LModel);
+    try
+      Check(LReaderV1.FindSpan('Q', LToId) = rsReady,
+        'Rebind edge fixture span missing');
+      LReaderV2 := TIslandReader.Create('rebind-edge', 'v2', LModel, LToId);
+      try
+        LOptions := DefaultGenerationOptions;
+        Check(StartContext(LReaderV1, 'A', LOptions, LParent, LDiagnostic) and
+          (LParent.Graph.Output = 'BQ'),
+          'Rebind edge fixture parent failed');
+        Check(RebindContext(LReaderV1, LOptions, LParent, LRebound,
+          LDiagnostic) and (LDiagnostic.Status = csReady) and
+          not LDiagnostic.Rebound and not LDiagnostic.NeutralRebind and
+          (LRebound.Revision = 'v1'),
+          'Same-revision rebind falsely flagged a model change');
+        Check(not RebindContext(LReaderV2, LOptions, LParent, LFailed,
+          LDiagnostic) and (LDiagnostic.Status = csUnavailable) and
+          not LDiagnostic.NeutralRebind and (Length(LFailed.Frames) = 0),
+          'Mid-turn unavailable partial reply masqueraded as neutral rebind');
+      finally
+        LReaderV2.Free;
+      end;
+    finally
+      LReaderV1.Free;
+    end;
+  finally
+    LStore.Free;
   end;
 
   SetLength(LExamples, 110);

@@ -21,6 +21,9 @@ uses
 type
   TArgoPeerFault = (apfNone, apfBadRequest, apfTruncated, apfCorruptBody);
 
+  TArgoReloadStatus = (arlsReloaded, arlsPinnedConflict,
+    arlsInvalidAllowlist, arlsUnavailable);
+
   IArgoPeerSource = interface
     ['{E1757D49-D9D1-4AE4-8D88-E3F181D451F9}']
     function ReadAuthorizedObject(const ARevisionID, AObjectID,
@@ -32,12 +35,24 @@ type
     function Reload(out AError: String): Boolean;
   end;
 
+  IArgoPeerReloadStatus = interface
+    ['{C3E7A1D4-5B21-4F8C-9E3A-1A7D8C5B4E20}']
+    function ReloadWithStatus(out AError: String): TArgoReloadStatus;
+  end;
+
   IArgoPeerRevisionPins = interface
     ['{8596B3C8-1F62-4E49-8D4B-F0D5307D719F}']
     function AcquireRevisionPin(const ARevisionID: String;
       out APinToken, AError: String): TReadStatus;
     function ReleaseRevisionPin(const APinToken: String;
       out AError: String): Boolean;
+  end;
+
+  IArgoPeerIdempotentPins = interface
+    ['{B9F1B2C3-9E44-4A72-A6B0-6D2C9F8A41E3}']
+    function AcquireRevisionPinForOperation(const ARevisionID,
+      AOwnerDigest, AOperationID: String;
+      out APinToken, AError: String): TReadStatus;
   end;
 
   TArgoPeerHandler = class
@@ -192,7 +207,7 @@ begin
     LName := ARequest.CustomHeaders.Names[LIndex];
     if not (SameText(LName, ArgoHeaderProtocol) or SameText(LName, ArgoHeaderRevision)
       or SameText(LName, ArgoHeaderObject) or SameText(LName, ArgoHeaderKind)
-      or SameText(LName, ArgoHeaderPin)) then
+      or SameText(LName, ArgoHeaderPin) or SameText(LName, ArgoHeaderOperation)) then
     begin
       LExtra := True;
     end;
@@ -390,8 +405,25 @@ end;
 procedure TArgoPeerHandler.HandleReload(const AResponse: TFPHTTPConnectionResponse);
 var
   LError: String;
+  LReloadStatus: IArgoPeerReloadStatus;
   LReloadable: IArgoPeerReloadable;
+  LStatus: TArgoReloadStatus;
 begin
+  if Supports(FSource, IArgoPeerReloadStatus, LReloadStatus) then
+  begin
+    LStatus := LReloadStatus.ReloadWithStatus(LError);
+    case LStatus of
+      arlsReloaded:
+        AResponse.Code := 204;
+      arlsPinnedConflict:
+        SetError(AResponse, 409, LError);
+      arlsInvalidAllowlist:
+        SetError(AResponse, 422, LError);
+    else
+      SetError(AResponse, 503, LError);
+    end;
+    Exit;
+  end;
   if not Supports(FSource, IArgoPeerReloadable, LReloadable) then
   begin
     SetError(AResponse, 501, 'peer source does not support reload');
@@ -410,6 +442,8 @@ procedure TArgoPeerHandler.HandleAcquirePin(
   const AResponse: TFPHTTPConnectionResponse);
 var
   LError: String;
+  LIdempotent: IArgoPeerIdempotentPins;
+  LOperation: String;
   LPins: IArgoPeerRevisionPins;
   LRevision: String;
   LStatus: TReadStatus;
@@ -426,12 +460,35 @@ begin
     SetError(AResponse, 400, 'invalid revision identity');
     Exit;
   end;
-  LStatus := LPins.AcquireRevisionPin(LRevision, LToken, LError);
+  LOperation := ARequest.GetCustomHeader(ArgoHeaderOperation);
+  if LOperation <> '' then
+  begin
+    if not IsArgoIdentifier(LOperation) then
+    begin
+      SetError(AResponse, 400, 'invalid operation identity');
+      Exit;
+    end;
+    if not Supports(FSource, IArgoPeerIdempotentPins, LIdempotent) then
+    begin
+      SetError(AResponse, 501, 'peer source does not support idempotent pins');
+      Exit;
+    end;
+    LStatus := LIdempotent.AcquireRevisionPinForOperation(LRevision,
+      FBearerDigest, LOperation, LToken, LError);
+  end
+  else
+  begin
+    LStatus := LPins.AcquireRevisionPin(LRevision, LToken, LError);
+  end;
   case LStatus of
     rsReady:
       begin
         AResponse.Code := 201;
         AResponse.SetCustomHeader(ArgoHeaderPin, LToken);
+        if LOperation <> '' then
+        begin
+          AResponse.SetCustomHeader(ArgoHeaderOperation, LOperation);
+        end;
         AResponse.ContentType := 'text/plain; charset=utf-8';
         AResponse.Content := 'pinned';
       end;

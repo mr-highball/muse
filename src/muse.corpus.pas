@@ -33,6 +33,7 @@ implementation
 uses
   SysUtils,
   Math,
+  muse.lifecycle.lock,
   {$IFDEF MSWINDOWS}
   Windows;
   {$ELSE}
@@ -159,7 +160,8 @@ begin
   begin
     raise EInOutError.Create('Cannot allocate corpus scratch name');
   end;
-  LName := IncludeTrailingPathDelimiter(GetTempDir(False)) + 'muse-' + GUIDToString(LId);
+  LName := NativePath(IncludeTrailingPathDelimiter(GetTempDir(False)) +
+    'muse-' + GUIDToString(LId));
   {$IFDEF MSWINDOWS}
   LHandle := CreateFileW(PWideChar(UnicodeString(LName)),
     GENERIC_READ or GENERIC_WRITE, 0, nil, CREATE_NEW,
@@ -517,21 +519,57 @@ begin
   end;
 end;
 
+function ScaledRatio(const ANumerator, ADenominator, AScale: QWord): QWord;
+var
+  LNumerator: QWord;
+  LDenominator: QWord;
+  LLimit: QWord;
+begin
+  if (ANumerator = 0) or (ADenominator = 0) then
+  begin
+    Exit(0);
+  end;
+  LNumerator := ANumerator;
+  LDenominator := ADenominator;
+  LLimit := High(QWord) div AScale;
+  while LDenominator > LLimit do
+  begin
+    LNumerator := LNumerator shr 1;
+    LDenominator := LDenominator shr 1;
+  end;
+  if LDenominator = 0 then
+  begin
+    Exit(0);
+  end;
+  Result := (LNumerator * AScale) div LDenominator;
+end;
+
 { Local maxima of successor diversity are candidates for internal ends.
   Require successor surprise above 1.5 times the collision entropy.
   This estimate sees the complete selection and has no delimiter list. }
 procedure LearnBoundaries(const APairs: TCounts; var AStop: TStopTable);
+const
+  CCollisionScale = QWord(1000000000);
+  CExactTotalLimit = QWord(4000000000);
 var
-  LCollision: array[0..255] of Double;
+  LCollision: array[0..255] of QWord;
   LTotal: array[0..255] of Int64;
   I: Integer;
   J: Integer;
-  LAll: Int64;
-  LMean: Double;
+  LAll: QWord;
+  LScaledAll: QWord;
+  LWeightLimit: QWord;
+  LWeight: QWord;
+  LMeanSum: QWord;
+  LMeanDenom: QWord;
+  LSum: QWord;
+  LProbability: QWord;
+  LSquare: QWord;
+  LCube: QWord;
+  LShift: Integer;
 begin
   FillChar(LTotal, SizeOf(LTotal), 0);
   FillChar(LCollision, SizeOf(LCollision), 0);
-  LMean := 0;
   LAll := 0;
   for I := 0 to 255 do
   begin
@@ -541,29 +579,73 @@ begin
     end;
     if LTotal[I] > 0 then
     begin
-      for J := 0 to 255 do
+      LSum := 0;
+      if QWord(LTotal[I]) <= CExactTotalLimit then
       begin
-        LCollision[I] := LCollision[I] + Sqr(APairs[I * 256 + J] / LTotal[I]);
+        for J := 0 to 255 do
+        begin
+          Inc(LSum, QWord(APairs[I * 256 + J]) * QWord(APairs[I * 256 + J]));
+        end;
+        LCollision[I] := ScaledRatio(LSum,
+          QWord(LTotal[I]) * QWord(LTotal[I]), CCollisionScale);
+      end
+      else
+      begin
+        for J := 0 to 255 do
+        begin
+          LProbability := ScaledRatio(QWord(APairs[I * 256 + J]),
+            QWord(LTotal[I]), CCollisionScale);
+          Inc(LSum, LProbability * LProbability);
+        end;
+        LCollision[I] := LSum div CCollisionScale;
       end;
-      Inc(LAll, LTotal[I]);
-      LMean := LMean + LCollision[I] * LTotal[I];
+      Inc(LAll, QWord(LTotal[I]));
     end;
   end;
+  AStop := nil;
   SetLength(AStop, CChannels);
   if LAll = 0 then
   begin
     Exit;
   end;
-  LMean := LMean / LAll;
+  LWeightLimit := High(QWord) div CCollisionScale;
+  LShift := 0;
+  LScaledAll := LAll;
+  while LScaledAll > LWeightLimit do
+  begin
+    LScaledAll := LScaledAll shr 1;
+    Inc(LShift);
+  end;
+  LMeanSum := 0;
+  LMeanDenom := 0;
   for I := 0 to 255 do
   begin
-    if (LTotal[I] >= 8) and (LCollision[I] < LMean) then
+    if LTotal[I] > 0 then
     begin
+      LWeight := QWord(LTotal[I]) shr LShift;
+      Inc(LMeanSum, LCollision[I] * LWeight);
+      Inc(LMeanDenom, LWeight);
+    end;
+  end;
+  if LMeanDenom = 0 then
+  begin
+    Exit;
+  end;
+  for I := 0 to 255 do
+  begin
+    if (LTotal[I] >= 8) and (LCollision[I] * LMeanDenom < LMeanSum) then
+    begin
+      LSquare := LCollision[I] * LCollision[I];
+      LCube := (LSquare div CCollisionScale) * LCollision[I] +
+        ((LSquare mod CCollisionScale) * LCollision[I]) div CCollisionScale;
       for J := 0 to 255 do
       begin
-        AStop[256 * I + J] := (APairs[256 * I + J] > 0) and
-          (APairs[256 * I + J] / LTotal[I] < LCollision[I] * Sqrt(LCollision[I])) and
-          (LCollision[J] >= LCollision[I]);
+        if (APairs[256 * I + J] > 0) and (LCollision[J] >= LCollision[I]) then
+        begin
+          LProbability := ScaledRatio(QWord(APairs[256 * I + J]),
+            QWord(LTotal[I]), CCollisionScale);
+          AStop[256 * I + J] := LProbability * LProbability < LCube;
+        end;
       end;
     end;
   end;
@@ -1147,8 +1229,17 @@ var
           LJob.WaitFor;
           if Assigned(LJob.FatalException) then
           begin
+            if LJob.FatalException is EOutOfMemory then
+            begin
+              raise EOutOfMemory.Create(Exception(LJob.FatalException).Message);
+            end;
+            if LJob.FatalException is Exception then
+            begin
+              raise EInOutError.Create('Corpus worker failed: ' +
+                Exception(LJob.FatalException).Message);
+            end;
             raise EInOutError.Create('Corpus worker failed: ' +
-              Exception(LJob.FatalException).Message);
+              LJob.FatalException.ClassName);
           end;
           if ACounting then
           begin

@@ -26,6 +26,7 @@ const
   ArgoHeaderSize = 'X-Argo-Size';
   ArgoHeaderDigest = 'X-Argo-SHA256';
   ArgoHeaderPin = 'X-Argo-Pin';
+  ArgoHeaderOperation = 'X-Argo-Operation';
 
 type
   TArgoRemoteStatus = (arsAvailable, arsCancelled, arsUnauthorized,
@@ -62,15 +63,20 @@ type
     FMaximumObjectBytes: Integer;
     FTransportAssurance: TArgoTransportAssurance;
     procedure ValidateConfiguration;
-    function ManagementRequest(const AMethod, APath, AHeader,
-      AValue: String; out AResponseHeader, AError: String): Integer;
+    function ManagementRequest(const AMethod, APath, AHeader, AValue,
+      ASecondHeader, ASecondValue: String;
+      const AAllowAmbiguousRetry: Boolean;
+      out AResponseHeader, AOperationHeader, AError: String;
+      out ATimedOut: Boolean): Integer;
   public
     constructor Create(const ABaseURL, ABearerToken: String);
     function FetchObject(const ARevisionID, AObjectID, AKind: String;
       const AExpectedSize: Int64; const AExpectedDigest: String;
       const ACancellation: IArgoCancellation = nil): TArgoRemoteResult;
     function AcquireRevisionPin(const ARevisionID: String;
-      out APinToken, AError: String): TArgoRemoteStatus;
+      out APinToken, AError: String): TArgoRemoteStatus; overload;
+    function AcquireRevisionPin(const ARevisionID, AOperationID: String;
+      out APinToken, AError: String): TArgoRemoteStatus; overload;
     function ReleaseRevisionPin(const APinToken: String;
       out AError: String): TArgoRemoteStatus;
     function ReloadPeer(out AError: String): TArgoRemoteStatus;
@@ -271,8 +277,21 @@ begin
   end;
 end;
 
+function NewOperationID: String;
+var
+  LGuid: TGuid;
+begin
+  CreateGUID(LGuid);
+  Result := LowerCase(StringReplace(StringReplace(
+    GUIDToString(LGuid), '{', '', [rfReplaceAll]), '}', '', [rfReplaceAll]));
+  Result := 'op_' + StringReplace(Result, '-', '_', [rfReplaceAll]);
+end;
+
 function TArgoRemoteClient.ManagementRequest(const AMethod, APath, AHeader,
-  AValue: String; out AResponseHeader, AError: String): Integer;
+  AValue, ASecondHeader, ASecondValue: String;
+  const AAllowAmbiguousRetry: Boolean;
+  out AResponseHeader, AOperationHeader, AError: String;
+  out ATimedOut: Boolean): Integer;
 var
   LAttempt: Integer;
   LClient: TFPHTTPClient;
@@ -280,10 +299,17 @@ var
 begin
   Result := 0;
   AResponseHeader := '';
+  AOperationHeader := '';
   AError := '';
+  ATimedOut := False;
   ValidateConfiguration;
   for LAttempt := 1 to FMaximumAttempts do
   begin
+    Result := 0;
+    AResponseHeader := '';
+    AOperationHeader := '';
+    AError := '';
+    ATimedOut := False;
     LClient := TArgoHttpClient.Create(nil);
     LResponse := TBoundedResponse.Create;
     LResponse.Limit := 4096;
@@ -298,21 +324,36 @@ begin
       begin
         LClient.AddHeader(AHeader, AValue);
       end;
+      if ASecondHeader <> '' then
+      begin
+        LClient.AddHeader(ASecondHeader, ASecondValue);
+      end;
       try
         LClient.HTTPMethod(AMethod, FBaseURL + APath, LResponse,
           [201, 204, 400, 401, 403, 404, 409, 422, 501, 503]);
         Result := LClient.ResponseStatusCode;
         AResponseHeader := TFPHTTPClient.GetHeader(LClient.ResponseHeaders,
           ArgoHeaderPin);
+        AOperationHeader := TFPHTTPClient.GetHeader(LClient.ResponseHeaders,
+          ArgoHeaderOperation);
         if not (Result in [201, 204]) then
         begin
           AError := Format('peer request failed with HTTP %d', [Result]);
         end;
-        if Result <> 503 then
-        begin
-          Break;
-        end;
       except
+        on LException: EArgoReadTimeout do
+        begin
+          ATimedOut := True;
+          AError := LException.Message;
+        end;
+        on LException: ESocketError do
+        begin
+          if LException.Code in [seConnectTimeOut, seIOTimeOut] then
+          begin
+            ATimedOut := True;
+          end;
+          AError := LException.Message;
+        end;
         on LException: Exception do
         begin
           AError := LException.Message;
@@ -322,15 +363,20 @@ begin
       LResponse.Free;
       LClient.Free;
     end;
-    if Result <> 503 then
+    if (Result <> 503) and ((Result <> 0) or (not AAllowAmbiguousRetry)) then
     begin
       Break;
     end;
   end;
 end;
 
-function StatusForManagementCode(const ACode: Integer): TArgoRemoteStatus;
+function StatusForManagementCode(const ACode: Integer;
+  const ATimedOut: Boolean): TArgoRemoteStatus;
 begin
+  if (ACode = 0) and ATimedOut then
+  begin
+    Exit(arsTimeout);
+  end;
   case ACode of
     201, 204:
       Result := arsAvailable;
@@ -351,21 +397,52 @@ end;
 
 function TArgoRemoteClient.AcquireRevisionPin(const ARevisionID: String;
   out APinToken, AError: String): TArgoRemoteStatus;
+begin
+  Result := AcquireRevisionPin(ARevisionID, NewOperationID, APinToken, AError);
+end;
+
+function TArgoRemoteClient.AcquireRevisionPin(const ARevisionID,
+  AOperationID: String; out APinToken, AError: String): TArgoRemoteStatus;
 var
   LCode: Integer;
+  LEchoedOp: String;
+  LSecondHeader: String;
+  LTimedOut: Boolean;
 begin
   if not IsArgoIdentifier(ARevisionID) then
   begin
     raise EArgumentException.Create('Argo revision identifier is invalid');
   end;
-  LCode := ManagementRequest('POST', '/v1/pin', ArgoHeaderRevision,
-    ARevisionID, APinToken, AError);
-  Result := StatusForManagementCode(LCode);
-  if (Result = arsAvailable) and not IsArgoIdentifier(APinToken) then
+  if (AOperationID <> '') and (not IsArgoIdentifier(AOperationID)) then
   begin
-    Result := arsProtocolError;
-    AError := 'peer returned an invalid revision pin';
-    APinToken := '';
+    raise EArgumentException.Create('Argo pin operation identifier is invalid');
+  end;
+  if AOperationID <> '' then
+  begin
+    LSecondHeader := ArgoHeaderOperation;
+  end
+  else
+  begin
+    LSecondHeader := '';
+  end;
+  LCode := ManagementRequest('POST', '/v1/pin', ArgoHeaderRevision,
+    ARevisionID, LSecondHeader, AOperationID, AOperationID <> '',
+    APinToken, LEchoedOp, AError, LTimedOut);
+  Result := StatusForManagementCode(LCode, LTimedOut);
+  if Result = arsAvailable then
+  begin
+    if not IsArgoIdentifier(APinToken) then
+    begin
+      Result := arsProtocolError;
+      AError := 'peer returned an invalid revision pin';
+      APinToken := '';
+    end
+    else if (AOperationID <> '') and (LEchoedOp <> AOperationID) then
+    begin
+      Result := arsProtocolError;
+      AError := 'peer did not confirm idempotent pin operation';
+      APinToken := '';
+    end;
   end;
 end;
 
@@ -374,23 +451,28 @@ function TArgoRemoteClient.ReleaseRevisionPin(const APinToken: String;
 var
   LCode: Integer;
   LIgnored: String;
+  LIgnoredOp: String;
+  LTimedOut: Boolean;
 begin
   if not IsArgoIdentifier(APinToken) then
   begin
     raise EArgumentException.Create('Argo revision pin is invalid');
   end;
   LCode := ManagementRequest('DELETE', '/v1/pin', ArgoHeaderPin,
-    APinToken, LIgnored, AError);
-  Result := StatusForManagementCode(LCode);
+    APinToken, '', '', True, LIgnored, LIgnoredOp, AError, LTimedOut);
+  Result := StatusForManagementCode(LCode, LTimedOut);
 end;
 
 function TArgoRemoteClient.ReloadPeer(out AError: String): TArgoRemoteStatus;
 var
   LCode: Integer;
   LIgnored: String;
+  LIgnoredOp: String;
+  LTimedOut: Boolean;
 begin
-  LCode := ManagementRequest('POST', '/v1/reload', '', '', LIgnored, AError);
-  Result := StatusForManagementCode(LCode);
+  LCode := ManagementRequest('POST', '/v1/reload', '', '', '', '', True,
+    LIgnored, LIgnoredOp, AError, LTimedOut);
+  Result := StatusForManagementCode(LCode, LTimedOut);
 end;
 
 function MemoryStreamBytes(const AStream: TMemoryStream): TBytes;

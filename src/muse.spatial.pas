@@ -58,10 +58,73 @@ begin
   Result.Placed := True;
 end;
 
-function IslandDistance(const ALeft, ARight: TIslandPosition): Integer;
+function AxisDelta(const AFirst, ASecond: Integer): QWord;
+var
+  LDifference: Int64;
 begin
-  Result := Trunc(Sqrt(Sqr(Int64(ALeft.X) - ARight.X) +
-    Sqr(Int64(ALeft.Y) - ARight.Y) + Sqr(Int64(ALeft.Z) - ARight.Z)));
+  LDifference := Int64(AFirst) - Int64(ASecond);
+  if LDifference < 0 then
+  begin
+    Result := QWord(-LDifference);
+  end
+  else
+  begin
+    Result := QWord(LDifference);
+  end;
+end;
+
+function IntegerSquareRoot(const AValue: QWord): QWord;
+var
+  LBit: QWord;
+  LRemainder: QWord;
+  LRoot: QWord;
+begin
+  LRemainder := AValue;
+  LRoot := 0;
+  LBit := QWord(1) shl 62;
+  while LBit > LRemainder do
+  begin
+    LBit := LBit shr 2;
+  end;
+  while LBit <> 0 do
+  begin
+    if LRemainder >= LRoot + LBit then
+    begin
+      Dec(LRemainder, LRoot + LBit);
+      LRoot := (LRoot shr 1) + LBit;
+    end
+    else
+    begin
+      LRoot := LRoot shr 1;
+    end;
+    LBit := LBit shr 2;
+  end;
+  Result := LRoot;
+end;
+
+function IslandDistance(const ALeft, ARight: TIslandPosition): Integer;
+const
+  CMaximumSquare = QWord(High(Integer)) * QWord(High(Integer));
+var
+  LDx: QWord;
+  LDy: QWord;
+  LDz: QWord;
+  LSum: QWord;
+begin
+  LDx := AxisDelta(ALeft.X, ARight.X);
+  LDy := AxisDelta(ALeft.Y, ARight.Y);
+  LDz := AxisDelta(ALeft.Z, ARight.Z);
+  if (LDx >= QWord(High(Integer))) or (LDy >= QWord(High(Integer))) or
+    (LDz >= QWord(High(Integer))) then
+  begin
+    Exit(High(Integer));
+  end;
+  LSum := LDx * LDx + LDy * LDy + LDz * LDz;
+  if LSum >= CMaximumSquare then
+  begin
+    Exit(High(Integer));
+  end;
+  Result := Integer(IntegerSquareRoot(LSum));
 end;
 
 function Centroid(const ALeft, ARight: TIslandPosition;
@@ -69,17 +132,30 @@ function Centroid(const ALeft, ARight: TIslandPosition;
 var
   LMass: Int64;
 begin
+  if (ALeftMass < 0) or (ARightMass < 0) then
+  begin
+    Result := Default(TIslandPosition);
+    Exit;
+  end;
   LMass := ALeftMass + ARightMass;
-  Result.X := (ALeft.X * ALeftMass + ARight.X * ARightMass) div LMass;
-  Result.Y := (ALeft.Y * ALeftMass + ARight.Y * ARightMass) div LMass;
-  Result.Z := (ALeft.Z * ALeftMass + ARight.Z * ARightMass) div LMass;
+  if LMass <= 0 then
+  begin
+    Result := Default(TIslandPosition);
+    Exit;
+  end;
+  Result.X := (Int64(ALeft.X) * ALeftMass + Int64(ARight.X) * ARightMass) div LMass;
+  Result.Y := (Int64(ALeft.Y) * ALeftMass + Int64(ARight.Y) * ARightMass) div LMass;
+  Result.Z := (Int64(ALeft.Z) * ALeftMass + Int64(ARight.Z) * ARightMass) div LMass;
   Result.Placed := True;
 end;
 
 procedure RelaxPositions(var APoints: TPositions; const AEdges: TAttractions);
 type
   TSum = record
-    X, Y, Z, Mass: Int64;
+    X: Int64;
+    Y: Int64;
+    Z: Int64;
+    Mass: Int64;
   end;
 var
   LAnchor: TPositions;

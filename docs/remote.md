@@ -61,18 +61,30 @@ the request to another revision.
 Opening `TArgoStore` acquires a peer-side revision pin before reading the
 manifest and releases it when the reader is destroyed. Peer garbage collection
 therefore retains a revision during an active remote reader, including across
-a concurrent publication. Pin acquisition, release and collection use the
-same storage lifecycle lock.
+a concurrent publication. Pin acquisition takes the shared storage lease and
+collection takes it exclusively; pin release is a lock-free deletion with
+bounded retries after the reader stops using the revision.
+
+`POST /v1/pin` carries a caller-generated `X-Argo-Operation` identifier bound on
+the peer to the authenticated bearer-token digest and revision ID. The peer
+persists the operation binding durably in the pin record and echoes
+`X-Argo-Operation` on `201 Created`, so replaying an interrupted acquisition
+with the same operation ID (including after a peer restart) returns the exact
+same durable pin token without stranding a second pin. Reusing an operation ID
+for a different revision returns `409 Conflict`. Ambiguous pin acquisitions
+without an operation ID are never automatically replayed by the client.
 
 Pins deliberately fail closed. If a client disappears before `DELETE /v1/pin`,
 the peer restarts, or a release request cannot be confirmed, the durable pin is
 retained indefinitely and collection keeps the revision. Muse does not apply a
 time-to-live because an expired lease could delete objects beneath a slow but
-live reader. Operators may remove an abandoned file from the model's `pins/`
-directory only after independently confirming that no reader still owns that
-token. An unreadable or malformed pin record blocks collection and revision
-removal until repaired; it never causes an early unpin. New pins are flushed to
-a temporary file and atomically published while holding the storage lease.
+live reader. Operators may inspect active pins with `TArgoWriter.ListPinRecords`
+and remove a confirmed abandoned pin with `TArgoWriter.RecoverOrphanPin` (which
+appends a flushed entry to `pins/recovery.audit`) only after independently
+confirming that no reader still owns that token. An unreadable, directory or
+malformed pin entry blocks collection and revision removal until repaired; it
+never causes an early unpin. New pins are flushed to a unique temporary file and
+published atomically without overwrite while holding the storage lease.
 
 Cancellation is checked before each bounded attempt. A cancellation that
 arrives during a blocking socket operation takes effect after that operation's
@@ -108,14 +120,20 @@ default. The older single-revision `--revision` form remains available for
 isolated deployments.
 
 An authenticated `POST /v1/reload` validates a new index before swapping it
-into service. A failed reload leaves the prior index active. Reload also reads
-the durable pin set under the storage lease and refuses an index that omits any
-pinned revision. After those readers release their pins, the same prepared
+into service. A failed reload leaves the prior index active. Reload acquires
+its control lock and durable pin guard without holding the artifact-read index
+lock, so concurrent `GET /v1/artifact` traffic never stalls behind a storage
+lease wait. A reload that omits any actively pinned revision is rejected
+deterministically with HTTP `409 Conflict` (`arsWrongRevision`, not retried); an
+invalid allowlist file returns `422`; `503` is reserved for transient storage or
+lease unavailability. After active readers release their pins, the same prepared
 index can be reloaded. Missing objects always return the same not-found result;
 the peer does not reveal that an object exists under another revision. Every
 artifact and management request must carry the supported `X-Argo-Protocol`
-version. A temporarily busy pin release returns `503`; the client retries it
-within its configured bounded attempt and timeout policy.
+version. Transient socket drops, timeouts and `503` responses on idempotent
+management operations (`DELETE /v1/pin`, `POST /v1/reload`, and `POST /v1/pin`
+with `X-Argo-Operation`) retry within the client's bounded attempt and timeout
+policy, resetting per-attempt errors and preserving `arsTimeout` classification.
 
 ## Build and loopback verification
 

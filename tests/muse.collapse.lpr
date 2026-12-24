@@ -24,6 +24,88 @@ uses
   muse.generation,
   muse.training;
 
+type
+  TMemoryReader = class(TMuseReader)
+  private
+    FModelId: String;
+    FRevision: String;
+    FIslands: TMuseIslands;
+    FMaxSpan: Integer;
+  public
+    constructor Create(const AModelId, ARevision: String;
+      const AIslands: TMuseIslands; const AMaxSpan: Integer = 16);
+    function ModelId: String; override;
+    function Revision: String; override;
+    function MaxSpan: Integer; override;
+    function FindSpan(const ASpan: RawByteString;
+      out AId: Cardinal): TReadStatus; override;
+    function ReadIsland(const AId: Cardinal;
+      out AIsland: TMuseIsland): TReadStatus; override;
+  end;
+
+constructor TMemoryReader.Create(const AModelId, ARevision: String;
+  const AIslands: TMuseIslands; const AMaxSpan: Integer);
+begin
+  inherited Create;
+  FModelId := AModelId;
+  FRevision := ARevision;
+  FIslands := Copy(AIslands);
+  FMaxSpan := AMaxSpan;
+end;
+
+function TMemoryReader.ModelId: String;
+begin
+  Result := FModelId;
+end;
+
+function TMemoryReader.Revision: String;
+begin
+  Result := FRevision;
+end;
+
+function TMemoryReader.MaxSpan: Integer;
+begin
+  Result := FMaxSpan;
+end;
+
+function TMemoryReader.FindSpan(const ASpan: RawByteString;
+  out AId: Cardinal): TReadStatus;
+var
+  LIsland: TMuseIsland;
+  LSpan: RawByteString;
+begin
+  AId := 0;
+  for LIsland in FIslands do
+  begin
+    for LSpan in LIsland.Spans do
+    begin
+      if LSpan = ASpan then
+      begin
+        AId := LIsland.Id;
+        Exit(rsReady);
+      end;
+    end;
+  end;
+  Result := rsMissing;
+end;
+
+function TMemoryReader.ReadIsland(const AId: Cardinal;
+  out AIsland: TMuseIsland): TReadStatus;
+var
+  LIsland: TMuseIsland;
+begin
+  AIsland := Default(TMuseIsland);
+  for LIsland in FIslands do
+  begin
+    if LIsland.Id = AId then
+    begin
+      AIsland := LIsland;
+      Exit(rsReady);
+    end;
+  end;
+  Result := rsMissing;
+end;
+
 function Stage(const ARoot, AName: String; const AModel: TMuseIslands): TArgoStore;
 var
   LError: String;
@@ -79,6 +161,42 @@ begin
   LStates[1].FollowsValue := False;
   Check((CollapsePaths(LStates, 42, 0, LLeaf) = csResolved) and (LLeaf = 1),
     'A wider cue could not cross the previous ownership boundary');
+
+  { Non-BFS (DFS-ordered) valid tree where the deepest layer precedes a
+    shallower sibling leaf at the end of the array. }
+  LStates := nil;
+  SetLength(LStates, 4);
+  LStates[0].Parent := -1;
+  LStates[0].Layer := 0;
+  LStates[0].Source := 1;
+  LStates[0].Target := 2;
+  LStates[0].Weight := 1.0;
+  LStates[1].Parent := 0;
+  LStates[1].Layer := 1;
+  LStates[1].Source := 2;
+  LStates[1].Target := 3;
+  LStates[1].FollowsValue := True;
+  LStates[1].Weight := 1.0;
+  LStates[2].Parent := 1;
+  LStates[2].Layer := 2;
+  LStates[2].Source := 3;
+  LStates[2].Target := 4;
+  LStates[2].FollowsValue := True;
+  LStates[2].Weight := 1.0;
+  LStates[2].Terminal := True;
+  LStates[3].Parent := 0;
+  LStates[3].Layer := 1;
+  LStates[3].Source := 2;
+  LStates[3].Target := 5;
+  LStates[3].FollowsValue := True;
+  LStates[3].Weight := 1.0;
+  LStates[3].Terminal := False;
+  Check((CollapsePaths(LStates, 42, 32, LLeaf) = csResolved) and (LLeaf = 2),
+    'DFS-ordered tree failed to resolve its deep leaf');
+  LStates[2].Terminal := False;
+  LStates[3].Terminal := True;
+  Check((CollapsePaths(LStates, 42, 32, LLeaf) = csResolved) and (LLeaf = 3),
+    'DFS-ordered tree failed to resolve its shallow trailing leaf');
 
   LStates := nil;
   SetLength(LStates, 511);
@@ -652,6 +770,222 @@ begin
   end;
 end;
 
+procedure CheckByteParity(const ARoot: String);
+var
+  LGraph: TReplyGraph;
+  LOptions: TGenerationOptions;
+  LReply: TReplyGraph;
+  LStore: TArgoStore;
+begin
+  LStore := Stage(ARoot, 'byte-parity-strong',
+    Train(['A', 'AX', 'AX', 'AX'], 2, 0));
+  try
+    LOptions := DefaultGenerationOptions;
+    LOptions.MaxBytes := 0;
+    LReply := Generate(LStore, 'A', nil, LOptions);
+    LGraph := RefineGraph(LStore, 'A', nil, LOptions, Layout('A'));
+    Check(LReply.HasCandidate and (LReply.Reason = grComplete) and
+      (LReply.Output = '') and (LReply.Diagnostics.Budget = gbBytes) and
+      LReply.Diagnostics.SearchLimited,
+      'Generate lost gbBytes search-limit diagnostic at MaxBytes=0');
+    Check(LGraph.HasCandidate and (LGraph.Reason = grComplete) and
+      (LGraph.Output = '') and (LGraph.Diagnostics.Budget = gbBytes) and
+      LGraph.Diagnostics.SearchLimited,
+      'RefineGraph disagreed with Generate on gbBytes at MaxBytes=0');
+    LOptions.MaxBytes := 1;
+    LReply := Generate(LStore, 'A', nil, LOptions);
+    LGraph := RefineGraph(LStore, 'A', nil, LOptions, Layout('A'));
+    Check(LReply.HasCandidate and (LReply.Reason = grComplete) and
+      (LReply.Output = 'X') and (LReply.Diagnostics.Budget = gbNone) and
+      not LReply.Diagnostics.SearchLimited,
+      'Generate reported spurious byte limit at MaxBytes=1');
+    Check(LGraph.HasCandidate and (LGraph.Reason = grComplete) and
+      (LGraph.Output = 'X') and (LGraph.Diagnostics.Budget = gbNone) and
+      not LGraph.Diagnostics.SearchLimited,
+      'RefineGraph reported spurious byte limit at MaxBytes=1');
+  finally
+    LStore.Free;
+  end;
+
+  LStore := Stage(ARoot, 'byte-parity-weak',
+    Train(['A', 'A', 'A', 'AX'], 2, 0));
+  try
+    LOptions := DefaultGenerationOptions;
+    LOptions.MaxBytes := 0;
+    LReply := Generate(LStore, 'A', nil, LOptions);
+    LGraph := RefineGraph(LStore, 'A', nil, LOptions, Layout('A'));
+    Check(LReply.HasCandidate and (LReply.Reason = grComplete) and
+      (LReply.Output = '') and (LReply.Diagnostics.Budget = gbNone) and
+      not LReply.Diagnostics.SearchLimited,
+      'Generate flagged weaker over-budget option as search-limited');
+    Check(LGraph.HasCandidate and (LGraph.Reason = grComplete) and
+      (LGraph.Output = '') and (LGraph.Diagnostics.Budget = gbNone) and
+      not LGraph.Diagnostics.SearchLimited,
+      'RefineGraph flagged weaker over-budget option as search-limited');
+  finally
+    LStore.Free;
+  end;
+
+  LStore := Stage(ARoot, 'byte-parity-multistep',
+    Train(['AZ', 'AX12', 'AX12', 'AX12'], 1, 4));
+  try
+    LOptions := DefaultGenerationOptions;
+    LOptions.MaxBytes := 2;
+    LReply := Generate(LStore, 'A', nil, LOptions);
+    Check(LReply.HasCandidate and (LReply.Output = 'Z') and
+      (LReply.Reason = grComplete) and (LReply.Diagnostics.Budget = gbBytes) and
+      LReply.Diagnostics.SearchLimited,
+      'Multi-step byte-limited completion erased gbBytes');
+    LOptions.MaxBytes := 256;
+    LReply := Generate(LStore, 'A', nil, LOptions);
+    Check(LReply.HasCandidate and (LReply.Output = 'X12') and
+      (LReply.Reason = grComplete) and (LReply.Diagnostics.Budget = gbNone) and
+      not LReply.Diagnostics.SearchLimited,
+      'Unconstrained multi-step completion reported spurious limit');
+  finally
+    LStore.Free;
+  end;
+end;
+
+procedure AddSyntheticLink(var AIsland: TMuseIsland; const ATarget: Cardinal;
+  const AValue: RawByteString; const ASupport, AConflict, AStops: Integer;
+  const AGiven: RawByteString = ''; const AMaxDistance: Integer = 0;
+  const AExactDistance: Boolean = False);
+var
+  LLink: TIslandLink;
+begin
+  LLink := Default(TIslandLink);
+  LLink.Cue := AIsland.Spans[0];
+  LLink.Target := ATarget;
+  LLink.Value := AValue;
+  LLink.Given := AGiven;
+  LLink.MaxDistance := AMaxDistance;
+  LLink.ExactDistance := AExactDistance;
+  LLink.Support := ASupport;
+  LLink.Conflict := AConflict;
+  LLink.Stops := AStops;
+  SetLength(AIsland.Links, Length(AIsland.Links) + 1);
+  AIsland.Links[High(AIsland.Links)] := LLink;
+end;
+
+procedure CheckOwnerFallback;
+const
+  CSpans = 'AYXZ123';
+var
+  LIndex: Integer;
+  LModel: TMuseIslands;
+  LReader: TMemoryReader;
+  LReply: TReplyGraph;
+begin
+  { External custom reader with a stronger infeasible owner link (A->X targets
+    Y's island) alongside a legal fallback (A->Y->2). }
+  SetLength(LModel, 5);
+  for LIndex := 0 to 4 do
+  begin
+    LModel[LIndex].Id := Cardinal(LIndex + 1);
+    LModel[LIndex].Spans := [Copy('AYX12', LIndex + 1, 1)];
+  end;
+  AddSyntheticLink(LModel[0], 2, 'X', 8, 2, 0);
+  AddSyntheticLink(LModel[0], 2, 'Y', 2, 8, 0);
+  AddSyntheticLink(LModel[1], 5, '2', 2, 0, 2);
+  AddSyntheticLink(LModel[2], 4, '1', 8, 0, 8);
+  LReader := TMemoryReader.Create('synthetic', 'v1', LModel);
+  try
+    LReply := Generate(LReader, 'A', nil, DefaultGenerationOptions);
+    Check(LReply.HasCandidate and (LReply.Reason = grComplete) and
+      (LReply.Output = 'Y2'),
+      'Infeasible stronger owner branch downgraded legal fallback to contradiction');
+  finally
+    LReader.Free;
+  end;
+
+  { Two legal fallbacks plus one stronger infeasible branch: strongest legal
+    fallback (Y2) must win. }
+  LModel := nil;
+  SetLength(LModel, Length(CSpans));
+  for LIndex := 0 to High(LModel) do
+  begin
+    LModel[LIndex].Id := Cardinal(LIndex + 1);
+    LModel[LIndex].Spans := [Copy(CSpans, LIndex + 1, 1)];
+  end;
+  AddSyntheticLink(LModel[0], 2, 'X', 6, 4, 0);
+  AddSyntheticLink(LModel[0], 2, 'Y', 3, 7, 0);
+  AddSyntheticLink(LModel[0], 4, 'Z', 1, 9, 0);
+  AddSyntheticLink(LModel[1], 6, '2', 3, 0, 3);
+  AddSyntheticLink(LModel[2], 5, '1', 6, 0, 6);
+  AddSyntheticLink(LModel[3], 7, '3', 1, 0, 1);
+  LReader := TMemoryReader.Create('synthetic', 'v2', LModel);
+  try
+    LReply := Generate(LReader, 'A', nil, DefaultGenerationOptions);
+    Check(LReply.HasCandidate and (LReply.Reason = grComplete) and
+      (LReply.Output = 'Y2'),
+      'Infeasible branch prevented strongest legal fallback from winning');
+  finally
+    LReader.Free;
+  end;
+
+  { Only an infeasible owner branch exists: must still report contradiction. }
+  LModel := nil;
+  SetLength(LModel, 4);
+  for LIndex := 0 to 3 do
+  begin
+    LModel[LIndex].Id := Cardinal(LIndex + 1);
+    LModel[LIndex].Spans := [Copy('AYX1', LIndex + 1, 1)];
+  end;
+  AddSyntheticLink(LModel[0], 2, 'X', 10, 0, 0);
+  AddSyntheticLink(LModel[2], 4, '1', 10, 0, 10);
+  LReader := TMemoryReader.Create('synthetic', 'v3', LModel);
+  try
+    LReply := Generate(LReader, 'A', nil, DefaultGenerationOptions);
+    Check(LReply.HasCandidate and (LReply.Reason = grContradiction) and
+      (LReply.Output = 'X'),
+      'Unresolvable owner mismatch failed to report contradiction');
+  finally
+    LReader.Free;
+  end;
+end;
+
+procedure CheckExactDistanceOverlap;
+var
+  LModel: TMuseIslands;
+  LRanking: TRanking;
+  LReader: TMemoryReader;
+  LReply: TReplyGraph;
+begin
+  SetLength(LModel, 3);
+  LModel[0].Id := 1;
+  LModel[0].Spans := ['P'];
+  LModel[1].Id := 2;
+  LModel[1].Spans := ['Y'];
+  LModel[2].Id := 3;
+  LModel[2].Spans := ['X'];
+  AddSyntheticLink(LModel[0], 2, 'Y', 10, 10, 10);
+  AddSyntheticLink(LModel[0], 3, 'X', 1, 19, 1);
+  { Given='AP' at MaxDistance=1 overlaps cue 'P' and must never activate. }
+  AddSyntheticLink(LModel[0], 3, 'X', 100, 0, 100, 'AP', 1, True);
+  { Given='BA' at MaxDistance=2 precedes cue 'P' cleanly in 'BAP'. }
+  AddSyntheticLink(LModel[0], 3, 'X', 100, 0, 100, 'BA', 2, True);
+  LRanking := RankCandidates(LModel, 'AP', nil, ['Y', 'X']);
+  Check(LRanking.Winner = 0,
+    'ExactDistance self-cue overlap activated in RankCandidates');
+  LRanking := RankCandidates(LModel, 'BAP', nil, ['Y', 'X']);
+  Check(LRanking.Winner = 1,
+    'Valid ExactDistance non-overlap failed in RankCandidates');
+  LReader := TMemoryReader.Create('exact', 'v1', LModel);
+  try
+    LReply := Generate(LReader, 'AP', nil, DefaultGenerationOptions);
+    Check(LReply.HasCandidate and (LReply.Reason = grComplete) and
+      (LReply.Output = 'Y') and (LReply.Nodes[0].Given = ''),
+      'ExactDistance self-cue overlap activated in Generate');
+    LReply := Generate(LReader, 'BAP', nil, DefaultGenerationOptions);
+    Check(LReply.HasCandidate and (LReply.Reason = grComplete) and
+      (LReply.Output = 'X') and (LReply.Nodes[0].Given = 'BA'),
+      'Valid ExactDistance non-overlap failed in Generate');
+  finally
+    LReader.Free;
+  end;
+end;
+
 var
   LRoot: String;
 begin
@@ -669,6 +1003,9 @@ begin
   CheckWideWinner(LRoot);
   CheckTieFairness(LRoot);
   CheckRefineParity(LRoot);
+  CheckByteParity(LRoot);
+  CheckOwnerFallback;
+  CheckExactDistanceOverlap;
   CheckMass;
   CheckContinuation(LRoot);
   CheckCycle(LRoot);

@@ -7,10 +7,13 @@ without producing observations. SHA-256 uses FPC's streaming implementation.
 
 Use `DefaultLearningLimits` and set `MaxDistance := 0` for a local-only control.
 A completely zero-initialized limits record keeps the original defaults.
-The learner version is `muse.learn.v5.1`. Version 5 separates the exact online
+The learner version is `muse.learn.v5.2`. Version 5 separates the exact online
 counter from a bounded adaptive recount, adds deterministic spatial placement,
 and treats consolidation as an experimental retrieval policy rather than a
-probability model.
+probability model. `muse.learn.v5.2` switches adaptive boundary estimation to
+deterministic fixed-point integer arithmetic so Win32 and Win64 produce
+identical stop counts and manifests; older immutable `muse.learn.v5.1`
+revisions remain readable while stage retries require a matching version.
 
 | Limit | Default | Meaning |
 | --- | ---: | --- |
@@ -75,7 +78,9 @@ Internal stopping uses the full matrix of adjacent byte counts. For each
 byte i, let c(i) be the sum of squared successor probabilities. A point
 before j is a possible boundary when i has eight or more observations,
 c(i) falls below the frequency-weighted mean, c(j) ≥ c(i), and
-p(j | i) < c(i) raised to 1.5. The count is then assigned to all retained
+p(j | i) < c(i) raised to 1.5 (evaluated in `muse.learn.v5.2` using
+deterministic fixed-point integer arithmetic so threshold decisions do not
+depend on x87 versus SSE intermediates). The count is then assigned to all retained
 alternatives ending at i at that site. This local diversity heuristic is
 encoding independent. It can still stop inside words. Real source endings
 always count, and worker block boundaries have no special meaning.

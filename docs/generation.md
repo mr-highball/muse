@@ -52,7 +52,9 @@ provide the prompt-conditioned distance bias during proposal scoring.
 
 A second solve can restrict the ending to the optimal complete leaf.
 Equal optima within `1e-12 × max(1, |best log score|)` have equal seeded
-shares across depths. Oversized independent equal-length terminals use the
+shares across depths. If that tightened solve cannot resolve, generation
+retains the feasible first-pass completion instead of degrading it to a
+contradiction. Oversized independent equal-length terminals use the
 same objective, sampling only among maximum-probability ties.
 
 Complete paths take precedence. If none finishes, retain the most output
@@ -84,12 +86,20 @@ evidence or a reader problem. `Unresolved` counts open nodes in the returned
 graph. `Uncertainty` is the largest local probability deficit, or one when no
 candidate exists. It is uncalibrated. `Diagnostics` keeps the budget type,
 lookup truncation, unavailable reads and detailed read status independent
-of completion. `SearchLimited` flags proposal capacity, exhausted backtracks
-or a higher-scoring prefix hitting the round limit even if another path
-finished. A limited lookup can still yield a complete reply.
+of completion. `SearchLimited` flags proposal capacity, exhausted backtracks, or a
+higher-scoring prefix or alternative blocked by `MaxRounds` or `MaxBytes`
+even if another path finished. In both `Generate` and `RefineGraph`, when
+`MaxBytes` excludes a stronger legal choice while a shorter alternative
+completes (including a root empty completion at `MaxBytes = 0`), the reply
+remains `grComplete` with `Diagnostics.Budget = gbBytes` and
+`Diagnostics.SearchLimited = True`; if only weaker over-budget alternatives
+were skipped, `Diagnostics.Budget` stays `gbNone` and `SearchLimited` stays
+`False`. A limited lookup can still yield a complete reply.
 `Reads` counts island activations across passes. Use Argo counters for I/O.
 
 Run `./build.ps1 -Tests ranking,collapse,sessions,pipeline`. The controlled
 crossing changes the vehicle, then the gate, while weather remains stable
 (`TCR → BCR → BOR`). Separate checks cover free generation, a masked dead
-end, a byte-bound detour, binary prefixes, open choices and a feedback cycle.
+end, a byte-bound detour, byte-limit diagnostic parity across free and
+refined paths, non-BFS lattice ordering, infeasible-owner fallback,
+exact-distance non-overlap, binary prefixes, open choices and a feedback cycle.

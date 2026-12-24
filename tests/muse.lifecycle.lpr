@@ -202,6 +202,8 @@ begin
   LAdaptiveBuilder := TLearningRevisionBuilder.Create(LSecondLimits);
   try
     LFirstFingerprint := LBuilder.Fingerprint;
+    Check(Pos('muse.learn.v5.2:', LFirstFingerprint) = 1,
+      'Learning fingerprint did not use muse.learn.v5.2 identity');
     Check(LSecondBuilder.Fingerprint = LFirstFingerprint,
       'Performance-only worker count changed the semantic fingerprint');
     SetLength(LSources, 1);
@@ -796,6 +798,9 @@ begin
       smIncremental), LSources, LRetry) and
       (LRetry.Status = ssAlreadyStaged),
       'Idempotent retry required its collected base sources: ' + LRetry.Message);
+    Check(not LManager.Stage(Request('orphan-child', 'raw-v2', 'v1',
+      smIncremental), [], LRetry) and (LRetry.Status = ssConflict),
+      'Empty incremental retry was accepted after base collection');
     Check(LManager.Release('orphan-child', rkLearningJob, 'retry-owner',
       LError), LError);
     Check(LManager.Collect(LCollection, LError),
@@ -893,6 +898,268 @@ begin
   end;
 end;
 
+procedure CheckIdentityAndCounters(const ARoot: String);
+const
+  CA: array[0..11] of Integer = (1, 3, 1, 4, 1, 6, 1, 2, 3, 1, 2, 4);
+  CB: array[0..11] of Integer = (6, 4, 4, 3, 3, 2, 2, 1, 1, 1, 1, 1);
+var
+  LArtifacts: TArgoRevisionArtifacts;
+  LBuilder: TLearningRevisionBuilder;
+  LBytes: RawByteString;
+  LError: String;
+  LFound: Boolean;
+  LIndex: Integer;
+  LCount: Integer;
+  LInfos: TRevisionInfos;
+  LLimits: TLearningLimits;
+  LLines: TStringList;
+  LManager: TRevisionManager;
+  LPublish: TPublicationReceipt;
+  LReader: TArgoStore;
+  LReceipt: TStageReceipt;
+  LRetry: TStageReceipt;
+  LRequest: TStageRequest;
+  LSources: TRevisionSources;
+  LStageFile: String;
+begin
+  Check(not DirectoryExists(ARoot), 'Identity state directory must be fresh');
+  LBytes := StringOfChar('Z', 2500) + 'ABCZBACZ';
+  for LIndex := 0 to 11 do
+  begin
+    for LCount := 1 + Ord(LIndex = 0) to CA[LIndex] do
+    begin
+      LBytes := LBytes + 'A' + AnsiChar(Ord('C') + LIndex) + 'Z';
+    end;
+    for LCount := 1 + Ord(LIndex = 0) to CB[LIndex] do
+    begin
+      LBytes := LBytes + 'B' + AnsiChar(Ord('C') + LIndex) + 'Z';
+    end;
+  end;
+  LLimits := DefaultLearningLimits;
+  LLimits.MaxSpan := 4;
+  LLimits.MaxDistance := 2;
+  LLimits.MaxEvidence := 32;
+  LLimits.MaxLinks := 128;
+  LLimits.Workers := 2;
+  LBuilder := TLearningRevisionBuilder.Create(LLimits);
+  LArtifacts := TArgoRevisionArtifacts.Create;
+  LManager := TRevisionManager.Create(ARoot, 'muse-identity', LBuilder,
+    LArtifacts);
+  try
+    SetLength(LSources, 1);
+    LSources[0] := Source('identity-sample', LBytes);
+    LRequest := Request('legacy-v51', '', '', smRebuild);
+    LRequest.ModelId := 'muse-identity';
+    Check(LManager.Stage(LRequest, LSources, LReceipt) and
+      (LReceipt.Status = ssStaged) and LReceipt.Validated,
+      'Could not stage adaptive identity fixture: ' + LReceipt.Message);
+    Check(LReceipt.Stats.Adaptive and (LReceipt.Stats.WorkersUsed >= 1) and
+      (LReceipt.Stats.InternalStops = 12) and (LReceipt.Stats.EvidenceBytes > 0),
+      'Adaptive v5.2 job counters were not propagated to TRevisionBuildStats');
+    Check(LManager.Stage(LRequest, LSources, LRetry) and
+      (LRetry.Status = ssAlreadyStaged) and
+      (LRetry.Stats.Adaptive = LReceipt.Stats.Adaptive) and
+      (LRetry.Stats.WorkersUsed = LReceipt.Stats.WorkersUsed) and
+      (LRetry.Stats.InternalStops = LReceipt.Stats.InternalStops) and
+      (LRetry.Stats.EvidenceBytes = LReceipt.Stats.EvidenceBytes),
+      'Adaptive v5.2 job counters did not survive stage metadata retry');
+    Check(LManager.ListRevisions(LInfos, LError) and (Length(LInfos) = 1) and
+      LInfos[0].Stats.Adaptive and
+      (LInfos[0].Stats.WorkersUsed = LReceipt.Stats.WorkersUsed) and
+      (LInfos[0].Stats.InternalStops = 12) and
+      (LInfos[0].Stats.EvidenceBytes = LReceipt.Stats.EvidenceBytes),
+      'Adaptive v5.2 job counters were not exposed by ListRevisions');
+
+    { Simulate a stage persisted by the prior muse.learn.v5.1 algorithm. }
+    LStageFile := NativePath(IncludeTrailingPathDelimiter(LManager.ModelRoot) +
+      'lifecycle' + PathDelim + 'legacy-v51.stage');
+    LLines := TStringList.Create;
+    try
+      LLines.LoadFromFile(LStageFile, TEncoding.UTF8);
+      LLines.Values['builder'] := StringReplace(LLines.Values['builder'],
+        'muse.learn.v5.2:', 'muse.learn.v5.1:', []);
+      LLines.SaveToFile(LStageFile, TEncoding.UTF8);
+    finally
+      LLines.Free;
+    end;
+
+    Check(not LManager.Stage(LRequest, LSources, LRetry) and
+      (LRetry.Status = ssConflict),
+      'v5.2 retry reused a stage created with muse.learn.v5.1 identity');
+    LReader := TArgoStore.Create(LManager.ModelRoot, 'legacy-v51', 8);
+    try
+      Check((LReader.OpenStatus = rsReady) and
+        (LReader.FullValidation(LError) = rsReady) and
+        (LReader.IslandCount > 0),
+        'Old muse.learn.v5.1 immutable revision stopped being readable: ' + LError);
+    finally
+      LReader.Free;
+    end;
+    Check(LManager.Publish('legacy-v51', '', LPublish, 'tester') and
+      (LPublish.Status = psPublished),
+      'Old muse.learn.v5.1 revision could not remain publishable');
+    LRequest := Request('fresh-v52', '', 'legacy-v51', smRebuild);
+    LRequest.ModelId := 'muse-identity';
+    Check(LManager.Stage(LRequest, LSources, LRetry) and
+      (LRetry.Status = ssStaged) and LRetry.Validated,
+      'Explicit new revision ID failed under muse.learn.v5.2: ' + LRetry.Message);
+    Check(LManager.ListRevisions(LInfos, LError) and (Length(LInfos) = 2),
+      'Could not list legacy and upgraded revisions: ' + LError);
+    LFound := False;
+    for LIndex := 0 to High(LInfos) do
+    begin
+      if (LInfos[LIndex].RevisionId = 'legacy-v51') and
+        (Pos('muse.learn.v5.1:', LInfos[LIndex].BuilderFingerprint) = 1) then
+      begin
+        LFound := True;
+      end;
+    end;
+    Check(LFound, 'Legacy v5.1 builder fingerprint was not preserved in listing');
+  finally
+    LManager.Free;
+    LArtifacts.Free;
+    LBuilder.Free;
+  end;
+end;
+
+procedure CheckIncrementalRetryAndCorruption(const ARoot: String);
+var
+  LArtifacts: TArgoRevisionArtifacts;
+  LAudit: TAuditEntries;
+  LAuditFile: String;
+  LBuilder: TLearningRevisionBuilder;
+  LCollection: TCollectionReceipt;
+  LDefaultFile: String;
+  LError: String;
+  LInfos: TRevisionInfos;
+  LManager: TRevisionManager;
+  LPublish: TPublicationReceipt;
+  LReceipt: TStageReceipt;
+  LRetry: TStageReceipt;
+  LRequest: TStageRequest;
+  LSources: TRevisionSources;
+begin
+  Check(not DirectoryExists(ARoot), 'Retry/corruption state directory must be fresh');
+  LBuilder := NewBuilder;
+  LArtifacts := TArgoRevisionArtifacts.Create;
+  LManager := TRevisionManager.Create(ARoot, 'muse-retry', LBuilder, LArtifacts);
+  try
+    SetLength(LSources, 1);
+    LSources[0] := Source('c1', 'alpha');
+    LRequest := Request('inc-v1', '', '', smRebuild);
+    LRequest.ModelId := 'muse-retry';
+    Check(LManager.Stage(LRequest, LSources, LReceipt),
+      'Could not stage inc-v1: ' + LReceipt.Message);
+    Check(LManager.Publish('inc-v1', '', LPublish, 'tester'),
+      'Could not publish inc-v1');
+
+    SetLength(LSources, 2);
+    LSources[0] := Source('c2', 'beta');
+    LSources[1] := Source('c3', 'gamma');
+    LRequest := Request('inc-v2', 'inc-v1', 'inc-v1', smIncremental);
+    LRequest.ModelId := 'muse-retry';
+    Check(LManager.Stage(LRequest, LSources, LReceipt) and
+      (LReceipt.Status = ssStaged), 'Could not stage inc-v2: ' + LReceipt.Message);
+
+    Check(not LManager.Stage(LRequest, [], LRetry) and
+      (LRetry.Status = ssConflict),
+      'Empty smIncremental retry was accepted as ssAlreadyStaged');
+    Check(not LManager.Stage(LRequest, Copy(LSources, 0, 1), LRetry) and
+      (LRetry.Status = ssConflict),
+      'Subset smIncremental retry was accepted as ssAlreadyStaged');
+    SetLength(LSources, 1);
+    LSources[0] := Source('c1', 'alpha');
+    Check(not LManager.Stage(LRequest, LSources, LRetry) and
+      (LRetry.Status = ssConflict),
+      'Base-only smIncremental retry was accepted as ssAlreadyStaged');
+    SetLength(LSources, 2);
+    LSources[0] := Source('c3', 'gamma');
+    LSources[1] := Source('c2', 'beta');
+    Check(not LManager.Stage(LRequest, LSources, LRetry) and
+      (LRetry.Status = ssConflict),
+      'Reordered smIncremental retry was accepted as ssAlreadyStaged');
+    LSources[0] := Source('c2', 'beta-modified');
+    LSources[1] := Source('c3', 'gamma');
+    Check(not LManager.Stage(LRequest, LSources, LRetry) and
+      (LRetry.Status = ssConflict),
+      'Modified-payload smIncremental retry was accepted as ssAlreadyStaged');
+    LSources[0] := Source('c2', 'beta');
+    LSources[1] := Source('c3', 'gamma');
+    Check(LManager.Stage(LRequest, LSources, LRetry) and
+      (LRetry.Status = ssAlreadyStaged) and LRetry.Validated,
+      'Exact ordered smIncremental retry failed: ' + LRetry.Message);
+
+    LRequest := Request('inc-empty', 'inc-v1', 'inc-v1', smIncremental);
+    LRequest.ModelId := 'muse-retry';
+    Check(LManager.Stage(LRequest, [], LReceipt) and (LReceipt.Status = ssStaged),
+      'Could not stage empty incremental revision');
+    Check(LManager.Stage(LRequest, [], LRetry) and
+      (LRetry.Status = ssAlreadyStaged),
+      'Exact empty smIncremental retry failed');
+    SetLength(LSources, 1);
+    LSources[0] := Source('c1', 'alpha');
+    Check(not LManager.Stage(LRequest, LSources, LRetry) and
+      (LRetry.Status = ssConflict),
+      'Non-empty retry matched an empty incremental stage');
+
+    LDefaultFile := NativePath(IncludeTrailingPathDelimiter(LManager.ModelRoot) +
+      'lifecycle' + PathDelim + 'default');
+    SaveResult(LDefaultFile, 'BAD..ID');
+    Check(LManager.DefaultRevision = '',
+      'Corrupt lifecycle/default did not fail cleanly in DefaultRevision');
+    Check(LManager.IsRetained('inc-v1'),
+      'Corrupt lifecycle/default did not fail closed in IsRetained');
+    Check(not LManager.ListRevisions(LInfos, LError) and
+      (Length(LInfos) = 0) and (LError <> ''),
+      'Corrupt lifecycle/default did not return a clean ListRevisions error');
+    Check(not LManager.Collect(LCollection, LError) and (LError <> ''),
+      'Corrupt lifecycle/default did not return a clean Collect error');
+    Check(not LManager.Publish('inc-v2', 'inc-v1', LPublish, 'tester') and
+      (LPublish.Status = psInvalidPublication) and (LPublish.Message <> ''),
+      'Corrupt lifecycle/default did not return a clean Publish error');
+    Check(not LManager.Rollback('inc-v1', 'inc-v1', LPublish, 'tester') and
+      (LPublish.Status = psInvalidPublication) and (LPublish.Message <> ''),
+      'Corrupt lifecycle/default did not return a clean Rollback error');
+    LRequest := Request('after-corrupt', '', 'inc-v1', smRebuild);
+    LRequest.ModelId := 'muse-retry';
+    Check(not LManager.Stage(LRequest, LSources, LRetry) and
+      (LRetry.Status = ssInvalid) and (LRetry.Message <> ''),
+      'Corrupt lifecycle/default did not return a clean Stage error');
+
+    TFileStream.Create(LDefaultFile, fmCreate).Free;
+    Check(not LManager.ListRevisions(LInfos, LError) and (LError <> '') and
+      not LManager.Collect(LCollection, LError) and LManager.IsRetained('inc-v1'),
+      'Truncated zero-byte lifecycle/default did not fail closed');
+    Check(SysUtils.DeleteFile(LDefaultFile) and CreateDir(LDefaultFile),
+      'Could not replace lifecycle/default with a directory');
+    Check(not LManager.ListRevisions(LInfos, LError) and (LError <> '') and
+      not LManager.Collect(LCollection, LError) and LManager.IsRetained('inc-v1'),
+      'Directory-substituted lifecycle/default did not fail closed');
+    Check(RemoveDir(LDefaultFile),
+      'Could not remove lifecycle/default test directory');
+
+    SaveResult(LDefaultFile, 'inc-v1');
+    LAuditFile := NativePath(IncludeTrailingPathDelimiter(LManager.ModelRoot) +
+      'lifecycle' + PathDelim + 'audit');
+    SaveResult(LAuditFile, 'not-a-timestamp|tester|stage||inc-v1|staged');
+    Check(not LManager.ListAudit(LAudit, LError) and
+      (Length(LAudit) = 0) and (LError <> ''),
+      'Corrupt audit timestamp raised or returned partial entries');
+    SaveResult(LAuditFile, '1|tester|stage|BAD..ID|inc-v1|staged');
+    Check(not LManager.ListAudit(LAudit, LError) and
+      (Length(LAudit) = 0) and (LError <> ''),
+      'Corrupt audit revision ID raised or returned partial entries');
+    SaveResult(LAuditFile, 'broken-row');
+    Check(not LManager.ListAudit(LAudit, LError) and
+      (Length(LAudit) = 0) and (LError <> ''),
+      'Truncated audit row returned partial entries');
+  finally
+    LManager.Free;
+    LArtifacts.Free;
+    LBuilder.Free;
+  end;
+end;
+
 begin
   if (ParamCount > 0) and (ParamStr(1) = '--hold-lock') then
   begin
@@ -916,6 +1183,8 @@ begin
   CheckBuilderCacheControls;
   CheckConsolidatedRevision(ParamStr(1) + '-groups');
   RunLifecycle(ParamStr(1));
+  CheckIdentityAndCounters(ParamStr(1) + '-identity');
+  CheckIncrementalRetryAndCorruption(ParamStr(1) + '-retry-corrupt');
   CheckLongPaths(ParamStr(1) + '-long');
   WriteLn('PASS Muse revision lifecycle');
 end.

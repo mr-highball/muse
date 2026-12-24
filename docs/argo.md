@@ -49,19 +49,26 @@ decoders accept only an absent suffix or the complete 12-byte suffix.
 ## Writing and opening
 
 `TArgoWriter.WriteModel` validates the complete model before its first object
-write: positive unique island IDs, unique spans, existing link targets, required
-cues and nonnegative, consistent evidence counters. It writes
-content-addressed objects first, then publishes
-the revision manifest with a rename. An existing revision is never replaced.
-Failure before the rename leaves the previous revisions readable. It can leave
-unreferenced immutable objects, which later collection can remove safely.
+write: positive unique island IDs, unique spans, existing link targets, link
+target ownership for every nonempty emitted value (empty terminal values
+represent end-of-reply links), required cues and nonnegative, consistent
+evidence counters. It writes content-addressed objects first, then publishes
+the revision manifest with a non-overwriting atomic placement (`RenameFile` on
+Windows and `fpLink` + `fpUnlink` on POSIX). An existing revision is never
+replaced. Failure before publication leaves the previous revisions readable. It
+can leave unreferenced immutable objects, which later collection can remove
+safely.
 
 `TArgoStore.Create(root, revision, capacity)` acquires a revision pin for the
 reader lifetime before loading the manifest. The transport constructor uses
 `IArgoRevisionPinTransport` when the peer supplies it.
 `OpenStatus` distinguishes missing, unavailable, damaged and incompatible data.
-`FindSpan` and `ReadIsland` return the same status vocabulary. Paths and offsets
-do not cross the public reader boundary.
+`FindSpan`, `ReadIsland` and `ListIslandIDs` return the same status vocabulary
+and provide overloads with operation-local `out AError: String` details so
+concurrent readers on one store do not rely only on shared `LastError`. Manifest
+island counts are bounded against `CMaximumIslandItems` at open, and
+`ListIslandIDs` grows output incrementally from validated leaf entries. Paths
+and offsets do not cross the public reader boundary.
 
 The alternate constructor accepts `IArgoArtifactTransport`. The transport reads
 an exact revision, object kind, object ID and byte range with an expected total
@@ -86,7 +93,8 @@ hits do not add transport bytes. Damaged or incomplete content never enters the
 cache.
 
 `FullValidation` explicitly walks both indexes and every island artifact, checks
-root-to-leaf range agreement, span ownership, link targets and manifest totals,
+root-to-leaf range agreement, span ownership, link targets (including that each
+target island owns any nonempty emitted link value) and manifest totals,
 and verifies every referenced size and digest. Wrong-kind pages are rejected
 before cache admission. A damaged pack slice evicts that pack only, preserving
 unrelated warm entries. Normal reads remain demand-driven. Staging and publication
@@ -105,21 +113,31 @@ revision is refused. Writing and pin acquisition take a shared cross-process
 `<root>/storage.lease`; removal and collection take it exclusively. Pin release
 is a lock-free deletion after the reader has stopped using the revision, so an
 exclusive collection cannot turn reader destruction into a leaked busy pin.
+`IsRevisionPinned`, `LoadPinnedRevisions`, `ListPinRecords` and
+`CollectUnreferencedArtifacts` share one fail-closed pin iterator: directories,
+non-directory pin paths, enumeration errors, invalid filenames and malformed or
+unreadable pin files all fail closed. Transient sharing or delete-pending open
+errors are retried within a small bound, and an entry is skipped only after
+confirmed disappearance (neither file nor directory exists).
 Lifecycle mutation takes its writer lease first and the storage lease second.
 The storage layer never takes the lifecycle lease. The writer lease is OS-owned.
-Pin files are durable and can outlive
-a crashed reader. Follow the [pin recovery procedure](remote.md) before
-retiring a stale pin.
+Pin files are durable (supporting optional operation-bound idempotent records
+with `op=<owner-digest>|<operation-id>`) and can outlive a crashed reader.
+Use `TArgoWriter.ListPinRecords` to inspect active pins and
+`TArgoWriter.RecoverOrphanPin` for explicit, audited orphan recovery
+(`pins/recovery.audit`) after confirming the reader is dead; pins never expire
+automatically.
 
 `ListPinnedRevisions` returns a sorted, validated snapshot under the shared
 storage lease. Remote allowlist reloads use it to ensure every live reader's
 revision remains exported. `AcquirePinnedRevisionGuard` returns the same
 snapshot while retaining an exclusive lease through the caller's atomic
-allowlist swap; new pins cannot appear in that interval. Remote code takes its
-own source lock before this guard and never waits on that source lock while the
-guard is held. `ListRevisions` returns canonical manifest-backed revision IDs without exposing
-the private directory layout. This lets lifecycle recovery find publication
-orphans after a crash.
+allowlist swap; new pins cannot appear in that interval. Remote peers isolate
+control-plane reload/pin locking (`FControlLock -> storage.lease ->
+FEntriesLock`) from the microsecond `FEntriesLock` used by artifact reads so a
+blocked reload cannot stall unrelated artifact traffic. `ListRevisions` returns
+canonical manifest-backed revision IDs without exposing the private directory
+layout. This lets lifecycle recovery find publication orphans after a crash.
 
 ## Scaling probe
 

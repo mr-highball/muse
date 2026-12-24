@@ -719,6 +719,74 @@ begin
   end;
 end;
 
+procedure CheckSpatialArithmetic;
+var
+  LA: TIslandPosition;
+  LB: TIslandPosition;
+  LC: TIslandPosition;
+begin
+  LA.X := -2000000000;
+  LA.Y := 0;
+  LA.Z := 0;
+  LA.Placed := True;
+  LB.X := 2000000000;
+  LB.Y := 0;
+  LB.Z := 0;
+  LB.Placed := True;
+  Check(IslandDistance(LA, LB) = High(Integer),
+    'Wide axis IslandDistance did not clamp cleanly');
+
+  LA.X := -800000000;
+  LA.Y := -800000000;
+  LA.Z := -800000000;
+  LB.X := 800000000;
+  LB.Y := 800000000;
+  LB.Z := 800000000;
+  Check(IslandDistance(LA, LB) = High(Integer),
+    'Wide diagonal IslandDistance did not clamp cleanly');
+
+  LA.X := Low(Integer);
+  LA.Y := Low(Integer);
+  LA.Z := Low(Integer);
+  LB.X := High(Integer);
+  LB.Y := High(Integer);
+  LB.Z := High(Integer);
+  Check(IslandDistance(LA, LB) = High(Integer),
+    'Extreme Int32 IslandDistance did not clamp cleanly');
+
+  LA.X := 0;
+  LA.Y := 0;
+  LA.Z := 0;
+  LB.X := 3;
+  LB.Y := 4;
+  LB.Z := 0;
+  Check(IslandDistance(LA, LB) = 5, 'Exact 3-4-5 IslandDistance failed');
+
+  LA.X := -1000000;
+  LA.Y := -1000000;
+  LA.Z := -1000000;
+  LB.X := 1000000;
+  LB.Y := 1000000;
+  LB.Z := 1000000;
+  Check(IslandDistance(LA, LB) = 3464101,
+    'Integer cube diagonal IslandDistance mismatch');
+
+  LA.X := 10;
+  LA.Y := 20;
+  LA.Z := 30;
+  LB.X := 40;
+  LB.Y := 50;
+  LB.Z := 60;
+  LC := Centroid(LA, LB, 0, 0);
+  Check((not LC.Placed) and (LC.X = 0) and (LC.Y = 0) and (LC.Z = 0),
+    'Zero-mass Centroid did not return unplaced origin');
+  LC := Centroid(LA, LB, -1, 5);
+  Check(not LC.Placed, 'Negative-mass Centroid did not return unplaced origin');
+  LC := Centroid(LA, LB, 1, 2);
+  Check(LC.Placed and (LC.X = 30) and (LC.Y = 40) and (LC.Z = 50),
+    'Weighted Centroid calculation mismatch');
+end;
+
 begin
   CheckRollingEvidence;
   CheckConditionalLinks;
@@ -728,6 +796,7 @@ begin
   CheckLimits;
   CheckConsolidation;
   CheckSpatialLearning;
+  CheckSpatialArithmetic;
   if ParamCount = 1 then
   begin
     MeasurePrefix(ParamStr(1));

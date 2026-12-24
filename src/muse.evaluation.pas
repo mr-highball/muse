@@ -106,18 +106,23 @@ begin
   begin
     Exit;
   end;
-  if ALink.Given = '' then
-  begin
-    Exit(1);
-  end;
   if ALink.ExactDistance then
   begin
+    if (ALink.Given = '') or (ALink.MaxDistance <= 0) then
+    begin
+      Exit;
+    end;
     LPosition := LEnd - ALink.MaxDistance + 1;
-    if (LPosition > 0) and (Copy(APrompt, LPosition, Length(ALink.Given)) = ALink.Given) then
+    if (LPosition > 0) and (LPosition + Length(ALink.Given) - 1 <= LEnd) and
+      (Copy(APrompt, LPosition, Length(ALink.Given)) = ALink.Given) then
     begin
       Exit(1 / (1 + 0.005 * ALink.MaxDistance));
     end;
     Exit;
+  end;
+  if ALink.Given = '' then
+  begin
+    Exit(1);
   end;
   { The cue cannot also be its own preceding condition. Allow one extra
     intervening byte at inference for a previously unseen separator. }

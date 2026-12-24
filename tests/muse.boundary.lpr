@@ -15,21 +15,68 @@ uses
   muse.checks,
   muse.internal.bytes;
 
+function DirectiveMarker(const ASource: String;
+  const AStart, AEnd: Integer): Char;
+var
+  LIndex: Integer;
+  LName: String;
+begin
+  LIndex := AStart;
+  while (LIndex <= AEnd) and (ASource[LIndex] in [' ', #9, #10, #13]) do
+  begin
+    Inc(LIndex);
+  end;
+  LName := '';
+  while (LIndex <= AEnd) and
+    (ASource[LIndex] in ['a'..'z', 'A'..'Z', '0'..'9', '_']) do
+  begin
+    LName := LName + LowerCase(ASource[LIndex]);
+    Inc(LIndex);
+  end;
+  if (LName = 'if') or (LName = 'ifdef') or
+    (LName = 'ifndef') or (LName = 'ifopt') then
+  begin
+    Result := #1;
+  end
+  else if LName = 'else' then
+  begin
+    Result := #2;
+  end
+  else if LName = 'elseif' then
+  begin
+    Result := #3;
+  end
+  else if (LName = 'endif') or (LName = 'ifend') then
+  begin
+    Result := #4;
+  end
+  else
+  begin
+    Result := ' ';
+  end;
+end;
+
 function PascalCode(const ASource: String): String;
 var
   LCharacter: Char;
+  LDirectiveStart: Integer;
   LIndex: Integer;
   LState: Integer;
 begin
   Result := ASource;
   LState := 0;
+  LDirectiveStart := 0;
   LIndex := 1;
   while LIndex <= Length(Result) do
   begin
     LCharacter := Result[LIndex];
     case LState of
       0:
-        if LCharacter = '''' then
+        if LCharacter in [#1..#4] then
+        begin
+          Result[LIndex] := ' ';
+        end
+        else if LCharacter = '''' then
         begin
           Result[LIndex] := ' ';
           LState := 1;
@@ -37,6 +84,14 @@ begin
         else if LCharacter = '{' then
         begin
           Result[LIndex] := ' ';
+          if (LIndex < Length(Result)) and (Result[LIndex + 1] = '$') then
+          begin
+            LDirectiveStart := LIndex + 2;
+          end
+          else
+          begin
+            LDirectiveStart := 0;
+          end;
           LState := 2;
         end
         else if (LCharacter = '(') and (LIndex < Length(Result)) and
@@ -44,6 +99,14 @@ begin
         begin
           Result[LIndex] := ' ';
           Result[LIndex + 1] := ' ';
+          if (LIndex + 2 <= Length(Result)) and (Result[LIndex + 2] = '$') then
+          begin
+            LDirectiveStart := LIndex + 3;
+          end
+          else
+          begin
+            LDirectiveStart := 0;
+          end;
           Inc(LIndex);
           LState := 3;
         end
@@ -76,6 +139,12 @@ begin
           Result[LIndex] := ' ';
           if LCharacter = '}' then
           begin
+            if LDirectiveStart > 0 then
+            begin
+              Result[LIndex] := DirectiveMarker(ASource, LDirectiveStart,
+                LIndex - 1);
+            end;
+            LDirectiveStart := 0;
             LState := 0;
           end;
         end;
@@ -86,6 +155,12 @@ begin
             (Result[LIndex + 1] = ')') then
           begin
             Result[LIndex + 1] := ' ';
+            if LDirectiveStart > 0 then
+            begin
+              Result[LIndex + 1] := DirectiveMarker(ASource, LDirectiveStart,
+                LIndex - 1);
+            end;
+            LDirectiveStart := 0;
             Inc(LIndex);
             LState := 0;
           end;
@@ -103,13 +178,45 @@ begin
   end;
 end;
 
+type
+  TUsesStates = record
+    InUses: Boolean;
+    OutsideUses: Boolean;
+  end;
+
+  TBranchFrame = record
+    EntryStates: TUsesStates;
+    ExitStates: TUsesStates;
+    HasElse: Boolean;
+  end;
+
+function MergeStates(const ALeft, ARight: TUsesStates): TUsesStates;
+begin
+  Result.InUses := ALeft.InUses or ARight.InUses;
+  Result.OutsideUses := ALeft.OutsideUses or ARight.OutsideUses;
+end;
+
+function IsNonUsesKeyword(const AToken: String): Boolean;
+begin
+  Result := (AToken = 'const') or (AToken = 'type') or (AToken = 'var') or
+    (AToken = 'resourcestring') or (AToken = 'threadvar') or
+    (AToken = 'procedure') or (AToken = 'function') or
+    (AToken = 'constructor') or (AToken = 'destructor') or
+    (AToken = 'operator') or (AToken = 'property') or (AToken = 'class') or
+    (AToken = 'begin') or (AToken = 'implementation') or
+    (AToken = 'initialization') or (AToken = 'finalization') or
+    (AToken = 'end');
+end;
+
 procedure CheckSourceText(const APath, ASource: String);
 var
+  LActive: TUsesStates;
   LCode: String;
   LDependency: String;
-  LInUses: Boolean;
   LIndex: Integer;
+  LStack: array of TBranchFrame;
   LStart: Integer;
+  LTop: Integer;
 begin
   if Pos('src' + PathDelim + 'internal' + PathDelim,
       LowerCase(APath)) = 1 then
@@ -117,10 +224,53 @@ begin
     Exit;
   end;
   LCode := LowerCase(PascalCode(ASource));
-  LInUses := False;
+  LActive.InUses := False;
+  LActive.OutsideUses := True;
+  LStack := nil;
   LIndex := 1;
   while LIndex <= Length(LCode) do
   begin
+    if LCode[LIndex] = #1 then
+    begin
+      LTop := Length(LStack);
+      SetLength(LStack, LTop + 1);
+      LStack[LTop].EntryStates := LActive;
+      LStack[LTop].ExitStates.InUses := False;
+      LStack[LTop].ExitStates.OutsideUses := False;
+      LStack[LTop].HasElse := False;
+      Inc(LIndex);
+      Continue;
+    end;
+    if (LCode[LIndex] = #2) or (LCode[LIndex] = #3) then
+    begin
+      if Length(LStack) > 0 then
+      begin
+        LTop := High(LStack);
+        LStack[LTop].ExitStates := MergeStates(LStack[LTop].ExitStates, LActive);
+        if LCode[LIndex] = #2 then
+        begin
+          LStack[LTop].HasElse := True;
+        end;
+        LActive := LStack[LTop].EntryStates;
+      end;
+      Inc(LIndex);
+      Continue;
+    end;
+    if LCode[LIndex] = #4 then
+    begin
+      if Length(LStack) > 0 then
+      begin
+        LTop := High(LStack);
+        LActive := MergeStates(LStack[LTop].ExitStates, LActive);
+        if not LStack[LTop].HasElse then
+        begin
+          LActive := MergeStates(LActive, LStack[LTop].EntryStates);
+        end;
+        SetLength(LStack, LTop);
+      end;
+      Inc(LIndex);
+      Continue;
+    end;
     if LCode[LIndex] in ['a'..'z', '_'] then
     begin
       LStart := LIndex;
@@ -129,11 +279,16 @@ begin
       until (LIndex > Length(LCode)) or
         not (LCode[LIndex] in ['a'..'z', '0'..'9', '_', '.']);
       LDependency := Copy(LCode, LStart, LIndex - LStart);
-      if not LInUses then
+      if LDependency = 'uses' then
       begin
-        LInUses := LDependency = 'uses';
+        LActive.InUses := True;
+        LActive.OutsideUses := False;
       end
-      else
+      else if LActive.OutsideUses and IsNonUsesKeyword(LDependency) then
+      begin
+        LActive.InUses := False;
+      end
+      else if LActive.InUses then
       begin
         Check(Pos('wfc', LDependency) <> 1,
           APath + ' imports the WFC dependency outside src/internal');
@@ -148,9 +303,10 @@ begin
       end;
       Continue;
     end;
-    if LInUses and (LCode[LIndex] = ';') then
+    if LActive.InUses and (LCode[LIndex] = ';') then
     begin
-      LInUses := False;
+      LActive.InUses := False;
+      LActive.OutsideUses := True;
     end;
     Inc(LIndex);
   end;
@@ -225,8 +381,43 @@ begin
     'wfc;' + #10 + 'implementation end.');
   MustReject('unit bad; interface uses' + #10 + '// ;' + #10 +
     'wfc;' + #10 + 'implementation end.');
+  MustReject('unit bad; interface implementation uses ' +
+    '{$IFDEF MSWINDOWS} Windows; {$ELSE} wfc; {$ENDIF} end.');
+  MustReject('unit bad; interface implementation uses ' +
+    '(*$IFDEF MSWINDOWS*) Windows; (*$ELSE*) wfc; (*$ENDIF*) end.');
+  MustReject('unit bad; interface implementation uses ' +
+    '{$IFDEF WINDOWS} SysUtils; {$ELSE} Classes, {$ENDIF} ' +
+    '{$IFNDEF WINDOWS} wfc; {$ENDIF} end.');
+  MustReject('unit bad; interface implementation uses ' +
+    '{$IFDEF A} SysUtils, {$IFDEF B} Classes; {$ELSE} StrUtils, {$ENDIF} ' +
+    '{$ELSE} Math; {$ENDIF} wfc; end.');
+  MustReject('unit bad; interface implementation uses ' +
+    '{$IFDEF A} SysUtils; {$ELSEIF Defined(B)} wfc; {$ELSE} Math; {$ENDIF} end.');
+  MustReject('unit bad; interface implementation uses ' +
+    '{$IFDEF A} SysUtils; {$ELSEIF Defined(B)} Classes; {$ENDIF} wfc; end.');
+  MustReject('unit bad; interface implementation uses ' +
+    '{$IFDEF A} SysUtils; {$ENDIF} wfc; end.');
   CheckSourceText('tests' + PathDelim + 'synthetic.lpr',
     'program good; uses SysUtils; begin WriteLn(''wfc;''); end.');
+  CheckSourceText('tests' + PathDelim + 'synthetic.lpr',
+    'unit good; interface implementation uses ' +
+    '{$IFDEF WINDOWS} SysUtils; const wfc = 1; {$ELSE} Classes; {$ENDIF} end.');
+  CheckSourceText('tests' + PathDelim + 'synthetic.lpr',
+    'unit good; interface implementation uses ' +
+    '{$IFDEF MSWINDOWS} Windows; {$ELSE} BaseUnix; {$ENDIF} ' +
+    'const wfc = 1; end.');
+  CheckSourceText('tests' + PathDelim + 'synthetic.lpr',
+    'unit good; interface implementation ' +
+    '{$IFDEF MSWINDOWS} uses Windows; {$ELSE} uses BaseUnix; {$ENDIF} ' +
+    'const wfc = 1; end.');
+  CheckSourceText('tests' + PathDelim + 'synthetic.lpr',
+    'unit good; interface implementation uses ' +
+    '{$IFDEF A} SysUtils, {$IFDEF B} Classes; {$ELSE} StrUtils; {$ENDIF} ' +
+    '{$ELSE} Math; {$ENDIF} const wfc = 1; end.');
+  CheckSourceText('tests' + PathDelim + 'synthetic.lpr',
+    'unit good; interface implementation uses ' +
+    '{$IFDEF A} SysUtils; {$ELSEIF Defined(B)} Classes; {$ELSE} Math; {$ENDIF} ' +
+    'const wfc = 1; end.');
 end;
 
 procedure CheckCodec;

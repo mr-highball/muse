@@ -128,7 +128,8 @@ var
   LOwner: Integer;
   LBoundary: Integer;
   LRoute: Integer;
-  I, J: Integer;
+  I: Integer;
+  J: Integer;
 
   procedure Connect(const ACell, AAxis, ANext: Integer); inline;
   begin
@@ -160,8 +161,19 @@ begin
   { Compile straight into the pinned WFC numeric kernel. The string facade
     rebuilds both dense relations by scanning rule lists for every pair.
     Keep this dependency and all six direction indices inside the adapter. }
-  LLast := AStates[High(AStates)].Layer + 1;
-  if (LLast < 1) or (LLast > Length(AStates)) then
+  LLast := 0;
+  for I := 0 to High(AStates) do
+  begin
+    if (AStates[I].Layer < 0) or (AStates[I].Layer >= Length(AStates)) then
+    begin
+      Exit(csContradiction);
+    end;
+    if AStates[I].Layer + 1 > LLast then
+    begin
+      LLast := AStates[I].Layer + 1;
+    end;
+  end;
+  if LLast < 1 then
   begin
     Exit(csContradiction);
   end;

@@ -224,6 +224,10 @@ begin
     AStats.PrunedEvidence := LResult.PrunedEvidence;
     AStats.PrunedLinks := LResult.PrunedLinks;
     AStats.DroppedProvenance := LResult.DroppedProvenance;
+    AStats.Adaptive := LResult.Adaptive;
+    AStats.WorkersUsed := LResult.WorkersUsed;
+    AStats.InternalStops := LResult.InternalStops;
+    AStats.EvidenceBytes := LResult.EvidenceBytes;
     for LIsland in AIslands do
     begin
       Inc(AStats.LinkCount, Length(LIsland.Links));

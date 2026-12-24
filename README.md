@@ -51,7 +51,7 @@ The script resolves `fpc` from PATH. Set `FPC` or supply `-Compiler` to select
 another executable. The explicit parameter takes precedence. In a Git checkout
 the build checks the WFC revision against the repository's gitlink.
 
-The default build runs all thirteen native test programs with assertions, range,
+The default build runs all fourteen native test programs with assertions, range,
 overflow and I/O checks. Use `-Rebuild` to recompile every program and its
 units from source. `-Win64` requires an installed Windows x64 FPC target.
 Add `-CompileScaleProbes` to compile the three optional measurement tools.

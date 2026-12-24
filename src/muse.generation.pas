@@ -189,7 +189,9 @@ end;
 function Available(const AActive: TActivation; const ACue: RawByteString;
   const AHistory, ADomain: TMuseSpans; const ARemaining: Integer;
   out AChoices: TPredictions; var ABudget: TGenerationBudget;
-  const AInitial: Boolean = True; const AInputLength: Integer = -1): TGenerationReason;
+  out ATooLongScore: Double; const AInitial: Boolean = True;
+  const AInputLength: Integer = -1;
+  const ATerminal: Integer = -1): TGenerationReason;
 var
   LItem: TPrediction;
   LItems: TPredictions;
@@ -200,8 +202,10 @@ var
   LLastCue: RawByteString;
   LTier: Integer;
   LIndex: Integer;
+  LSkipMass: Double;
 begin
   AChoices := nil;
+  ATooLongScore := NegInfinity;
   LItems := PredictWithBackoff(AActive.Islands, ACue, AHistory, AInputLength);
   if Length(LItems) = 0 then
   begin
@@ -250,6 +254,20 @@ begin
     if Length(LItem.Link.Value) > ARemaining then
     begin
       LTooLong := True;
+      if ATerminal < 0 then
+      begin
+        LSkipMass := LItem.Probability *
+          Max(LItem.StopChance, 1.0 - LItem.StopChance);
+      end
+      else
+      begin
+        LSkipMass := SegmentScore(LItem.Probability, LItem.StopChance,
+          ATerminal <> 0);
+      end;
+      if LSkipMass > 0 then
+      begin
+        ATooLongScore := Max(ATooLongScore, Ln(LSkipMass));
+      end;
       Continue;
     end;
     if LCount = Length(AChoices) then
@@ -342,6 +360,7 @@ type
     Node: TReplyNode;
     Text: RawByteString;
     LogScore: Double;
+    OwnerValid: Boolean;
   end;
   TProposals = array of TProposal;
 
@@ -355,13 +374,16 @@ var
   LParent: Integer;
   LBest: Integer;
   LLeaf: Integer;
+  LFallback: Integer;
   LDepth: Integer;
   LComplete: Double;
+  LHasTerminal: Boolean;
   LTolerance: Double;
   LTie: Integer;
   LTies: Integer;
   LRequired: Integer;
   LFrontier: Double;
+  LByteFrontier: Double;
   LSearchBudget: TGenerationBudget;
   LTruncated: Boolean;
   LReason: TGenerationReason;
@@ -441,11 +463,18 @@ var
     LStates[LCount].Layer := LDepth;
     LStates[LCount].Weight := LScore;
     LStates[LCount].Terminal := AStop;
+    LPaths[LCount].OwnerValid := ((AParent < 0) or LPaths[AParent].OwnerValid) and
+      (not LStates[LCount].FollowsValue or
+      (LStates[AParent].Target = LStates[LCount].Source));
     if AStop then
     begin
-      LComplete := Max(LComplete, LPaths[LCount].LogScore);
+      LHasTerminal := True;
+      if LPaths[LCount].OwnerValid then
+      begin
+        LComplete := Max(LComplete, LPaths[LCount].LogScore);
+      end;
     end
-    else if PreferPartial(LCount, LBest) then
+    else if LPaths[LCount].OwnerValid and PreferPartial(LCount, LBest) then
     begin
       LBest := LCount;
       LBudget := gbRounds;
@@ -463,6 +492,8 @@ var
     LChoice: TPrediction;
     LMask: TMuseSpans;
     LRemaining: Integer;
+    LParentScore: Double;
+    LTooLongScore: Double;
     LFailure: TGenerationReason;
     LLimit: TGenerationBudget;
     LPick: Integer;
@@ -472,17 +503,24 @@ var
   begin
     LPrefix := APrompt;
     LRemaining := AOptions.MaxBytes;
+    LParentScore := 0;
     if AParent >= 0 then
     begin
       LPrefix := LPrefix + LPaths[AParent].Text;
       Dec(LRemaining, Length(LPaths[AParent].Text));
+      LParentScore := LPaths[AParent].LogScore;
     end;
     LActive := ExploreCached(AReader, LPrefix, AHistory, nil, AOptions.Lookup,
       AOptions.Mask, LCache);
     ObserveRead(AReply, LActive);
     LLimit := gbNone;
     LFailure := Available(LActive, LPrefix, AHistory, nil, LRemaining, LChoices,
-      LLimit, AParent < 0, Length(APrompt));
+      LLimit, LTooLongScore, AParent < 0, Length(APrompt));
+    if (LTooLongScore <> NegInfinity) and
+      ((AParent < 0) or LPaths[AParent].OwnerValid) then
+    begin
+      LByteFrontier := Max(LByteFrontier, LParentScore + LTooLongScore);
+    end;
     if LFailure <> grComplete then
     begin
       if AParent = LBest then
@@ -556,14 +594,17 @@ begin
   LTruncated := False;
   LSearchBudget := gbNone;
   LFrontier := NegInfinity;
+  LByteFrontier := NegInfinity;
   LComplete := NegInfinity;
+  LHasTerminal := False;
   Result.Rounds := 1;
   Propose(-1, Result);
   LParent := 0;
   while (LParent < LCount) and not LTruncated do
   begin
     LDepth := LStates[LParent].Layer + 1;
-    if not LStates[LParent].Terminal and (LDepth >= AOptions.MaxRounds) then
+    if not LStates[LParent].Terminal and LPaths[LParent].OwnerValid and
+      (LDepth >= AOptions.MaxRounds) then
     begin
       LFrontier := Max(LFrontier, LPaths[LParent].LogScore);
     end;
@@ -592,52 +633,76 @@ begin
     LBudget := gbExtent;
     LSearchBudget := gbExtent;
   end;
-  if (LSearchBudget = gbNone) and (LFrontier > LComplete) then
+  if (LSearchBudget = gbNone) and
+    ((LFrontier > LComplete) or (LByteFrontier > LComplete)) then
   begin
-    LSearchBudget := gbRounds;
+    if LByteFrontier >= LFrontier then
+    begin
+      LSearchBudget := gbBytes;
+    end
+    else
+    begin
+      LSearchBudget := gbRounds;
+    end;
   end;
   SetLength(LStates, LCount);
   LSelected := LBest;
-  if LComplete <> NegInfinity then
+  if LHasTerminal then
   begin
     LSolved := CollapsePaths(LStates, AOptions.Seed, AOptions.MaxBacktracks, LLeaf);
-    { Equal complete paths receive equal shares regardless of their
-      length. Padding frequency in a lattice is not reply evidence. }
-    LTolerance := 1e-12 * Max(1.0, Abs(LComplete));
-    LTies := 0;
-    for LIndex := 0 to High(LStates) do
+    if (LSolved = csResolved) and (LComplete <> NegInfinity) then
     begin
-      if LStates[LIndex].Terminal and
-        (LPaths[LIndex].LogScore >= LComplete - LTolerance) then
-      begin
-        Inc(LTies);
-      end;
-    end;
-    LTie := Integer((((QWord(AOptions.Seed) * 2654435761 + 1013904223)
-      and $FFFFFFFF) * QWord(LTies)) shr 32);
-    LRequired := -1;
-    for LIndex := 0 to High(LStates) do
-    begin
-      if LStates[LIndex].Terminal and
-        (LPaths[LIndex].LogScore >= LComplete - LTolerance) then
-      begin
-        if LTie = 0 then
-        begin
-          LRequired := LIndex;
-          Break;
-        end;
-        Dec(LTie);
-      end;
-    end;
-    if (LSolved = csResolved) and (LLeaf <> LRequired) then
-    begin
-      { Tighten only the stop lane. Propagation reopens incompatible
-        predecessors and island bindings in the other lanes. }
+      { Equal complete paths receive equal shares regardless of their
+        length. Padding frequency in a lattice is not reply evidence. }
+      LTolerance := 1e-12 * Max(1.0, Abs(LComplete));
+      LTies := 0;
       for LIndex := 0 to High(LStates) do
       begin
-        LStates[LIndex].Terminal := LIndex = LRequired;
+        if LStates[LIndex].Terminal and LPaths[LIndex].OwnerValid and
+          (LPaths[LIndex].LogScore >= LComplete - LTolerance) then
+        begin
+          Inc(LTies);
+        end;
       end;
-      LSolved := CollapsePaths(LStates, AOptions.Seed, AOptions.MaxBacktracks, LLeaf);
+      if LTies > 0 then
+      begin
+        LTie := Integer((((QWord(AOptions.Seed) * 2654435761 + 1013904223)
+          and $FFFFFFFF) * QWord(LTies)) shr 32);
+        LRequired := -1;
+        for LIndex := 0 to High(LStates) do
+        begin
+          if LStates[LIndex].Terminal and LPaths[LIndex].OwnerValid and
+            (LPaths[LIndex].LogScore >= LComplete - LTolerance) then
+          begin
+            if LTie = 0 then
+            begin
+              LRequired := LIndex;
+              Break;
+            end;
+            Dec(LTie);
+          end;
+        end;
+        if (LRequired >= 0) and (LLeaf <> LRequired) then
+        begin
+          LFallback := LLeaf;
+          { Tighten only the stop lane. Propagation reopens incompatible
+            predecessors and island bindings in the other lanes. }
+          for LIndex := 0 to High(LStates) do
+          begin
+            LStates[LIndex].Terminal := LIndex = LRequired;
+          end;
+          LSolved := CollapsePaths(LStates, AOptions.Seed, AOptions.MaxBacktracks, LLeaf);
+          if LSolved <> csResolved then
+          begin
+            if LSolved = csLimit then
+            begin
+              LSearchBudget := gbBacktracks;
+            end;
+            LLeaf := LFallback;
+            LSolved := csResolved;
+          end;
+        end;
+      end;
     end;
     if LSolved = csResolved then
     begin
@@ -711,6 +776,9 @@ var
   LStable: Boolean;
   LTerminal: array of Boolean;
   LMass: Double;
+  LTooLongScore: Double;
+  LRoundByteLimited: Boolean;
+  LBestByteLimited: Boolean;
   LDomain: TMuseSpans;
 begin
   CheckOptions(AReader, AOptions);
@@ -768,6 +836,7 @@ begin
   Result.Reason := grBudget;
   LCache := Default(TExplorationCache);
   LBestScore := NegInfinity;
+  LBestByteLimited := False;
   LSeen := nil;
   while Result.Rounds < AOptions.MaxRounds do
   begin
@@ -786,6 +855,7 @@ begin
     LScore := 0;
     LChanged := 0;
     LUncertainty := 0;
+    LRoundByteLimited := False;
     LReason := grComplete;
     for LIndex := 0 to High(LCurrent) do
     begin
@@ -822,9 +892,14 @@ begin
       end;
       LReason := Available(LActive, LCue, LContext, LDomain,
         AOptions.MaxBytes - Length(LOutput), LChoices, Result.Diagnostics.Budget,
-        LCurrent[LIndex].Parent < 0);
+        LTooLongScore, LCurrent[LIndex].Parent < 0, -1, Ord(LTerminal[LIndex]));
       if LReason <> grComplete then
       begin
+        if (Result.Diagnostics.Budget = gbBytes) and
+          (LTooLongScore <> NegInfinity) then
+        begin
+          Result.Diagnostics.SearchLimited := True;
+        end;
         Break;
       end;
       if Length(LDomain) = 0 then
@@ -850,6 +925,17 @@ begin
           LAllowed[High(LAllowed)] := LChoice;
           LExtent := Max(LExtent, Length(LChoice.Link.Value));
         end;
+      end;
+      if (LMax = 0) and (LTooLongScore <> NegInfinity) then
+      begin
+        Result.Diagnostics.Budget := gbBytes;
+        Result.Diagnostics.SearchLimited := True;
+        LReason := grBudget;
+        Break;
+      end;
+      if (LMax > 0) and (LTooLongScore > Ln(LMax)) then
+      begin
+        LRoundByteLimited := True;
       end;
       LSelected := -1;
       for LOther := 0 to High(LAllowed) do
@@ -892,6 +978,7 @@ begin
     if LStable or (LScore >= LBestScore) then
     begin
       LBestScore := LScore;
+      LBestByteLimited := LRoundByteLimited;
       Result.HasCandidate := True;
       Result.Output := LOutput;
       Result.Nodes := LNext;
@@ -921,6 +1008,14 @@ begin
   if (Result.Reason = grBudget) and (Result.Diagnostics.Budget = gbNone) then
   begin
     Result.Diagnostics.Budget := gbRounds;
+    Result.Diagnostics.SearchLimited := True;
+  end
+  else if LBestByteLimited then
+  begin
+    if Result.Diagnostics.Budget = gbNone then
+    begin
+      Result.Diagnostics.Budget := gbBytes;
+    end;
     Result.Diagnostics.SearchLimited := True;
   end;
   for LIndex := 0 to High(Result.Nodes) do
@@ -956,6 +1051,10 @@ var
         begin
           Exit;
         end;
+      end;
+      if LCount >= Length(LHistory) then
+      begin
+        SetLength(LHistory, LCount + 1);
       end;
       LHistory[LCount] := AValue;
       Inc(LCount);
@@ -994,7 +1093,7 @@ begin
       begin
         for LDomainValue in LNode.Domain do
         begin
-          if (LDomainValue = '') or (LDomainValue = APrompt) then
+          if (LDomainValue = '') and (LNode.Parent >= 0) then
           begin
             Continue;
           end;
@@ -1014,11 +1113,14 @@ begin
               Break;
             end;
           end;
+          if LMatches > 1 then
+          begin
+            Break;
+          end;
         end;
       end;
-      if LMatches = 1 then
+      if (LMatches = 1) and (LMatch <> '') and (LMatch <> APrompt) then
       begin
-        SetLength(LHistory, LCount + 1);
         Remember(LMatch);
       end;
     end;

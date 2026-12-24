@@ -646,6 +646,27 @@ begin
       ASnapshot := Default(TContextSnapshot);
       Exit;
     end;
+    on LException: EReadError do
+    begin
+      ADiagnostic.Status := csInvalidSnapshot;
+      ADiagnostic.Message := LException.Message;
+      ASnapshot := Default(TContextSnapshot);
+      Exit;
+    end;
+    on LException: EArgumentException do
+    begin
+      ADiagnostic.Status := csInvalidSnapshot;
+      ADiagnostic.Message := LException.Message;
+      ASnapshot := Default(TContextSnapshot);
+      Exit;
+    end;
+    on LException: EConvertError do
+    begin
+      ADiagnostic.Status := csInvalidSnapshot;
+      ADiagnostic.Message := LException.Message;
+      ASnapshot := Default(TContextSnapshot);
+      Exit;
+    end;
   end;
   ADiagnostic.Status := csReady;
   ADiagnostic.Message := '';
@@ -718,7 +739,6 @@ begin
   ASnapshot := Default(TContextSnapshot);
   ADiagnostic := Default(TContextDiagnostic);
   ADiagnostic.RetryReference := APrior.Reference;
-  ADiagnostic.Rebound := True;
   if AReader = nil then
   begin
     ADiagnostic.Status := csInvalidRequest;
@@ -761,6 +781,8 @@ begin
       Exit;
     end;
   end;
+  ADiagnostic.Rebound := (APrior.ModelId <> AReader.ModelId) or
+    (APrior.Revision <> AReader.Revision);
   SetLength(LHistory, Length(APrior.Frames) - 2);
   for LIndex := 0 to High(LHistory) do
   begin
@@ -789,7 +811,9 @@ begin
       Exit;
     end;
   end;
-  if not LGraph.HasCandidate and (LGraph.Reason <> grNoEvidence) then
+  if (not LGraph.HasCandidate and (LGraph.Reason <> grNoEvidence)) or
+    (LGraph.Reason in [grUnavailable, grIncompatible]) or
+    (LGraph.Diagnostics.ReadStatus in [rsDamaged, rsIncompatible]) then
   begin
     SetGenerationFailure(APrior, LGraph, ADiagnostic);
     ADiagnostic.Message := 'Target revision could not rebind the context';
@@ -831,7 +855,21 @@ begin
       ADiagnostic.Message := LException.Message;
       Exit;
     end;
-    on LException: Exception do
+    on LException: EReadError do
+    begin
+      ASnapshot := Default(TContextSnapshot);
+      ADiagnostic.Status := csInvalidSnapshot;
+      ADiagnostic.Message := LException.Message;
+      Exit;
+    end;
+    on LException: EArgumentException do
+    begin
+      ASnapshot := Default(TContextSnapshot);
+      ADiagnostic.Status := csInvalidSnapshot;
+      ADiagnostic.Message := LException.Message;
+      Exit;
+    end;
+    on LException: EConvertError do
     begin
       ASnapshot := Default(TContextSnapshot);
       ADiagnostic.Status := csInvalidSnapshot;
@@ -977,10 +1015,9 @@ begin
   end;
   LOpen := 0;
   LPosition := 0;
-  if (Length(AGraph.Nodes) = 0) and (AGraph.Output <> '') and
-    not AAllowNeutral then
+  if (Length(AGraph.Nodes) = 0) and not AAllowNeutral then
   begin
-    raise EReadError.Create('Context graph has output without assignments');
+    raise EReadError.Create('Context graph has no assignments');
   end;
   for LIndex := 0 to High(AGraph.Nodes) do
   begin
@@ -999,9 +1036,9 @@ begin
     LNode := AGraph.Nodes[LIndex];
     if LNode.Open then
     begin
-      if (LNode.Value <> '') or (Length(LNode.Domain) = 0) then
+      if LNode.Value <> '' then
       begin
-        raise EReadError.Create('Open context node has an invalid domain or value');
+        raise EReadError.Create('Open context node cannot carry a selected value');
       end;
       Inc(LOpen);
       Continue;

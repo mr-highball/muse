@@ -51,7 +51,8 @@ begin
     SetLength(LIslands[LIndex].Links, 1);
     LIslands[LIndex].Links[0].Target := ((LIndex + 1) mod LCount) + 1;
     LIslands[LIndex].Links[0].Cue := 'cue';
-    LIslands[LIndex].Links[0].Value := 'value';
+    LIslands[LIndex].Links[0].Value := RawByteString('span-' +
+      IntToHex(((LIndex + 1) mod LCount) + 1, 8));
     LIslands[LIndex].Links[0].Support := 1;
   end;
   LStarted := GetTickCount64;

@@ -47,8 +47,10 @@ log entry. It never advances the branch tip.
 | Native outcome | Context status | Save and advance | Nyx response |
 | --- | --- | --- | --- |
 | Candidate, `grComplete`, including zero bytes | `csReady` | Yes | Show the reply. For zero bytes show “Empty reply”. |
+| Complete, `Generation.SearchLimited = True` | `csReady` | Yes | Keep the complete reply. Show “Search-limited completion” and the reported budget in details, separate from partial, empty and missing outcomes. |
 | Complete, `LookupLimited` or `LookupUnavailable` | `csReady` | Yes | Keep the reply. Show “Limited search” or “Some model data unavailable” in details. |
-| Candidate with budget, contradiction, repetition, outage or missing evidence | `csReady` | Yes | Keep best bytes and open nodes. Show “Partial reply” and Retry. |
+| Rebind with `NeutralRebind = True` (`HasCandidate = True`, `grNoEvidence`) | `csReady` | Branch snapshot only (no new turn) | Show the model change once without marking a partial reply or prompting Retry. |
+| Candidate (`NeutralRebind = False`) with budget, contradiction, repetition, outage or missing evidence | `csReady` | Yes | Keep best bytes and open nodes. Show “Partial reply” and Retry. |
 | No candidate, damaged read | `csDamaged` | No | “Model data failed verification. Ask an administrator.” |
 | No candidate, incompatible revision or reader | `csIncompatible` | No | “This branch cannot be used with the selected model.” |
 | No candidate, unavailable reader | `csUnavailable` | No | “The model is temporarily unavailable. Try again.” |

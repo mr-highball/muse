@@ -16,6 +16,7 @@ uses
   Classes,
   SysUtils,
   Process,
+  Sockets,
   fphttpclient,
   argo.remote,
   argo.remote.manifest,
@@ -868,7 +869,10 @@ begin
           LAnchorPath + '.v2', LAnchor, LError), LError);
         LReloadClient := Client(TestPort(4), CToken);
         try
-          Check(LReloadClient.ReloadPeer(LError) = arsUnavailable,
+          Check(RawManagementCode(TestPort(4), 'POST', '/v1/reload', CToken,
+            '1', '') = 409,
+            'Pinned-revision reload did not return deterministic HTTP 409');
+          Check(LReloadClient.ReloadPeer(LError) = arsWrongRevision,
             'Reload removed an actively pinned revision');
         finally
           LReloadClient.Free;
@@ -908,6 +912,686 @@ begin
     LManager.Free;
     LArtifacts.Free;
     LBuilder.Free;
+  end;
+end;
+
+type
+  TDropFirstPinProxy = class(TThread)
+  private
+    FAccepted: Integer;
+    FDropCount: Integer;
+    FFailed: Boolean;
+    FError: String;
+    FFirstToken: String;
+    FMaxConnections: Integer;
+    FServer: TSocket;
+    FTargetPort: Integer;
+  protected
+    procedure Execute; override;
+  public
+    constructor Create(const ATargetPort, ADropCount,
+      AMaxConnections: Integer);
+    destructor Destroy; override;
+    function Port: Integer;
+    procedure StopListening;
+    property Accepted: Integer read FAccepted;
+    property Failed: Boolean read FFailed;
+    property ErrorText: String read FError;
+    property FirstToken: String read FFirstToken;
+  end;
+
+  TMgmtStubMode = (msmDropThen204, msm503Then204, msmStall);
+
+  TMgmtStubThread = class(TThread)
+  private
+    FAccepted: Integer;
+    FMaxConnections: Integer;
+    FMode: TMgmtStubMode;
+    FServer: TSocket;
+  protected
+    procedure Execute; override;
+  public
+    constructor Create(const AMode: TMgmtStubMode;
+      const AMaxConnections: Integer);
+    destructor Destroy; override;
+    function Port: Integer;
+    procedure StopListening;
+    property Accepted: Integer read FAccepted;
+  end;
+
+  TReloadThread = class(TThread)
+  private
+    FError: String;
+    FPort: Integer;
+    FStatus: TArgoRemoteStatus;
+    FToken: String;
+  protected
+    procedure Execute; override;
+  public
+    constructor Create(const APort: Integer; const AToken: String);
+    property Status: TArgoRemoteStatus read FStatus;
+    property ErrorText: String read FError;
+  end;
+
+function BindLoopbackSocket(out APort: Integer): TSocket;
+var
+  LAddr: TInetSockAddr;
+  LLen: TSockLen;
+begin
+  Result := fpSocket(AF_INET, SOCK_STREAM, 0);
+  Check(Result <> TSocket(-1), 'Could not create loopback test socket');
+  LAddr := Default(TInetSockAddr);
+  LAddr.sin_family := AF_INET;
+  LAddr.sin_addr := StrToNetAddr('127.0.0.1');
+  LAddr.sin_port := 0;
+  LLen := SizeOf(LAddr);
+  Check(fpBind(Result, @LAddr, LLen) = 0, 'Could not bind loopback socket');
+  Check(fpGetSockName(Result, @LAddr, @LLen) = 0, 'Could not query port');
+  Check(fpListen(Result, 8) = 0, 'Could not listen on loopback socket');
+  APort := ntohs(LAddr.sin_port);
+end;
+
+function ExtractHeaderValue(const ARaw, AName: RawByteString): String;
+var
+  LLines: TStringList;
+  LIndex: Integer;
+  LPrefix: String;
+begin
+  Result := '';
+  LPrefix := LowerCase(String(AName)) + ':';
+  LLines := TStringList.Create;
+  try
+    LLines.Text := String(ARaw);
+    for LIndex := 0 to LLines.Count - 1 do
+    begin
+      if Pos(LPrefix, LowerCase(LLines[LIndex])) = 1 then
+      begin
+        Result := Trim(Copy(LLines[LIndex], Length(LPrefix) + 1, MaxInt));
+        Exit;
+      end;
+    end;
+  finally
+    LLines.Free;
+  end;
+end;
+
+constructor TDropFirstPinProxy.Create(const ATargetPort, ADropCount,
+  AMaxConnections: Integer);
+var
+  LPort: Integer;
+begin
+  inherited Create(True);
+  FreeOnTerminate := False;
+  FTargetPort := ATargetPort;
+  FDropCount := ADropCount;
+  FMaxConnections := AMaxConnections;
+  FAccepted := 0;
+  FFailed := False;
+  FError := '';
+  FFirstToken := '';
+  FServer := BindLoopbackSocket(LPort);
+end;
+
+destructor TDropFirstPinProxy.Destroy;
+begin
+  StopListening;
+  inherited Destroy;
+end;
+
+function TDropFirstPinProxy.Port: Integer;
+var
+  LAddr: TInetSockAddr;
+  LLen: TSockLen;
+begin
+  LLen := SizeOf(LAddr);
+  Check(fpGetSockName(FServer, @LAddr, @LLen) = 0, 'proxy getsockname');
+  Result := ntohs(LAddr.sin_port);
+end;
+
+procedure TDropFirstPinProxy.StopListening;
+begin
+  if FServer <> TSocket(-1) then
+  begin
+    CloseSocket(FServer);
+    FServer := TSocket(-1);
+  end;
+end;
+
+procedure TDropFirstPinProxy.Execute;
+var
+  LAddr: TInetSockAddr;
+  LBuffer: array[0..4095] of Byte;
+  LClient: TSocket;
+  LCount: Integer;
+  LReply: RawByteString;
+  LRequest: RawByteString;
+  LSize: Integer;
+  LUpstream: TSocket;
+begin
+  try
+    while FAccepted < FMaxConnections do
+    begin
+      LClient := fpAccept(FServer, nil, nil);
+      if LClient = TSocket(-1) then
+      begin
+        Exit;
+      end;
+      try
+        LRequest := '';
+        repeat
+          LSize := fpRecv(LClient, @LBuffer[0], SizeOf(LBuffer), 0);
+          if LSize <= 0 then
+          begin
+            Break;
+          end;
+          SetLength(LRequest, Length(LRequest) + LSize);
+          Move(LBuffer[0], LRequest[Length(LRequest) - LSize + 1], LSize);
+        until Pos(#13#10#13#10, LRequest) <> 0;
+        LUpstream := fpSocket(AF_INET, SOCK_STREAM, 0);
+        if LUpstream = TSocket(-1) then
+        begin
+          raise Exception.Create('proxy upstream socket failed');
+        end;
+        try
+          LAddr := Default(TInetSockAddr);
+          LAddr.sin_family := AF_INET;
+          LAddr.sin_addr := StrToNetAddr('127.0.0.1');
+          LAddr.sin_port := htons(FTargetPort);
+          if fpConnect(LUpstream, @LAddr, SizeOf(LAddr)) <> 0 then
+          begin
+            raise Exception.Create('proxy connect failed');
+          end;
+          if Length(LRequest) > 0 then
+          begin
+            LCount := fpSend(LUpstream, @LRequest[1], Length(LRequest), 0);
+            if LCount <> Length(LRequest) then
+            begin
+              raise Exception.Create('proxy send failed');
+            end;
+          end;
+          LReply := '';
+          repeat
+            LSize := fpRecv(LUpstream, @LBuffer[0], SizeOf(LBuffer), 0);
+            if LSize <= 0 then
+            begin
+              Break;
+            end;
+            SetLength(LReply, Length(LReply) + LSize);
+            Move(LBuffer[0], LReply[Length(LReply) - LSize + 1], LSize);
+          until False;
+        finally
+          CloseSocket(LUpstream);
+        end;
+        Inc(FAccepted);
+        if FFirstToken = '' then
+        begin
+          FFirstToken := ExtractHeaderValue(LReply, ArgoHeaderPin);
+        end;
+        if FAccepted > FDropCount then
+        begin
+          if Length(LReply) > 0 then
+          begin
+            fpSend(LClient, @LReply[1], Length(LReply), 0);
+          end;
+        end;
+      finally
+        CloseSocket(LClient);
+      end;
+    end;
+  except
+    on LException: Exception do
+    begin
+      FFailed := True;
+      FError := LException.Message;
+    end;
+  end;
+end;
+
+constructor TMgmtStubThread.Create(const AMode: TMgmtStubMode;
+  const AMaxConnections: Integer);
+var
+  LPort: Integer;
+begin
+  inherited Create(True);
+  FreeOnTerminate := False;
+  FMode := AMode;
+  FMaxConnections := AMaxConnections;
+  FAccepted := 0;
+  FServer := BindLoopbackSocket(LPort);
+end;
+
+destructor TMgmtStubThread.Destroy;
+begin
+  StopListening;
+  inherited Destroy;
+end;
+
+function TMgmtStubThread.Port: Integer;
+var
+  LAddr: TInetSockAddr;
+  LLen: TSockLen;
+begin
+  LLen := SizeOf(LAddr);
+  Check(fpGetSockName(FServer, @LAddr, @LLen) = 0, 'stub getsockname');
+  Result := ntohs(LAddr.sin_port);
+end;
+
+procedure TMgmtStubThread.StopListening;
+begin
+  if FServer <> TSocket(-1) then
+  begin
+    CloseSocket(FServer);
+    FServer := TSocket(-1);
+  end;
+end;
+
+procedure TMgmtStubThread.Execute;
+var
+  LBuffer: array[0..2047] of Byte;
+  LClient: TSocket;
+  LReply: RawByteString;
+  LRequest: RawByteString;
+  LSize: Integer;
+begin
+  while FAccepted < FMaxConnections do
+  begin
+    LClient := fpAccept(FServer, nil, nil);
+    if LClient = TSocket(-1) then
+    begin
+      Exit;
+    end;
+    try
+      LRequest := '';
+      repeat
+        LSize := fpRecv(LClient, @LBuffer[0], SizeOf(LBuffer), 0);
+        if LSize <= 0 then
+        begin
+          Break;
+        end;
+        SetLength(LRequest, Length(LRequest) + LSize);
+        Move(LBuffer[0], LRequest[Length(LRequest) - LSize + 1], LSize);
+      until Pos(#13#10#13#10, LRequest) <> 0;
+      Inc(FAccepted);
+      case FMode of
+        msmDropThen204:
+          begin
+            if FAccepted >= 2 then
+            begin
+              LReply := 'HTTP/1.1 204 No Content'#13#10 +
+                'Connection: close'#13#10#13#10;
+              fpSend(LClient, @LReply[1], Length(LReply), 0);
+            end;
+          end;
+        msm503Then204:
+          begin
+            if FAccepted = 1 then
+            begin
+              LReply := 'HTTP/1.1 503 Service Unavailable'#13#10 +
+                'Connection: close'#13#10'Content-Length: 4'#13#10#13#10 +
+                'busy';
+            end
+            else
+            begin
+              LReply := 'HTTP/1.1 204 No Content'#13#10 +
+                'Connection: close'#13#10#13#10;
+            end;
+            fpSend(LClient, @LReply[1], Length(LReply), 0);
+          end;
+        msmStall:
+          begin
+            Sleep(500);
+          end;
+      end;
+    finally
+      CloseSocket(LClient);
+    end;
+  end;
+end;
+
+constructor TReloadThread.Create(const APort: Integer; const AToken: String);
+begin
+  inherited Create(True);
+  FreeOnTerminate := False;
+  FPort := APort;
+  FToken := AToken;
+  FStatus := arsUnavailable;
+  FError := '';
+end;
+
+procedure TReloadThread.Execute;
+var
+  LClient: TArgoRemoteClient;
+begin
+  LClient := Client(FPort, FToken);
+  try
+    LClient.IOTimeout := 10000;
+    FStatus := LClient.ReloadPeer(FError);
+  finally
+    LClient.Free;
+  end;
+end;
+
+procedure CheckIdempotentPinReplayAndRestart(const APeerPath, ARuntime,
+  ATokenFile: String);
+var
+  LAllowlist: String;
+  LAnchor: TArgoRemoteTrustAnchor;
+  LAnchorPath: String;
+  LAutoToken: String;
+  LClient: TArgoRemoteClient;
+  LCommittedToken: String;
+  LError: String;
+  LIsland: TMuseIsland;
+  LIslands: TMuseIslands;
+  LNoOpToken: String;
+  LPeer: TProcess;
+  LPinRecords: TArgoPinInfos;
+  LProxy: TDropFirstPinProxy;
+  LReader2: TArgoStore;
+  LRecovered: Boolean;
+  LRemoved: Integer;
+  LRoot: String;
+  LStatus: TArgoRemoteStatus;
+  LToken1: String;
+  LTransport2: IArgoArtifactTransport;
+begin
+  LRoot := IncludeTrailingPathDelimiter(ARuntime) + 'pin-replay-' +
+    IntToStr(GetTickCount64);
+  LAllowlist := LRoot + '-allowlist.txt';
+  LAnchorPath := LRoot + '-anchor.txt';
+  SetLength(LIslands, 2);
+  LIslands[0].Id := 1;
+  SetLength(LIslands[0].Spans, 1);
+  LIslands[0].Spans[0] := 'A';
+  SetLength(LIslands[0].Links, 1);
+  LIslands[0].Links[0].Target := 2;
+  LIslands[0].Links[0].Cue := 'A';
+  LIslands[0].Links[0].Value := 'B';
+  LIslands[0].Links[0].Support := 1;
+  LIslands[0].Links[0].Stops := 1;
+  LIslands[1].Id := 2;
+  SetLength(LIslands[1].Spans, 1);
+  LIslands[1].Spans[0] := 'B';
+  Check(TArgoWriter.WriteModel(LRoot, 'replay-model', 'v1', LIslands, LError),
+    LError);
+  Check(ExportArgoPeerRevision(LRoot, 'v1', LAllowlist, LAnchorPath, LAnchor,
+    LError), LError);
+
+  LPeer := StartPeer(APeerPath, LRoot, LAllowlist, ATokenFile, TestPort(6), 0);
+  try
+    { Independent Reader 2 stays alive throughout Reader 1's drop+restart. }
+    LTransport2 := TArgoRemoteArtifactTransport.Create(
+      Client(TestPort(6), CToken), LAnchor.RevisionID, LAnchor.ManifestSize,
+      LAnchor.ManifestDigest, True);
+    LReader2 := TArgoStore.Create('v1', LTransport2, 4);
+    try
+      Check(LReader2.OpenStatus = rsReady, LReader2.LastError);
+
+      { Drop first committed 201 reply for op_restart_replay. }
+      LProxy := TDropFirstPinProxy.Create(TestPort(6), 1, 1);
+      try
+        LProxy.Start;
+        LClient := Client(LProxy.Port, CToken);
+        try
+          LClient.MaximumAttempts := 1;
+          LStatus := LClient.AcquireRevisionPin('v1', 'op_restart_replay',
+            LToken1, LError);
+          Check(LStatus = arsUnavailable,
+            'Dropped pin reply unexpectedly reported success');
+        finally
+          LClient.Free;
+        end;
+        LProxy.WaitFor;
+        Check(not LProxy.Failed, LProxy.ErrorText);
+        LCommittedToken := LProxy.FirstToken;
+        Check(LCommittedToken <> '',
+          'Proxy did not observe committed first pin token');
+      finally
+        LProxy.Free;
+      end;
+      Check(TArgoWriter.ListPinRecords(LRoot, LPinRecords, LError) and
+        (Length(LPinRecords) = 2),
+        'Expected 2 durable pins (Reader 2 + committed op_restart_replay)');
+
+      { Restart peer completely; replay same operation ID -> same durable token. }
+      LPeer.Terminate(0);
+      LPeer.WaitOnExit;
+      LPeer.Free;
+      LPeer := StartPeer(APeerPath, LRoot, LAllowlist, ATokenFile,
+        TestPort(6), 0);
+
+      LClient := Client(TestPort(6), CToken);
+      try
+        LStatus := LClient.AcquireRevisionPin('v1', 'op_restart_replay',
+          LToken1, LError);
+        Check((LStatus = arsAvailable) and (LToken1 = LCommittedToken),
+          'Post-restart operation replay did not return exact durable token');
+      finally
+        LClient.Free;
+      end;
+      Check(TArgoWriter.ListPinRecords(LRoot, LPinRecords, LError) and
+        (Length(LPinRecords) = 2),
+        'Post-restart replay created a duplicate stranded pin');
+
+      { Automatic in-call retry with auto-generated operation ID leaves 1 pin. }
+      LProxy := TDropFirstPinProxy.Create(TestPort(6), 1, 2);
+      try
+        LProxy.Start;
+        LClient := Client(LProxy.Port, CToken);
+        try
+          LClient.MaximumAttempts := 2;
+          LStatus := LClient.AcquireRevisionPin('v1', LAutoToken, LError);
+          Check((LStatus = arsAvailable) and
+            (LAutoToken = LProxy.FirstToken),
+            'Automatic retry did not reuse durable operation token: ' + LError);
+        finally
+          LClient.Free;
+        end;
+        LProxy.WaitFor;
+        Check((not LProxy.Failed) and (LProxy.Accepted = 2),
+          'Expected 2 attempts on drop-first automatic retry');
+      finally
+        LProxy.Free;
+      end;
+      Check(TArgoWriter.ListPinRecords(LRoot, LPinRecords, LError) and
+        (Length(LPinRecords) = 3),
+        'Automatic retry created more than one pin');
+      LClient := Client(TestPort(6), CToken);
+      try
+        Check(LClient.ReleaseRevisionPin(LAutoToken, LError) = arsAvailable,
+          LError);
+      finally
+        LClient.Free;
+      end;
+
+      { Explicit empty operation ID must NEVER automatically replay on drop. }
+      LProxy := TDropFirstPinProxy.Create(TestPort(6), 1, 2);
+      try
+        LProxy.Start;
+        LClient := Client(LProxy.Port, CToken);
+        try
+          LClient.MaximumAttempts := 3;
+          LStatus := LClient.AcquireRevisionPin('v1', '', LNoOpToken, LError);
+          Check(LStatus = arsUnavailable,
+            'Ambiguous no-operation pin write unexpectedly succeeded');
+        finally
+          LClient.Free;
+        end;
+        LProxy.StopListening;
+        LProxy.WaitFor;
+        Check(LProxy.Accepted = 1,
+          'Client replayed an ambiguous pin write without an operation ID');
+        Check(TArgoWriter.RecoverOrphanPin(LRoot, LProxy.FirstToken,
+          'tester', 'cleanup ambiguous no-op test pin', LRecovered, LError) and
+          LRecovered, LError);
+      finally
+        LProxy.Free;
+      end;
+
+      { Release Reader 1 -> Reader 2 still works; release Reader 2 -> 0 pins. }
+      LClient := Client(TestPort(6), CToken);
+      try
+        Check(LClient.ReleaseRevisionPin(LToken1, LError) = arsAvailable,
+          LError);
+      finally
+        LClient.Free;
+      end;
+      Check(LReader2.ReadIsland(1, LIsland) = rsReady,
+        'Releasing Reader 1 broke independent Reader 2');
+      Check(not TArgoWriter.RemoveRevision(LRoot, 'v1', LError),
+        'Revision was removed while Reader 2 was still pinned');
+    finally
+      LReader2.Free;
+      LTransport2 := nil;
+    end;
+    Check(TArgoWriter.ListPinRecords(LRoot, LPinRecords, LError) and
+      (Length(LPinRecords) = 0),
+      'Pins remained after both readers released');
+    Check(TArgoWriter.RemoveRevision(LRoot, 'v1', LError), LError);
+    Check(TArgoWriter.CollectUnreferencedArtifacts(LRoot, [], LRemoved,
+      LError) and (LRemoved > 0), LError);
+  finally
+    LPeer.Terminate(0);
+    LPeer.WaitOnExit;
+    LPeer.Free;
+  end;
+end;
+
+procedure CheckReloadNonBlockingAndTransportErrors(const APeerPath, ARuntime,
+  ATokenFile: String);
+var
+  LAllowlist: String;
+  LAnchor: TArgoRemoteTrustAnchor;
+  LAnchorPath: String;
+  LBytes: TBytes;
+  LClient: TArgoRemoteClient;
+  LError: String;
+  LIslands: TMuseIslands;
+  LLease: TLifecycleLease;
+  LPeer: TProcess;
+  LReloadThread: TReloadThread;
+  LResult: TArgoRemoteResult;
+  LRoot: String;
+  LStatus: TArgoRemoteStatus;
+  LStub: TMgmtStubThread;
+  LTotal: Int64;
+  LTransport: TArgoRemoteArtifactTransport;
+begin
+  LRoot := IncludeTrailingPathDelimiter(ARuntime) + 'reload-nonblock-' +
+    IntToStr(GetTickCount64);
+  LAllowlist := LRoot + '-allowlist.txt';
+  LAnchorPath := LRoot + '-anchor.txt';
+  SetLength(LIslands, 1);
+  LIslands[0].Id := 1;
+  SetLength(LIslands[0].Spans, 1);
+  LIslands[0].Spans[0] := 'A';
+  Check(TArgoWriter.WriteModel(LRoot, 'reload-model', 'v1', LIslands, LError),
+    LError);
+  Check(ExportArgoPeerRevision(LRoot, 'v1', LAllowlist, LAnchorPath, LAnchor,
+    LError), LError);
+
+  { 1. Blocked Reload holding storage.lease wait must NOT stall GET /v1/artifact. }
+  LPeer := StartPeer(APeerPath, LRoot, LAllowlist, ATokenFile, TestPort(7), 0);
+  try
+    Check(AcquireLifecycleLease(IncludeTrailingPathDelimiter(LRoot) +
+      'storage.lease', lmShared, 1000, LLease, LError), LError);
+    LReloadThread := TReloadThread.Create(TestPort(7), CToken);
+    try
+      LReloadThread.Start;
+      Sleep(150);
+      LClient := Client(TestPort(7), CToken);
+      try
+        LClient.IOTimeout := 600;
+        LResult := LClient.FetchObject('v1', 'manifest', 'manifest',
+          LAnchor.ManifestSize, LAnchor.ManifestDigest);
+        Check(LResult.Status = arsAvailable,
+          'GET /v1/artifact stalled behind blocked Reload: ' + LResult.Error);
+      finally
+        LClient.Free;
+      end;
+      LLease.Free;
+      LLease := nil;
+      LReloadThread.WaitFor;
+      Check(LReloadThread.Status = arsAvailable,
+        'Reload did not finish after shared lease release: ' +
+        LReloadThread.ErrorText);
+    finally
+      LLease.Free;
+      LReloadThread.Free;
+    end;
+  finally
+    LPeer.Terminate(0);
+    LPeer.WaitOnExit;
+    LPeer.Free;
+  end;
+
+  { 2. Management retry on drop & 503->204 clean AError + arsTimeout. }
+  LStub := TMgmtStubThread.Create(msmDropThen204, 2);
+  try
+    LStub.Start;
+    LClient := Client(LStub.Port, CToken);
+    try
+      LClient.MaximumAttempts := 3;
+      LStatus := LClient.ReloadPeer(LError);
+      Check((LStatus = arsAvailable) and (LError = ''),
+        'Drop-then-204 management retry failed: ' + LError);
+    finally
+      LClient.Free;
+    end;
+    LStub.WaitFor;
+    Check(LStub.Accepted = 2, 'Expected 2 attempts on drop-then-204');
+  finally
+    LStub.Free;
+  end;
+
+  LStub := TMgmtStubThread.Create(msm503Then204, 2);
+  try
+    LStub.Start;
+    LClient := Client(LStub.Port, CToken);
+    try
+      LClient.MaximumAttempts := 3;
+      LStatus := LClient.ReloadPeer(LError);
+      Check((LStatus = arsAvailable) and (LError = ''),
+        '503-then-204 management retry leaked stale error: ' + LError);
+    finally
+      LClient.Free;
+    end;
+    LStub.WaitFor;
+  finally
+    LStub.Free;
+  end;
+
+  LStub := TMgmtStubThread.Create(msmStall, 1);
+  try
+    LStub.Start;
+    LClient := Client(LStub.Port, CToken);
+    try
+      LClient.MaximumAttempts := 1;
+      LClient.IOTimeout := 200;
+      LStatus := LClient.ReloadPeer(LError);
+      Check(LStatus = arsTimeout,
+        'Stalled management request was not classified as arsTimeout');
+    finally
+      LClient.Free;
+    end;
+    LStub.WaitFor;
+  finally
+    LStub.Free;
+  end;
+
+  { 3. Unset transport assurance must map to rsIncompatible (not rsDamaged). }
+  LClient := TArgoRemoteClient.Create('http://127.0.0.1:' +
+    IntToStr(TestPort(7)), CToken);
+  LTransport := TArgoRemoteArtifactTransport.Create(LClient,
+    LAnchor.RevisionID, LAnchor.ManifestSize, LAnchor.ManifestDigest, True);
+  try
+    Check((LTransport.ReadObjectRange(LAnchor.RevisionID, 'manifest',
+      aokManifest, 0, -1, LAnchor.ManifestSize, LAnchor.ManifestDigest,
+      LBytes, LTotal, LError) = rsIncompatible) and
+      (LTransport.LastRemoteStatus = arsProtocolError),
+      'ataUnset transport error was not mapped to rsIncompatible');
+  finally
+    LTransport.Free;
   end;
 end;
 
@@ -997,6 +1681,8 @@ begin
   CheckMidRetryCancellation(LPeerPath, LRuntime, LTokenFile, LBytes, LDigest);
   CheckStoreIntegration(LPeerPath, LRuntime, LTokenFile);
   CheckLifecycleOverlap(LPeerPath, LRuntime, LTokenFile);
+  CheckIdempotentPinReplayAndRestart(LPeerPath, LRuntime, LTokenFile);
+  CheckReloadNonBlockingAndTransportErrors(LPeerPath, LRuntime, LTokenFile);
   CheckStorageLeaseAndCorruptPins(LRuntime);
   WriteLn('remote-bytes=', Length(LBytes), ' sha256=', LDigest);
   WriteLn('remote-parity=output+decision-graph');

@@ -275,7 +275,10 @@ begin
       end;
       Result := True;
     except
-      on LException: Exception do AError := LException.Message;
+      on LException: Exception do
+      begin
+        AError := LException.Message;
+      end;
     end;
   finally
     LLines.Free;
