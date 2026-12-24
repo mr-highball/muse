@@ -1118,8 +1118,8 @@ begin
       'Restart v3 fixture failed to decode: ' + LReference);
     Check(ContinueContext(LReader, 'dawn', LOptions, LV3, LV3Child,
       LDiagnostic) and (LV3Child.ParentReference = LV3Ref),
-      'Restart v4 child of v3 parent failed');
-    WriteBytes(APath + '.v4child', EncodeContextSnapshot(LV3Child));
+      'Restart v5 child of v3 parent failed');
+    WriteBytes(APath + '.v5child', EncodeContextSnapshot(LV3Child));
 
     { Preserve the bytes but add one unresolved constraint across restart. }
     LReply.Reference := '';
@@ -1195,7 +1195,7 @@ begin
       'Restart lost real history-based output parity');
     Check(SameByteArrays(EncodeContextSnapshot(LDecoded), LBefore),
       'Restart continuation changed old message bytes');
-    if FileExists(APath + '.v3') and FileExists(APath + '.v4child') then
+    if FileExists(APath + '.v3') and FileExists(APath + '.v5child') then
     begin
       LV3Original := ReadBytes(APath + '.v3');
       Check(DecodeContextSnapshot(LV3Original, LV3, LError) and
@@ -1213,14 +1213,14 @@ begin
         SameByteArrays(EncodeContextSnapshot(LStored), LV3Original) and
         DecodeContextSnapshot(EncodeContextSnapshot(LStored), LRoundTrip,
         LError), 'Restart stored v3 re-encode failed second decode');
-      Check(DecodeContextSnapshot(ReadBytes(APath + '.v4child'), LV3Child,
+      Check(DecodeContextSnapshot(ReadBytes(APath + '.v5child'), LV3Child,
         LError) and (LV3Child.Version = ContextSnapshotVersion) and
         (LV3Child.ParentReference = LV3.Reference),
-        'Restart v4 child of v3 parent failed decode: ' + LError);
+        'Restart v5 child of v3 parent failed decode: ' + LError);
       Check(ContinueContext(LReader, 'next', LOptions, LV3Child, LExplicit,
         LDiagnostic) and (LExplicit.ParentReference = LV3Child.Reference) and
         (LExplicit.Graph.Output = 'port'),
-        'Restart continuation from v4 child of v3 failed');
+        'Restart continuation from v5 child of v3 failed');
       Check(MigrateContextSnapshot(LV3, LMigrated, LDiagnostic) and
         (LMigrated.Version = ContextSnapshotVersion) and
         (LMigrated.ParentReference = LV3.Reference) and
@@ -1749,6 +1749,137 @@ begin
   finally
     LStore.Free;
     LReaderV2.Free;
+    LReaderV1.Free;
+  end;
+
+  { Two-turn framed clsHistory session test: identical Turn-2 prompt ('P>')
+    yields brief reply ('a') after brief Turn-1 history and detail reply ('b!')
+    after detail Turn-1 history, with v5 snapshot persistence. }
+  LModelV1 := Default(TMuseModel);
+  SetLength(LModelV1.Islands, 6);
+  LModelV1.Islands[0].Id := 1;
+  LModelV1.Islands[0].Spans := ['brief'];
+  LModelV1.Islands[1].Id := 2;
+  LModelV1.Islands[1].Spans := ['detail'];
+  LModelV1.Islands[2].Id := 3;
+  LModelV1.Islands[2].Spans := ['ok'];
+  LModelV1.Islands[3].Id := 4;
+  LModelV1.Islands[3].Spans := ['P>'];
+  LModelV1.Islands[4].Id := 5;
+  LModelV1.Islands[4].Spans := ['a'];
+  LModelV1.Islands[5].Id := 6;
+  LModelV1.Islands[5].Spans := ['b!'];
+  AddSpanLink(LModelV1.Islands[0], 3, 'ok', 10, 0, 10);
+  AddSpanLink(LModelV1.Islands[1], 3, 'ok', 10, 0, 10);
+  AddSpanLink(LModelV1.Islands[3], 5, 'a', 5, 5, 5);
+  AddSpanLink(LModelV1.Islands[3], 6, 'b!', 5, 5, 5);
+  SetLength(LModelV1.Clouds, 5);
+  LModelV1.Clouds[0].Id := 1;
+  LModelV1.Clouds[0].Level := 1;
+  LModelV1.Clouds[0].Kind := ckSequence;
+  LModelV1.Clouds[0].Sequence := 'brief';
+  LModelV1.Clouds[0].Support := 10;
+  SetLength(LModelV1.Clouds[0].Members, 2);
+  LModelV1.Clouds[0].Members[0].Span := 'br';
+  LModelV1.Clouds[0].Members[0].IslandId := 1;
+  LModelV1.Clouds[0].Members[0].Support := 10;
+  LModelV1.Clouds[0].Members[0].Trials := 10;
+  LModelV1.Clouds[0].Members[0].Weight := 1000000;
+  LModelV1.Clouds[0].Members[1].Span := 'brief';
+  LModelV1.Clouds[0].Members[1].IslandId := 1;
+  LModelV1.Clouds[0].Members[1].Support := 10;
+  LModelV1.Clouds[0].Members[1].Trials := 10;
+  LModelV1.Clouds[0].Members[1].Weight := 1000000;
+  LModelV1.Clouds[1].Id := 2;
+  LModelV1.Clouds[1].Level := 1;
+  LModelV1.Clouds[1].Kind := ckSequence;
+  LModelV1.Clouds[1].Sequence := 'detail';
+  LModelV1.Clouds[1].Support := 10;
+  SetLength(LModelV1.Clouds[1].Members, 2);
+  LModelV1.Clouds[1].Members[0].Span := 'de';
+  LModelV1.Clouds[1].Members[0].IslandId := 2;
+  LModelV1.Clouds[1].Members[0].Support := 10;
+  LModelV1.Clouds[1].Members[0].Trials := 10;
+  LModelV1.Clouds[1].Members[0].Weight := 1000000;
+  LModelV1.Clouds[1].Members[1].Span := 'detail';
+  LModelV1.Clouds[1].Members[1].IslandId := 2;
+  LModelV1.Clouds[1].Members[1].Support := 10;
+  LModelV1.Clouds[1].Members[1].Trials := 10;
+  LModelV1.Clouds[1].Members[1].Weight := 1000000;
+  LModelV1.Clouds[2].Id := 3;
+  LModelV1.Clouds[2].Level := 1;
+  LModelV1.Clouds[2].Kind := ckSequence;
+  LModelV1.Clouds[2].Sequence := 'P>';
+  LModelV1.Clouds[2].Support := 10;
+  SetLength(LModelV1.Clouds[2].Members, 1);
+  LModelV1.Clouds[2].Members[0].Span := 'P>';
+  LModelV1.Clouds[2].Members[0].IslandId := 4;
+  LModelV1.Clouds[2].Members[0].Support := 10;
+  LModelV1.Clouds[2].Members[0].Trials := 10;
+  LModelV1.Clouds[2].Members[0].Weight := 1000000;
+  SetLength(LModelV1.Clouds[2].Links, 2);
+  LModelV1.Clouds[2].Links[0].ConditionCloud := 1;
+  LModelV1.Clouds[2].Links[0].TargetCloud := 4;
+  LModelV1.Clouds[2].Links[0].TargetIsland := 5;
+  LModelV1.Clouds[2].Links[0].TargetSpan := 'a';
+  LModelV1.Clouds[2].Links[0].Scope := clsHistory;
+  LModelV1.Clouds[2].Links[0].Support := 10;
+  LModelV1.Clouds[2].Links[0].Trials := 10;
+  LModelV1.Clouds[2].Links[0].Weight := 900000;
+  LModelV1.Clouds[2].Links[0].Hard := True;
+  LModelV1.Clouds[2].Links[1].ConditionCloud := 2;
+  LModelV1.Clouds[2].Links[1].TargetCloud := 5;
+  LModelV1.Clouds[2].Links[1].TargetIsland := 6;
+  LModelV1.Clouds[2].Links[1].TargetSpan := 'b!';
+  LModelV1.Clouds[2].Links[1].Scope := clsHistory;
+  LModelV1.Clouds[2].Links[1].Support := 10;
+  LModelV1.Clouds[2].Links[1].Trials := 10;
+  LModelV1.Clouds[2].Links[1].Weight := 900000;
+  LModelV1.Clouds[2].Links[1].Hard := True;
+  LModelV1.Clouds[3].Id := 4;
+  LModelV1.Clouds[3].Level := 1;
+  LModelV1.Clouds[3].Kind := ckSequence;
+  LModelV1.Clouds[3].Sequence := 'a';
+  LModelV1.Clouds[3].Support := 10;
+  SetLength(LModelV1.Clouds[3].Members, 1);
+  LModelV1.Clouds[3].Members[0].Span := 'a';
+  LModelV1.Clouds[3].Members[0].IslandId := 5;
+  LModelV1.Clouds[3].Members[0].Support := 10;
+  LModelV1.Clouds[3].Members[0].Trials := 10;
+  LModelV1.Clouds[3].Members[0].Weight := 1000000;
+  LModelV1.Clouds[4].Id := 5;
+  LModelV1.Clouds[4].Level := 1;
+  LModelV1.Clouds[4].Kind := ckSequence;
+  LModelV1.Clouds[4].Sequence := 'b!';
+  LModelV1.Clouds[4].Support := 10;
+  SetLength(LModelV1.Clouds[4].Members, 1);
+  LModelV1.Clouds[4].Members[0].Span := 'b!';
+  LModelV1.Clouds[4].Members[0].IslandId := 6;
+  LModelV1.Clouds[4].Members[0].Support := 10;
+  LModelV1.Clouds[4].Members[0].Trials := 10;
+  LModelV1.Clouds[4].Members[0].Weight := 1000000;
+
+  LReaderV1 := TMemoryModelReader.Create('framed-turn', 'v1', LModelV1);
+  try
+    LOptions := DefaultGenerationOptions;
+    LOptions.CloudLookup := DefaultCloudLookupLimits;
+    Check(StartContext(LReaderV1, 'brief', LOptions, LBranchA1, LDiagnostic) and
+      (LBranchA1.Graph.Output = 'ok'),
+      'Framed brief Turn 1 failed');
+    Check(ContinueContext(LReaderV1, 'P>', LOptions, LBranchA1, LBranchA,
+      LDiagnostic) and (LBranchA.Graph.Output = 'a') and
+      (LBranchA.Graph.Nodes[0].CloudId = 4),
+      'Framed brief Turn 2 did not select short clsHistory reply');
+    Check(StartContext(LReaderV1, 'detail', LOptions, LBranchB1, LDiagnostic) and
+      (LBranchB1.Graph.Output = 'ok'),
+      'Framed detail Turn 1 failed');
+    Check(ContinueContext(LReaderV1, 'P>', LOptions, LBranchB1, LBranchB,
+      LDiagnostic) and (LBranchB.Graph.Output = 'b!') and
+      (LBranchB.Graph.Nodes[0].CloudId = 5),
+      'Framed detail Turn 2 did not select detail clsHistory reply');
+    CheckSnapshotRoundTrip(LBranchA);
+    CheckSnapshotRoundTrip(LBranchB);
+  finally
     LReaderV1.Free;
   end;
 end;

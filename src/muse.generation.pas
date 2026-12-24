@@ -527,9 +527,53 @@ begin
     (ALeft.StepPos = ARight.StepPos);
 end;
 
-function HasUngroundedCycle(const AFullText, AOutputText: RawByteString;
-  const ANode: TReplyNode; const ASignal: TCloudCandidateSignal;
-  const AMaxSpan: Integer; out ACycleLen: Integer): Boolean;
+function HasActiveRunEvidence(const AActive: TActivation;
+  const ARun: RawByteString): Boolean;
+var
+  LCloud: TMuseCloud;
+  LIsland: TMuseIsland;
+  LLink: TIslandLink;
+  LSpan: RawByteString;
+begin
+  Result := False;
+  if ARun = '' then
+  begin
+    Exit;
+  end;
+  for LIsland in AActive.Islands do
+  begin
+    for LSpan in LIsland.Spans do
+    begin
+      if (Length(LSpan) >= Length(ARun)) and (Pos(ARun, LSpan) > 0) then
+      begin
+        Exit(True);
+      end;
+    end;
+    for LLink in LIsland.Links do
+    begin
+      if (LLink.Support > 0) and
+        (Length(LLink.Cue) + Length(LLink.Value) >= Length(ARun)) and
+        (Pos(ARun, LLink.Cue + LLink.Value) > 0) then
+      begin
+        Exit(True);
+      end;
+    end;
+  end;
+  for LCloud in AActive.Clouds.Clouds do
+  begin
+    if (LCloud.Kind in [ckSequence, ckHybrid]) and
+      (Length(LCloud.Sequence) >= Length(ARun)) and
+      (Pos(ARun, LCloud.Sequence) > 0) then
+    begin
+      Exit(True);
+    end;
+  end;
+end;
+
+function HasUngroundedCycle(const AActive: TActivation;
+  const AFullText, AOutputText: RawByteString; const ANode: TReplyNode;
+  const ASignal: TCloudCandidateSignal; const AMaxSpan: Integer;
+  out ACycleLen: Integer): Boolean;
 var
   LCopies: Integer;
   LFullLen: Integer;
@@ -539,6 +583,7 @@ var
   LOffset: Integer;
   LOutLen: Integer;
   LPeriod: Integer;
+  LRun: RawByteString;
   LTailPos: Integer;
 begin
   Result := False;
@@ -597,6 +642,12 @@ begin
     if (Length(ANode.Cue) >= LGroundLen) or (ANode.Given <> '') or
       (ASignal.Matched and ASignal.IsSequence and
       (ASignal.FromStepPos >= LPeriod)) then
+    begin
+      Continue;
+    end;
+    LRun := Copy(AFullText, LFullLen - LCopies * LPeriod + 1,
+      LCopies * LPeriod);
+    if HasActiveRunEvidence(AActive, LRun) then
     begin
       Continue;
     end;
@@ -847,8 +898,8 @@ var
       LNextText := LNode.Value;
     end;
     LFullText := APrompt + LNextText;
-    if (AParent >= 0) and HasUngroundedCycle(LFullText, LNextText, LNode,
-      LSignal, AReader.MaxSpan, LCycleLen) then
+    if (AParent >= 0) and HasUngroundedCycle(AActive, LFullText, LNextText,
+      LNode, LSignal, AReader.MaxSpan, LCycleLen) then
     begin
       if not AStop then
       begin

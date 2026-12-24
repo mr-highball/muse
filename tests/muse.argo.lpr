@@ -1083,6 +1083,7 @@ var
   LIndex: Integer;
   LIslands: TMuseIslands;
   LLocked: TFileStream;
+  LOutcome: TArgoRecoveryOutcome;
   LOwnerA: String;
   LOwnerB: String;
   LPinDirPath: String;
@@ -1095,6 +1096,7 @@ var
   LToken1: String;
   LToken2: String;
   LToken3: String;
+  LToken4: String;
   LTokenReplay: String;
 begin
   LRoot := IncludeTrailingPathDelimiter(AScratchRoot) + 'pin-hardening';
@@ -1319,6 +1321,38 @@ begin
     LAuditText.LoadFromFile(NativePath(LAuditPath));
     Check(LAuditText.Count = 5,
       'Completed recovery retry wrote duplicate audit entries');
+  finally
+    LAuditText.Free;
+  end;
+
+  { 5e. Failed completion after removal must NEVER report Removed=True alongside
+        False, and retrying must reconcile the pending intent into complete. }
+  Check(TArgoWriter.AcquireRevisionPin(LRoot, 'v1', LToken4, LError) =
+    rsReady, LError);
+  TArgoWriter.FailNextRecoveryCompleteAudit := True;
+  Check((not TArgoWriter.RecoverOrphanPin(LRoot, LToken4, 'operator',
+    'mid-audit failure', LRecovered, LError)) and (not LRecovered) and
+    (Pos('reconcile', LowerCase(LError)) > 0),
+    'Post-removal audit failure reported Removed=True or missed error');
+  Check(TArgoWriter.ListPinRecords(LRoot, LPinRecords, LError) and
+    (Length(LPinRecords) = 0),
+    'Simulated post-removal audit failure did not remove pin first');
+  Check(TArgoWriter.RecoverOrphanPin(LRoot, LToken4, 'operator',
+    'reconcile retry', LOutcome, LError) and (LOutcome = aroReconciled),
+    'Reconciliation retry did not return aroReconciled: ' + LError);
+  Check(TArgoWriter.RecoverOrphanPin(LRoot, LToken4, 'operator',
+    'post-reconcile noop', LOutcome, LError) and
+    (LOutcome = aroAlreadyRecovered),
+    'Second retry after reconciliation did not return aroAlreadyRecovered');
+  LAuditText := TStringList.Create;
+  try
+    LAuditText.LoadFromFile(NativePath(LAuditPath));
+    Check((LAuditText.Count = 7) and
+      (Pos('|intent|operator|' + LToken4 + '|v1|mid-audit failure',
+      LAuditText[5]) > 0) and
+      (Pos('|complete|operator|' + LToken4 + '|v1|reconcile retry',
+      LAuditText[6]) > 0),
+      'Reconciled recovery did not persist intent followed by complete');
   finally
     LAuditText.Free;
   end;

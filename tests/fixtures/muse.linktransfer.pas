@@ -56,7 +56,7 @@ implementation
 
 uses
   SysUtils,
-  wfc_solver_reference;
+  muse.internal.transforms;
 
 type
   TCandidate = record
@@ -364,9 +364,8 @@ function ResolveFactor(const AReader: TMuseReader; const AGraph: TTransformGraph
 const
   Alphabet = 256;
 var
-  LModel: TReferenceModel;
-  LReport: TReferenceDomainReport;
-  LDomains: TReferenceByteArray;
+  LModel: TTransformWfcInput;
+  LDomains: TTransformByteArray;
   LGiven: RawByteString;
   LCount: Integer;
   LWidth: Integer;
@@ -472,26 +471,15 @@ begin
   begin
     Exit(prUnavailable);
   end;
-  LModel := Default(TReferenceModel);
+  LModel := Default(TTransformWfcInput);
   LModel.CellCount := LWidth * LCount;
   LModel.ValueCount := Alphabet;
   SetLength(LModel.Compatibility, 6 * Alphabet * Alphabet);
-  SetLength(LModel.RequiredSupport, Length(LModel.Compatibility));
-  SetLength(LModel.RequiredValues, Alphabet);
   SetLength(LModel.Neighbors, LModel.CellCount * 6);
   SetLength(LModel.InitialAllowed, LModel.CellCount * Alphabet);
-  SetLength(LModel.InitialFailureKinds, LModel.CellCount);
-  SetLength(LModel.LockedValues, LModel.CellCount);
-  SetLength(LModel.CellOrder, LModel.CellCount);
   for LIndex := 0 to High(LModel.Neighbors) do
   begin
     LModel.Neighbors[LIndex] := -1;
-  end;
-  for LCell := 0 to LModel.CellCount - 1 do
-  begin
-    LModel.CellOrder[LCell] := LCell;
-    LModel.LockedValues[LCell] := -1;
-    LModel.InitialFailureKinds[LCell] := rckEntryDomain;
   end;
   for LValue := 0 to Alphabet - 1 do
   begin
@@ -555,7 +543,7 @@ begin
     Inc(LBefore, LModel.InitialAllowed[LIndex]);
   end;
   LDomains := nil;
-  if not PropagateReferenceModel(LModel, LDomains, LReport) then
+  if not PropagateTransformWfc(LModel, LDomains) then
   begin
     Exit(prConflict);
   end;

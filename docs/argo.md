@@ -175,9 +175,14 @@ unwritable or unreadable) and appends and flushes a durable `intent` record
 (`<utc>|intent|<actor>|<token>|<revision>|<reason>\n`) before deleting the
 `.pin` file. If intent persistence or flush fails, the pin remains untouched.
 After deleting the `.pin` file, it appends and flushes a matching `complete`
-record without swallowing errors; an interrupted recovery whose pin was
-already deleted after a flushed `intent` can be retried idempotently to record
-its `complete` entry.
+record without swallowing errors. The `TArgoRecoveryOutcome` overload
+distinguishes `aroFailedBeforeRemoval` (pin untouched),
+`aroRemovedPendingAudit` (pin removed while completion audit flush failed —
+returns `False`, and the boolean overload also keeps `ARemoved = False` so a
+failed incomplete audit is never mistaken for completed recovery),
+`aroRecovered` (removed and audited in one call), `aroReconciled` (pending
+`intent` reconciled by flushing `complete` on retry), and
+`aroAlreadyRecovered` (idempotent no-op).
 
 `ListPinnedRevisions` returns a sorted, validated snapshot under the shared
 storage lease. Remote allowlist reloads use it to ensure every live reader's

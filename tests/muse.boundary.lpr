@@ -208,18 +208,30 @@ begin
     (AToken = 'end');
 end;
 
+function NormalizeBoundaryPath(const APath: String): String;
+begin
+  Result := LowerCase(StringReplace(APath, '\', '/', [rfReplaceAll]));
+end;
+
+function AllowsHttpServerImport(const ANormalizedPath: String): Boolean;
+begin
+  Result := (ANormalizedPath = 'src/argo.remote.server.pas') or
+    (ANormalizedPath = 'src/muse.service.http.pas');
+end;
+
 procedure CheckSourceText(const APath, ASource: String);
 var
   LActive: TUsesStates;
   LCode: String;
   LDependency: String;
   LIndex: Integer;
+  LNormalizedPath: String;
   LStack: array of TBranchFrame;
   LStart: Integer;
   LTop: Integer;
 begin
-  if Pos('src' + PathDelim + 'internal' + PathDelim,
-      LowerCase(APath)) = 1 then
+  LNormalizedPath := NormalizeBoundaryPath(APath);
+  if Pos('src/internal/', LNormalizedPath) = 1 then
   begin
     Exit;
   end;
@@ -292,13 +304,16 @@ begin
       begin
         Check(Pos('wfc', LDependency) <> 1,
           APath + ' imports the WFC dependency outside src/internal');
-        if (Pos('src' + PathDelim, LowerCase(APath)) = 1) and
-          (LowerCase(APath) <> 'src' + PathDelim + 'argo.remote.server.pas') then
+        if Pos('src/', LNormalizedPath) = 1 then
         begin
-          Check((LDependency <> 'httpdefs') and
-            (LDependency <> 'fphttpserver') and
-            (Pos('nyx', LDependency) <> 1),
+          Check(Pos('nyx', LDependency) <> 1,
             APath + ' imports a server or UI dependency at the public boundary');
+          if not AllowsHttpServerImport(LNormalizedPath) then
+          begin
+            Check((LDependency <> 'httpdefs') and
+              (LDependency <> 'fphttpserver'),
+              APath + ' imports a server or UI dependency at the public boundary');
+          end;
         end;
       end;
       Continue;
@@ -418,6 +433,32 @@ begin
     'unit good; interface implementation uses ' +
     '{$IFDEF A} SysUtils; {$ELSEIF Defined(B)} Classes; {$ELSE} Math; {$ENDIF} ' +
     'const wfc = 1; end.');
+  CheckSourceText('src/muse.service.http.pas',
+    'unit muse.service.http; interface uses httpdefs, fphttpserver; implementation end.');
+  CheckSourceText('src\muse.service.http.pas',
+    'unit muse.service.http; interface uses httpdefs, fphttpserver; implementation end.');
+  LRejected := False;
+  try
+    CheckSourceText('src/muse.service.pas',
+      'unit muse.service; interface uses fphttpserver; implementation end.');
+  except
+    on Exception do
+    begin
+      LRejected := True;
+    end;
+  end;
+  Check(LRejected, 'Core service unit accepted an HTTP server import');
+  LRejected := False;
+  try
+    CheckSourceText('src/muse.service.http.pas',
+      'unit muse.service.http; interface uses nyx.app; implementation end.');
+  except
+    on Exception do
+    begin
+      LRejected := True;
+    end;
+  end;
+  Check(LRejected, 'HTTP service unit accepted a UI import');
 end;
 
 procedure CheckCodec;

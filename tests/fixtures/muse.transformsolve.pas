@@ -30,7 +30,7 @@ implementation
 
 uses
   SysUtils,
-  wfc_solver_reference;
+  muse.internal.transforms;
 
 type
   TDraw = class
@@ -68,9 +68,8 @@ function SolveTransform(const AGraph: TTransformGraph; const AMode: TTransformMo
   const ASeed: Cardinal; out AAssignments: TAssignments;
   const APinBefore: Integer; const APinAfter: Integer; const ASwap: Boolean): Boolean;
 var
-  LModel: TReferenceModel;
-  LReport: TReferenceSolveReport;
-  LValues: TReferenceIntegerArray;
+  LModel: TTransformWfcInput;
+  LValues: TTransformIntArray;
   LDraw: TDraw;
   LCell: Integer;
   LFactor: Integer;
@@ -106,27 +105,21 @@ begin
   begin
     Exit(False);
   end;
-  LModel := Default(TReferenceModel);
+  LModel := Default(TTransformWfcInput);
   LModel.CellCount := 2 + Length(AGraph.Patches);
   LCount := 2 * LModel.CellCount;
   LModel.ValueCount := LCount;
   SetLength(LModel.ValueWeights, LCount);
-  SetLength(LModel.RequiredValues, LCount);
   SetLength(LModel.Compatibility, 6 * LCount * LCount);
-  SetLength(LModel.RequiredSupport, Length(LModel.Compatibility));
   SetLength(LModel.Neighbors, 6 * LModel.CellCount);
-  SetLength(LModel.CellOrder, LModel.CellCount);
   SetLength(LModel.LockedValues, LModel.CellCount);
   SetLength(LModel.InitialAllowed, LModel.CellCount * LCount);
-  SetLength(LModel.InitialFailureKinds, LModel.CellCount);
   for LIndex := 0 to High(LModel.Neighbors) do
   begin
     LModel.Neighbors[LIndex] := -1;
   end;
   for LCell := 0 to LModel.CellCount - 1 do
   begin
-    LModel.CellOrder[LCell] := LCell;
-    LModel.InitialFailureKinds[LCell] := rckEntryDomain;
     LModel.LockedValues[LCell] := -1;
     LModel.InitialAllowed[LCell * LCount + 2 * LCell] := 1;
     LModel.InitialAllowed[LCell * LCount + 2 * LCell + 1] := 1;
@@ -208,14 +201,14 @@ begin
       LModel.Neighbors[0] := -1;
       LModel.Neighbors[LSaved * 6 + 2] := -1;
       LDraw.FState := ASeed;
-      if not SolveReferenceModel(LModel, 64, LDraw.Pick, LValues, LReport) then
+      if not SolveTransformWfc(LModel, 64, LDraw.Pick, LValues) then
       begin
         Exit(False);
       end;
       Bind(0, LSaved);
     end;
     LDraw.FState := ASeed;
-    Result := SolveReferenceModel(LModel, 64, LDraw.Pick, LValues, LReport);
+    Result := SolveTransformWfc(LModel, 64, LDraw.Pick, LValues);
     if not Result then
     begin
       Exit;

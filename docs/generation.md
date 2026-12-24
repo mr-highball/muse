@@ -32,10 +32,13 @@ active multi-step sequence cloud or hard cloud chain in WFC collapse (bounded
 within 4.0 nats of the current best complete log score so premature 1-byte
 stops do not discard coherent sequence completions before WFC evaluates them).
 Ungrounded multi-step repetition loops (cycles of 1–24 bytes repeating without
-matching cue coverage, conditional support or an active sequence cloud spanning
-the repeat) are damped and terminated with `grRepeated` before emitting
-duplicate cycle copies, while genuine corpus-grounded repetitions (whitespace
-indentation, nested markup and repeated motifs) pass through intact. Search is
+matching cue coverage, conditional support, an active sequence cloud spanning
+the repeat, or active learned run evidence — an observed span, supported
+`Cue + Value` transition, or sequence cloud containing the repeated run, with
+zero hardcoded byte exceptions) are damped and terminated with `grRepeated`
+before emitting duplicate cycle copies, while genuine corpus-grounded
+repetitions (whitespace indentation, non-space rules, binary padding, nested
+markup and repeated motifs) pass through intact up to their learned run length. Search is
 breadth first. `MaxBytes` caps the output, `MaxRounds` caps path depth and
 `MaxBacktracks` limits extra prefix expansions at each depth in aggregate. The
 solver uses the same backtrack bound per solve. One round can complete a
@@ -137,4 +140,10 @@ crossing changes the vehicle, then the gate, while weather remains stable
 (`TCR → BCR → BOR`). Separate checks cover free generation, a masked dead
 end, a byte-bound detour, byte-limit diagnostic parity across free and
 refined paths, non-BFS lattice ordering, infeasible-owner fallback,
-exact-distance non-overlap, binary prefixes, open choices and a feedback cycle.
+exact-distance non-overlap, paired grounded-vs-ungrounded repetition controls,
+framed multi-document `clsHistory` continue/stop 5-mode comparisons, binary
+prefixes, open choices and a feedback cycle. The separate opt-in
+`muse.editcompare` suite compares deterministic boundary search, independent
+per-site scoring and joint WFC propagation (`PropagateByteConstraints` /
+`CollapseSiteDecisions` in `muse.internal.collapse`) on 24 frozen unseen cases
+backed by Argo v3 revisions.

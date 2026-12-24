@@ -13,6 +13,7 @@ uses
   {$IFDEF UNIX}
   cthreads,
   {$ENDIF}
+  Classes,
   Math,
   SysUtils,
   argo.store,
@@ -1904,9 +1905,9 @@ var
   LReader: TMemoryModelReader;
   LReply: TReplyGraph;
 begin
-  { 1. Ungrounded URL cycle ('[h' -> 'ttp://example.org' -> '/' -> '/example.org'
-    with StopChance=0) must stop cleanly before repeating '//example.org'
-    instead of looping to MaxBytes. }
+  { 1. Negative controls (ungrounded cycles): URL loop, single-byte '[[[[['
+    loop without learned 4-copy span, and 3-byte fragment 'abcabc' loop must
+    all damp cleanly with grRepeated before repeating. }
   LModel := Default(TMuseModel);
   SetLength(LModel.Islands, 3);
   LModel.Islands[0].Id := 1;
@@ -1934,6 +1935,62 @@ begin
       (LReply.Output = 'ttp://example.org') and
       (Pos('//example.org//example.org', LReply.Output) = 0),
       'Ungrounded URL cycle was not damped before repeating: ' +
+      String(LReply.Output));
+  finally
+    LReader.Free;
+  end;
+
+  { Negative control: ungrounded single-byte '[[[[[' loop (model only ever
+    saw '[[' -> '[', never 4 consecutive '[' bytes). }
+  LModel := Default(TMuseModel);
+  SetLength(LModel.Islands, 1);
+  LModel.Islands[0].Id := 1;
+  LModel.Islands[0].Spans := ['[', '[['];
+  SetLength(LModel.Islands[0].Links, 1);
+  LModel.Islands[0].Links[0].Cue := '[[';
+  LModel.Islands[0].Links[0].Target := 1;
+  LModel.Islands[0].Links[0].Value := '[';
+  LModel.Islands[0].Links[0].Support := 10;
+  LModel.Islands[0].Links[0].Stops := 0;
+  LReader := TMemoryModelReader.Create('bracket-loop', 'v1', LModel, 16);
+  try
+    LOptions := DefaultGenerationOptions;
+    LOptions.MaxBytes := 32;
+    LOptions.MaxRounds := 32;
+    LReply := Generate(LReader, '[[', nil, LOptions);
+    Check(LReply.HasCandidate and (LReply.Reason = grRepeated) and
+      (Length(LReply.Output) < 4) and (Pos('[[[[', '[[' + LReply.Output) = 0),
+      'Ungrounded single-byte bracket loop escaped damping: ' +
+      String(LReply.Output));
+  finally
+    LReader.Free;
+  end;
+
+  { Negative control: ungrounded 3-byte fragment loop ('S' -> 'a'->'b'->'c'
+    -> 'a' without ever observing 'abcabc'). }
+  LModel := Default(TMuseModel);
+  SetLength(LModel.Islands, 4);
+  LModel.Islands[0].Id := 1;
+  LModel.Islands[0].Spans := ['S'];
+  LModel.Islands[1].Id := 2;
+  LModel.Islands[1].Spans := ['a'];
+  LModel.Islands[2].Id := 3;
+  LModel.Islands[2].Spans := ['b'];
+  LModel.Islands[3].Id := 4;
+  LModel.Islands[3].Spans := ['c'];
+  AddSyntheticLink(LModel.Islands[0], 2, 'a', 10, 0, 0);
+  AddSyntheticLink(LModel.Islands[1], 3, 'b', 10, 0, 0);
+  AddSyntheticLink(LModel.Islands[2], 4, 'c', 10, 0, 0);
+  AddSyntheticLink(LModel.Islands[3], 2, 'a', 10, 0, 0);
+  LReader := TMemoryModelReader.Create('frag-loop', 'v1', LModel, 16);
+  try
+    LOptions := DefaultGenerationOptions;
+    LOptions.MaxBytes := 32;
+    LOptions.MaxRounds := 32;
+    LReply := Generate(LReader, 'S', nil, LOptions);
+    Check(LReply.HasCandidate and (LReply.Reason = grRepeated) and
+      (Pos('abcabc', LReply.Output) = 0) and (Length(LReply.Output) <= 5),
+      'Ungrounded 3-byte fragment loop escaped damping: ' +
       String(LReply.Output));
   finally
     LReader.Free;
@@ -1967,14 +2024,18 @@ begin
     LReader.Free;
   end;
 
-  { 3. Grounded repeated whitespace (6 spaces), nested markup, and repeated
-    musical motif must all complete intact without false damping. }
+  { 3. Positive controls (grounded repetitions, byte-agnostic): whitespace
+    indentation, prompt-#3 style 4-space-to-7-space run, non-space '====='
+    heading rule, repeated binary #$AA padding, nested markup, and repeated
+    musical motif must all complete intact without hardcoding byte 32. }
   LIslands := Train(['</comment>'#10'      <text>', '<a><b></b></a>',
-    'M:C4 E4 G4 C4 E4 G4 .'], 16, 0);
+    'M:C4 E4 G4 C4 E4 G4 .', 'H:===== Title.', 'H:===== Title.',
+    #$01#$AA#$AA#$AA#$AA#$AA#$AA#$02, #$01#$AA#$AA#$AA#$AA#$AA#$AA#$02],
+    16, 0);
   LReader := TMemoryModelReader.Create('valid-repeats', 'v1', LIslands, 16);
   try
     LOptions := DefaultGenerationOptions;
-    LOptions.Lookup.Islands := 128;
+    LOptions.Lookup.Islands := 256;
     LOptions.MaxBytes := 64;
     LOptions.MaxRounds := 64;
     LReply := Generate(LReader, '</comment>'#10, nil, LOptions);
@@ -1990,8 +2051,339 @@ begin
     Check(LReply.HasCandidate and (LReply.Reason = grComplete) and
       (LReply.Output = 'C4 E4 G4 .'),
       'Valid repeated musical motif was damped: ' + String(LReply.Output));
+    LReply := Generate(LReader, 'H:===', nil, LOptions);
+    Check(LReply.HasCandidate and (LReply.Reason = grComplete) and
+      (LReply.Output = '== Title.'),
+      'Valid non-space ===== repetition was damped: ' + String(LReply.Output));
+    LReply := Generate(LReader, #$01#$AA#$AA, nil, LOptions);
+    Check(LReply.HasCandidate and (LReply.Reason = grComplete) and
+      (LReply.Output = #$AA#$AA#$AA#$AA#$02),
+      'Valid repeated binary #$AA padding was damped');
   finally
     LReader.Free;
+  end;
+
+  { Prompt-#3 style regression: prompt ends with 4 copies of a byte where a
+    shorter 3-byte homogeneous cue has higher concentration than the 4-byte
+    and 5-byte cues, while active islands own a 5-byte -> 6-byte transition
+    leading to ':'. Uses non-space '=' to prove zero byte-32 hardcoding. }
+  LModel := Default(TMuseModel);
+  SetLength(LModel.Islands, 5);
+  LModel.Islands[0].Id := 1;
+  LModel.Islands[0].Spans := ['==='];
+  LModel.Islands[1].Id := 2;
+  LModel.Islands[1].Spans := ['===='];
+  LModel.Islands[2].Id := 3;
+  LModel.Islands[2].Spans := ['====='];
+  LModel.Islands[3].Id := 4;
+  LModel.Islands[3].Spans := ['======'];
+  LModel.Islands[4].Id := 5;
+  LModel.Islands[4].Spans := ['=', ':'];
+  AddSyntheticLink(LModel.Islands[0], 5, '=', 80, 20, 0);
+  AddSyntheticLink(LModel.Islands[1], 5, '=', 65, 35, 0);
+  AddSyntheticLink(LModel.Islands[2], 5, '=', 60, 40, 0);
+  AddSyntheticLink(LModel.Islands[3], 5, ':', 100, 0, 100);
+  LReader := TMemoryModelReader.Create('p3-nonspace', 'v1', LModel, 16);
+  try
+    LOptions := DefaultGenerationOptions;
+    LOptions.MaxBytes := 16;
+    LOptions.MaxRounds := 16;
+    LReply := Generate(LReader, 'X====', nil, LOptions);
+    Check(LReply.HasCandidate and (LReply.Reason = grComplete) and
+      (LReply.Output = '==:'),
+      'Grounded non-space Prompt-#3 run was damped after 1 byte: ' +
+      String(LReply.Output));
+  finally
+    LReader.Free;
+  end;
+end;
+
+procedure CheckFramedCloudContinueStop(const ARoot: String);
+type
+  TCompareMode = (cmIslands, cmHints, cmScoring, cmWfc, cmWfcSpatial);
+const
+  CModeNames: array[TCompareMode] of String = (
+    'islands-only', 'cloud-hints', 'cloud-scoring', 'cloud-wfc',
+    'cloud-wfc-spatial'
+  );
+  CPrompts: array[0..5] of RawByteString = (
+    'P1>', 'P2>', 'P3>', 'P4>', 'P5>', 'P6>'
+  );
+  CStep0: array[0..5] of RawByteString = (
+    'a', 'c', 'e', 'g', 'k', 'm'
+  );
+  CStep1: array[0..5] of RawByteString = (
+    'b!', 'd!', 'f!', 'h!', 'l!', 'n!'
+  );
+  CHistFrames: array[0..5] of RawByteString = (
+    '[doc:full-1]', '[doc:full-2]', '[doc:full-3]',
+    '[doc:full-4]', '[doc:full-5]', '[doc:full-6]'
+  );
+var
+  LAct: TActivation;
+  LCloudBytes: Int64;
+  LCloudStats: TCloudLearnStats;
+  LEarly: Integer;
+  LError: String;
+  LHistoryLinks: Integer;
+  LI: Integer;
+  LIslandBytes: Int64;
+  LIslandResult: TLearningResult;
+  LLearned: TMuseModel;
+  LLimits: TLearningLimits;
+  LLink: TCloudLink;
+  LMatched: Integer;
+  LMode: TCompareMode;
+  LModel: TMuseModel;
+  LOpts: TGenerationOptions;
+  LOverruns: Integer;
+  LReply: TReplyGraph;
+  LReplyMask: TReplyGraph;
+  LReplyRest: TReplyGraph;
+  LSig: TCloudCandidateSignal;
+  LSources: array of TLearningSource;
+  LStartCloud: QWord;
+  LStartIsland: QWord;
+  LStore: TArgoStore;
+  LWhole: Integer;
+  LWholeCounts: array[TCompareMode] of Integer;
+  LEarlyCounts: array[TCompareMode] of Integer;
+  LCloudIdx: Integer;
+  LExpected: RawByteString;
+  LPrefixMatch: Integer;
+begin
+  { Part 1: Disjoint multi-turn framed corpus with explicit source boundaries
+    so LearnModel genuinely discovers recurring clouds and clsHistory links
+    disambiguating identical Turn-2 prompts from Turn-1 frames. }
+  SetLength(LSources, 24);
+  try
+    for LI := 0 to 5 do
+    begin
+      LSources[4 * LI] := Default(TLearningSource);
+      LSources[4 * LI].ContentId := 'brief-frame-' + IntToStr(LI);
+      LSources[4 * LI].Selected := True;
+      LSources[4 * LI].Stream := TMemoryStream.Create;
+      LExpected := '[mode:brief]';
+      LSources[4 * LI].Stream.WriteBuffer(LExpected[1], Length(LExpected));
+      LSources[4 * LI].Stream.Position := 0;
+
+      LSources[4 * LI + 1] := Default(TLearningSource);
+      LSources[4 * LI + 1].ContentId := 'brief-turn-' + IntToStr(LI);
+      LSources[4 * LI + 1].Selected := True;
+      LSources[4 * LI + 1].Stream := TMemoryStream.Create;
+      LExpected := 'turn>P1>a';
+      LSources[4 * LI + 1].Stream.WriteBuffer(LExpected[1], Length(LExpected));
+      LSources[4 * LI + 1].Stream.Position := 0;
+
+      LSources[4 * LI + 2] := Default(TLearningSource);
+      LSources[4 * LI + 2].ContentId := 'full-frame-' + IntToStr(LI);
+      LSources[4 * LI + 2].Selected := True;
+      LSources[4 * LI + 2].Stream := TMemoryStream.Create;
+      LExpected := '[mode:full]';
+      LSources[4 * LI + 2].Stream.WriteBuffer(LExpected[1], Length(LExpected));
+      LSources[4 * LI + 2].Stream.Position := 0;
+
+      LSources[4 * LI + 3] := Default(TLearningSource);
+      LSources[4 * LI + 3].ContentId := 'full-turn-' + IntToStr(LI);
+      LSources[4 * LI + 3].Selected := True;
+      LSources[4 * LI + 3].Stream := TMemoryStream.Create;
+      LExpected := 'turn>P1>b!';
+      LSources[4 * LI + 3].Stream.WriteBuffer(LExpected[1], Length(LExpected));
+      LSources[4 * LI + 3].Stream.Position := 0;
+    end;
+    LLimits := DefaultLearningLimits;
+    LLimits.MaxSpan := 16;
+    LLimits.MaxDistance := 32;
+    LLearned := LearnModel(LSources, LLimits, DefaultCloudLearnOptions,
+      LIslandResult, LCloudStats);
+  finally
+    for LI := 0 to High(LSources) do
+    begin
+      LSources[LI].Stream.Free;
+    end;
+  end;
+  LHistoryLinks := 0;
+  for LCloudIdx := 0 to High(LLearned.Clouds) do
+  begin
+    for LLink in LLearned.Clouds[LCloudIdx].Links do
+    begin
+      if LLink.Scope = clsHistory then
+      begin
+        Inc(LHistoryLinks);
+      end;
+    end;
+  end;
+  Check((Length(LLearned.Clouds) > 0) and (LHistoryLinks > 0),
+    'Disjoint multi-document framed corpus did not learn clsHistory links');
+  WriteLn('framed-learn clouds=', Length(LLearned.Clouds),
+    ' clsHistory_links=', LHistoryLinks);
+
+  { Part 2: Controlled frozen-local-proposal continue/stop suite published to a
+    real Argo v3 store across 6 distinct framed prompts. Local proposals have
+    StopChance=0.55 at Step 0 (favoring early 1-byte stop without sequence WFC)
+    while each prompt's framed ckSequence cloud covers Step 0 + Step 1. }
+  LModel := Default(TMuseModel);
+  SetLength(LModel.Islands, 18);
+  SetLength(LModel.Clouds, 6);
+  for LI := 0 to 5 do
+  begin
+    LModel.Islands[3 * LI].Id := Cardinal(3 * LI + 1);
+    LModel.Islands[3 * LI].Spans := [CPrompts[LI]];
+    LModel.Islands[3 * LI + 1].Id := Cardinal(3 * LI + 2);
+    LModel.Islands[3 * LI + 1].Spans := [CStep0[LI]];
+    LModel.Islands[3 * LI + 2].Id := Cardinal(3 * LI + 3);
+    LModel.Islands[3 * LI + 2].Spans := [CStep1[LI]];
+    AddSyntheticLink(LModel.Islands[3 * LI], Cardinal(3 * LI + 2),
+      CStep0[LI], 20, 0, 11);
+    AddSyntheticLink(LModel.Islands[3 * LI + 1], Cardinal(3 * LI + 3),
+      CStep1[LI], 9, 0, 9);
+
+    LModel.Clouds[LI].Id := Cardinal(LI + 1);
+    LModel.Clouds[LI].Level := 1;
+    LModel.Clouds[LI].Kind := ckSequence;
+    LModel.Clouds[LI].Sequence := CPrompts[LI] + CStep0[LI] + CStep1[LI];
+    LModel.Clouds[LI].Support := 12;
+    SetLength(LModel.Clouds[LI].Members, 3);
+    LModel.Clouds[LI].Members[0].Span := CPrompts[LI];
+    LModel.Clouds[LI].Members[0].IslandId := Cardinal(3 * LI + 1);
+    LModel.Clouds[LI].Members[0].Ordinal := 0;
+    LModel.Clouds[LI].Members[1].Span := CStep0[LI];
+    LModel.Clouds[LI].Members[1].IslandId := Cardinal(3 * LI + 2);
+    LModel.Clouds[LI].Members[1].Ordinal := 1;
+    LModel.Clouds[LI].Members[2].Span := CStep1[LI];
+    LModel.Clouds[LI].Members[2].IslandId := Cardinal(3 * LI + 3);
+    LModel.Clouds[LI].Members[2].Ordinal := 2;
+  end;
+
+  if not TArgoWriter.WriteModel(ARoot, 'framed-stop', 'framed-v1', LModel,
+    LError) then
+  begin
+    raise Exception.Create(LError);
+  end;
+  LStore := TArgoStore.Create(ARoot, 'framed-v1', 256);
+  try
+    Check(LStore.OpenStatus = rsReady, LStore.LastError);
+    FillChar(LWholeCounts, SizeOf(LWholeCounts), 0);
+    FillChar(LEarlyCounts, SizeOf(LEarlyCounts), 0);
+    for LMode := Low(TCompareMode) to High(TCompareMode) do
+    begin
+      LStore.ClearCache;
+      LStartIsland := LStore.Stats.BytesRead;
+      LStartCloud := LStore.Stats.CloudBytesRead;
+      LWhole := 0;
+      LEarly := 0;
+      LOverruns := 0;
+      LMatched := 0;
+      for LI := 0 to 5 do
+      begin
+        LExpected := CStep0[LI] + CStep1[LI];
+        LOpts := DefaultGenerationOptions;
+        LOpts.Seed := 42;
+        LOpts.Lookup.Islands := 64;
+        case LMode of
+          cmIslands:
+            LOpts.CloudLookup := Default(TCloudLookupLimits);
+          cmHints:
+          begin
+            LOpts.CloudLookup := DefaultCloudLookupLimits;
+            LOpts.CloudLookup.UseScoring := False;
+            LOpts.CloudLookup.UseInCollapse := False;
+          end;
+          cmScoring:
+          begin
+            LOpts.CloudLookup := DefaultCloudLookupLimits;
+            LOpts.CloudLookup.UseScoring := True;
+            LOpts.CloudLookup.UseInCollapse := False;
+          end;
+          cmWfc:
+          begin
+            LOpts.CloudLookup := DefaultCloudLookupLimits;
+            LOpts.CloudLookup.UseScoring := True;
+            LOpts.CloudLookup.UseInCollapse := True;
+          end;
+          cmWfcSpatial:
+          begin
+            LOpts.CloudLookup := DefaultCloudLookupLimits;
+            LOpts.CloudLookup.UseScoring := True;
+            LOpts.CloudLookup.UseInCollapse := True;
+            LOpts.CloudLookup.UseSpatialBias := True;
+          end;
+        end;
+        LReply := Generate(LStore, CPrompts[LI], [CHistFrames[LI]], LOpts);
+        LPrefixMatch := 0;
+        while (LPrefixMatch < Length(LExpected)) and
+          (LPrefixMatch < Length(LReply.Output)) and
+          (LReply.Output[LPrefixMatch + 1] = LExpected[LPrefixMatch + 1]) do
+        begin
+          Inc(LPrefixMatch);
+        end;
+        Inc(LMatched, LPrefixMatch);
+        if LReply.Output = LExpected then
+        begin
+          Inc(LWhole);
+        end
+        else if (Length(LReply.Output) < Length(LExpected)) and
+          (LPrefixMatch = Length(LReply.Output)) then
+        begin
+          Inc(LEarly);
+        end
+        else if Length(LReply.Output) > Length(LExpected) then
+        begin
+          Inc(LOverruns);
+        end;
+        if (LMode = cmWfc) and (LI = 0) then
+        begin
+          { Trace exact cloud ID, step position, supported next byte/end,
+            local stop chance, and selected transition on prompt 0. }
+          LAct := Explore(LStore, CPrompts[LI] + CStep0[LI], [CHistFrames[LI]],
+            nil, LOpts.Lookup, LOpts.Mask, LOpts.CloudLookup, LOpts.CloudMask);
+          LSig := EvaluateCloudCandidate(LAct.Clouds, Cardinal(3 * LI + 3),
+            CStep1[LI], Length(CPrompts[LI] + CStep0[LI]), LOpts.CloudMask,
+            False, Default(TIslandPosition));
+          Check(LSig.Matched and LSig.IsSequence and
+            (LSig.FromCloudId = 1) and (LSig.FromStepPos = 4) and
+            (LSig.NextStepPos = 0),
+            'Sequence trace lost active cloud ID or step position');
+          WriteLn('framed-trace prompt=', CPrompts[LI],
+            ' cloud=', LSig.FromCloudId, ' step=', LSig.FromStepPos,
+            '->', LSig.NextStepPos, ' next=', CStep1[LI],
+            ' localStop0=', LReply.Nodes[0].StopChance:0:2,
+            ' localStop1=', LReply.Nodes[1].StopChance:0:2,
+            ' out=', LReply.Output);
+        end;
+        if LMode = cmWfc then
+        begin
+          { Mask just the winning continuation cloud, verify flip to early
+            stop, then restore and verify exact full sequence restoration. }
+          LOpts.CloudMask.FromCloudId := Cardinal(LI + 1);
+          LReplyMask := Generate(LStore, CPrompts[LI], [CHistFrames[LI]], LOpts);
+          Check(LReplyMask.HasCandidate and (LReplyMask.Reason = grComplete) and
+            (LReplyMask.Output = CStep0[LI]),
+            'Masking winning continuation cloud did not revert to early stop');
+          LOpts.CloudMask := Default(TCloudMask);
+          LReplyRest := Generate(LStore, CPrompts[LI], [CHistFrames[LI]], LOpts);
+          Check(LReplyRest.HasCandidate and (LReplyRest.Reason = grComplete) and
+            (LReplyRest.Output = LExpected),
+            'Restoring continuation cloud did not recover full sequence');
+        end;
+      end;
+      LIslandBytes := Int64(LStore.Stats.BytesRead - LStartIsland);
+      LCloudBytes := Int64(LStore.Stats.CloudBytesRead - LStartCloud);
+      LWholeCounts[LMode] := LWhole;
+      LEarlyCounts[LMode] := LEarly;
+      WriteLn('framed-mode mode=', CModeNames[LMode],
+        ' prompts=6 whole=', LWhole, '/6 early=', LEarly,
+        ' overruns=', LOverruns, ' matched=', LMatched, '/18',
+        ' argo_island_bytes=', LIslandBytes,
+        ' argo_cloud_bytes=', LCloudBytes);
+    end;
+    Check((LWholeCounts[cmIslands] = 0) and (LEarlyCounts[cmIslands] = 6) and
+      (LWholeCounts[cmHints] = 0) and (LWholeCounts[cmScoring] = 0) and
+      (LWholeCounts[cmWfc] = 6) and (LEarlyCounts[cmWfc] = 0) and
+      (LWholeCounts[cmWfcSpatial] = 6),
+      'Framed continue/stop suite did not separate WFC from hints/scoring');
+  finally
+    LStore.Free;
   end;
 end;
 
@@ -2019,6 +2411,7 @@ begin
   CheckCloudEndToEnd;
   CheckSequenceCloudWfc;
   CheckStoppingAndRepetition;
+  CheckFramedCloudContinueStop(LRoot);
   CheckMass;
   CheckContinuation(LRoot);
   CheckCycle(LRoot);

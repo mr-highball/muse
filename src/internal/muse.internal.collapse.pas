@@ -38,6 +38,31 @@ type
     CloudTransitions: TCloudStepTransitions;
   end;
   TPathStates = array of TPathState;
+  TConstraintEdge = record
+    LeftCell: Integer;
+    RightCell: Integer;
+    Axis: Byte; { 0 = equality/repeat, 1 = directed adjacency (Left -> Right) }
+  end;
+  TConstraintEdges = array of TConstraintEdge;
+  TByteMatrix = array of Byte;
+  TConstraintReport = record
+    Status: TCollapseState;
+    Singletons: Integer;
+    Ambiguous: Integer;
+    Removed: Integer;
+    Propagations: Integer;
+  end;
+  TFactorWeight = record
+    KeepWeight: Integer;
+    ChangeWeight: Integer;
+  end;
+  TFactorWeights = array of TFactorWeight;
+  TSiteConstraint = record
+    Factor: Integer;
+    Pin: ShortInt; { -1 = free, 0 = keep, 1 = change }
+  end;
+  TSiteConstraints = array of TSiteConstraint;
+  TDecisionArray = array of Boolean;
 
 function CollapseExtent(const AChoices: TPredictions; const AExtent: Integer;
   const ASeed: Cardinal; const ABacktracks: Integer; out ASelected: Integer): TCollapseState;
@@ -47,6 +72,13 @@ function CollapsePaths(const AStates: TPathStates;
   const AInitialCloudStates: TCloudStateArray; const ASeed: Cardinal;
   const ABacktracks: Integer; out ALeaf: Integer;
   out AResolvedClouds: TCloudStateArray): TCollapseState; overload;
+function PropagateByteConstraints(const ACellCount, AValueCount: Integer;
+  const AInitialAllowed: TByteMatrix; const AAdjacency: TByteMatrix;
+  const AEdges: TConstraintEdges; out AFinalDomains: TByteMatrix;
+  out AReport: TConstraintReport): Boolean;
+function CollapseSiteDecisions(const AFactors: TFactorWeights;
+  const ASites: TSiteConstraints; const ALinkRepeats: Boolean;
+  const ASeed: Cardinal; out ADecisions: TDecisionArray): Boolean;
 
 implementation
 
@@ -504,6 +536,255 @@ begin
       AResolvedClouds[I] := LPairNext[K];
     end;
     Result := csResolved;
+  finally
+    LRng.Free;
+  end;
+end;
+
+function PropagateByteConstraints(const ACellCount, AValueCount: Integer;
+  const AInitialAllowed: TByteMatrix; const AAdjacency: TByteMatrix;
+  const AEdges: TConstraintEdges; out AFinalDomains: TByteMatrix;
+  out AReport: TConstraintReport): Boolean;
+const
+  CReverse: array[0..5] of Integer = (2, 3, 0, 1, 5, 4);
+var
+  LBefore: Integer;
+  LCell: Integer;
+  LCount: Integer;
+  LDomains: TReferenceByteArray;
+  LEdge: TConstraintEdge;
+  LIndex: Integer;
+  LModel: TReferenceModel;
+  LRefReport: TReferenceDomainReport;
+  LVal: Integer;
+  LOther: Integer;
+begin
+  Result := False;
+  AFinalDomains := nil;
+  AReport := Default(TConstraintReport);
+  AReport.Status := csContradiction;
+  if (ACellCount < 1) or (AValueCount < 1) or (AValueCount > 256) or
+    (Length(AInitialAllowed) <> ACellCount * AValueCount) or
+    (Length(AAdjacency) <> AValueCount * AValueCount) then
+  begin
+    Exit;
+  end;
+  LModel := Default(TReferenceModel);
+  LModel.CellCount := ACellCount;
+  LModel.ValueCount := AValueCount;
+  SetLength(LModel.Compatibility, 6 * AValueCount * AValueCount);
+  SetLength(LModel.RequiredSupport, Length(LModel.Compatibility));
+  SetLength(LModel.RequiredValues, AValueCount);
+  SetLength(LModel.Neighbors, 6 * ACellCount);
+  SetLength(LModel.InitialAllowed, ACellCount * AValueCount);
+  SetLength(LModel.InitialFailureKinds, ACellCount);
+  SetLength(LModel.LockedValues, ACellCount);
+  SetLength(LModel.CellOrder, ACellCount);
+  for LIndex := 0 to High(LModel.Neighbors) do
+  begin
+    LModel.Neighbors[LIndex] := -1;
+  end;
+  for LCell := 0 to ACellCount - 1 do
+  begin
+    LModel.CellOrder[LCell] := LCell;
+    LModel.LockedValues[LCell] := -1;
+    LModel.InitialFailureKinds[LCell] := rckEntryDomain;
+  end;
+  { Axis 0 <-> 2: equality (repeated site consistency). }
+  for LVal := 0 to AValueCount - 1 do
+  begin
+    LModel.Compatibility[LVal * AValueCount + LVal] := 1;
+    LModel.Compatibility[(2 * AValueCount + LVal) * AValueCount + LVal] := 1;
+  end;
+  { Axis 1 <-> 3: directed byte adjacency (Left -> Right). }
+  for LVal := 0 to AValueCount - 1 do
+  begin
+    for LOther := 0 to AValueCount - 1 do
+    begin
+      if AAdjacency[LVal * AValueCount + LOther] <> 0 then
+      begin
+        LModel.Compatibility[(AValueCount + LVal) * AValueCount + LOther] := 1;
+        LModel.Compatibility[(3 * AValueCount + LOther) * AValueCount + LVal] := 1;
+      end;
+    end;
+  end;
+  LBefore := 0;
+  for LIndex := 0 to High(AInitialAllowed) do
+  begin
+    if AInitialAllowed[LIndex] <> 0 then
+    begin
+      LModel.InitialAllowed[LIndex] := 1;
+      Inc(LBefore);
+    end;
+  end;
+  for LEdge in AEdges do
+  begin
+    if (LEdge.LeftCell < 0) or (LEdge.LeftCell >= ACellCount) or
+      (LEdge.RightCell < 0) or (LEdge.RightCell >= ACellCount) or
+      (LEdge.Axis > 1) then
+    begin
+      Exit;
+    end;
+    LModel.Neighbors[LEdge.LeftCell * 6 + LEdge.Axis] := LEdge.RightCell;
+    LModel.Neighbors[LEdge.RightCell * 6 + CReverse[LEdge.Axis]] :=
+      LEdge.LeftCell;
+  end;
+  LDomains := nil;
+  if not PropagateReferenceModel(LModel, LDomains, LRefReport) then
+  begin
+    AReport.Status := csContradiction;
+    AReport.Propagations := LRefReport.Propagations;
+    Exit(False);
+  end;
+  SetLength(AFinalDomains, Length(LDomains));
+  LCount := 0;
+  for LIndex := 0 to High(LDomains) do
+  begin
+    AFinalDomains[LIndex] := LDomains[LIndex];
+    Inc(LCount, Ord(LDomains[LIndex] <> 0));
+  end;
+  AReport.Removed := Max(0, LBefore - LCount);
+  AReport.Propagations := LRefReport.Propagations;
+  for LCell := 0 to ACellCount - 1 do
+  begin
+    LCount := 0;
+    for LVal := 0 to AValueCount - 1 do
+    begin
+      if AFinalDomains[LCell * AValueCount + LVal] <> 0 then
+      begin
+        Inc(LCount);
+      end;
+    end;
+    if LCount = 1 then
+    begin
+      Inc(AReport.Singletons);
+    end
+    else if LCount > 1 then
+    begin
+      Inc(AReport.Ambiguous);
+    end;
+  end;
+  AReport.Status := csResolved;
+  Result := True;
+end;
+
+function CollapseSiteDecisions(const AFactors: TFactorWeights;
+  const ASites: TSiteConstraints; const ALinkRepeats: Boolean;
+  const ASeed: Cardinal; out ADecisions: TDecisionArray): Boolean;
+var
+  LCell: Integer;
+  LCount: Integer;
+  LFactorCount: Integer;
+  LIndex: Integer;
+  LModel: TReferenceModel;
+  LPrevious: array of Integer;
+  LReport: TReferenceSolveReport;
+  LRng: TPathRandom;
+  LValues: TReferenceIntegerArray;
+
+  procedure BindPair(const ALeft, ARight: Integer);
+  var
+    LNeighbor: Integer;
+    LSide: Integer;
+    LValue: Integer;
+  begin
+    LModel.Neighbors[ALeft * 6] := ARight;
+    LModel.Neighbors[ARight * 6 + 2] := ALeft;
+    for LSide := 0 to 1 do
+    begin
+      LValue := 2 * ALeft + LSide;
+      LNeighbor := 2 * ARight + LSide;
+      LModel.Compatibility[LValue * LCount + LNeighbor] := 1;
+      LModel.Compatibility[(2 * LCount + LNeighbor) * LCount + LValue] := 1;
+    end;
+  end;
+
+begin
+  Result := False;
+  ADecisions := nil;
+  LFactorCount := Length(AFactors);
+  if (LFactorCount < 1) or (Length(ASites) < 1) then
+  begin
+    Exit;
+  end;
+  LModel := Default(TReferenceModel);
+  LModel.CellCount := LFactorCount + Length(ASites);
+  LCount := 2 * LModel.CellCount;
+  LModel.ValueCount := LCount;
+  SetLength(LModel.ValueWeights, LCount);
+  SetLength(LModel.RequiredValues, LCount);
+  SetLength(LModel.Compatibility, 6 * LCount * LCount);
+  SetLength(LModel.RequiredSupport, Length(LModel.Compatibility));
+  SetLength(LModel.Neighbors, 6 * LModel.CellCount);
+  SetLength(LModel.CellOrder, LModel.CellCount);
+  SetLength(LModel.LockedValues, LModel.CellCount);
+  SetLength(LModel.InitialAllowed, LModel.CellCount * LCount);
+  SetLength(LModel.InitialFailureKinds, LModel.CellCount);
+  for LIndex := 0 to High(LModel.Neighbors) do
+  begin
+    LModel.Neighbors[LIndex] := -1;
+  end;
+  for LCell := 0 to LModel.CellCount - 1 do
+  begin
+    LModel.CellOrder[LCell] := LCell;
+    LModel.InitialFailureKinds[LCell] := rckEntryDomain;
+    LModel.LockedValues[LCell] := -1;
+    LModel.InitialAllowed[LCell * LCount + 2 * LCell] := 1;
+    LModel.InitialAllowed[LCell * LCount + 2 * LCell + 1] := 1;
+    LModel.ValueWeights[2 * LCell] := 1;
+    LModel.ValueWeights[2 * LCell + 1] := 1;
+  end;
+  SetLength(LPrevious, LFactorCount);
+  for LIndex := 0 to LFactorCount - 1 do
+  begin
+    LPrevious[LIndex] := LIndex;
+    LModel.ValueWeights[2 * LIndex] := Max(1, AFactors[LIndex].KeepWeight);
+    LModel.ValueWeights[2 * LIndex + 1] :=
+      Max(1, AFactors[LIndex].ChangeWeight);
+  end;
+  for LIndex := 0 to High(ASites) do
+  begin
+    if (ASites[LIndex].Factor < 0) or
+      (ASites[LIndex].Factor >= LFactorCount) then
+    begin
+      Exit;
+    end;
+    LCell := LFactorCount + LIndex;
+    if ALinkRepeats then
+    begin
+      BindPair(LPrevious[ASites[LIndex].Factor], LCell);
+      LPrevious[ASites[LIndex].Factor] := LCell;
+    end
+    else
+    begin
+      LModel.ValueWeights[2 * LCell] :=
+        LModel.ValueWeights[2 * ASites[LIndex].Factor];
+      LModel.ValueWeights[2 * LCell + 1] :=
+        LModel.ValueWeights[2 * ASites[LIndex].Factor + 1];
+    end;
+    if ASites[LIndex].Pin = 0 then
+    begin
+      LModel.LockedValues[LCell] := 2 * LCell;
+    end
+    else if ASites[LIndex].Pin = 1 then
+    begin
+      LModel.LockedValues[LCell] := 2 * LCell + 1;
+    end;
+  end;
+  LRng := TPathRandom.Create;
+  try
+    LRng.FState := ASeed;
+    if not SolveReferenceModel(LModel, 64, LRng.Pick, LValues, LReport) then
+    begin
+      Exit(False);
+    end;
+    SetLength(ADecisions, Length(ASites));
+    for LIndex := 0 to High(ASites) do
+    begin
+      LCell := LFactorCount + LIndex;
+      ADecisions[LIndex] := Odd(LValues[LCell]);
+    end;
+    Result := True;
   finally
     LRng.Free;
   end;

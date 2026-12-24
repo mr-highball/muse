@@ -64,6 +64,9 @@ type
   end;
   TArgoPinInfos = array of TArgoPinInfo;
 
+  TArgoRecoveryOutcome = (aroFailedBeforeRemoval, aroRemovedPendingAudit,
+    aroRecovered, aroReconciled, aroAlreadyRecovered);
+
   TArgoReadStats = record
     ManifestReads: QWord;
     PageReads: QWord;
@@ -83,6 +86,7 @@ type
 
   TArgoWriter = class
   public
+    class var FailNextRecoveryCompleteAudit: Boolean;
     class function WriteModel(const ARoot, AModelID, ARevisionID: String;
       const AIslands: TMuseIslands; out AError: String): Boolean; overload; static;
     class function WriteModel(const ARoot, AModelID, ARevisionID: String;
@@ -108,7 +112,10 @@ type
       out APins: TArgoPinInfos; out AError: String): Boolean; static;
     class function RecoverOrphanPin(const ARoot, APinToken, AActorID,
       AReason: String; out ARemoved: Boolean;
-      out AError: String): Boolean; static;
+      out AError: String): Boolean; overload; static;
+    class function RecoverOrphanPin(const ARoot, APinToken, AActorID,
+      AReason: String; out AOutcome: TArgoRecoveryOutcome;
+      out AError: String): Boolean; overload; static;
     class function AcquirePinnedRevisionGuard(const ARoot: String;
       out ARevisionIDs: TArgoRevisionIDs; out AGuard: IArgoPinGuard;
       out AError: String): Boolean; static;
@@ -3559,6 +3566,17 @@ end;
 class function TArgoWriter.RecoverOrphanPin(const ARoot, APinToken, AActorID,
   AReason: String; out ARemoved: Boolean; out AError: String): Boolean;
 var
+  LOutcome: TArgoRecoveryOutcome;
+begin
+  Result := RecoverOrphanPin(ARoot, APinToken, AActorID, AReason,
+    LOutcome, AError);
+  ARemoved := Result and (LOutcome = aroRecovered);
+end;
+
+class function TArgoWriter.RecoverOrphanPin(const ARoot, APinToken, AActorID,
+  AReason: String; out AOutcome: TArgoRecoveryOutcome;
+  out AError: String): Boolean;
+var
   LAuditLine: RawByteString;
   LAuditPath: String;
   LDisappeared: Boolean;
@@ -3572,7 +3590,7 @@ var
   LRevisionLabel: String;
   LReasonText: String;
 begin
-  ARemoved := False;
+  AOutcome := aroFailedBeforeRemoval;
   AError := '';
   Result := False;
   if not IsArgoIdentifier(APinToken) then
@@ -3630,9 +3648,15 @@ begin
           LRevisionLabel, LReasonText);
         if not AppendDurableAuditRecord(LAuditPath, LAuditLine, AError) then
         begin
+          AOutcome := aroRemovedPendingAudit;
+          AError := 'Argo orphan pin was already removed and completion ' +
+            'audit flush failed; retry to reconcile (' + AError + ')';
           Exit;
         end;
+        AOutcome := aroReconciled;
+        Exit(True);
       end;
+      AOutcome := aroAlreadyRecovered;
       Exit(True);
     end;
     if ReadSinglePinRecord(APinToken, LPath, LInfo, LDisappeared,
@@ -3648,20 +3672,33 @@ begin
       LRevisionLabel, LReasonText);
     if not AppendDurableAuditRecord(LAuditPath, LAuditLine, AError) then
     begin
+      AOutcome := aroFailedBeforeRemoval;
       Exit;
     end;
     if not DeleteFile(LPath) then
     begin
+      AOutcome := aroFailedBeforeRemoval;
       AError := 'Could not remove orphan Argo revision pin';
       Exit;
     end;
-    ARemoved := True;
     LAuditLine := FormatRecoveryAuditLine('complete', AActorID, APinToken,
       LRevisionLabel, LReasonText);
-    if not AppendDurableAuditRecord(LAuditPath, LAuditLine, AError) then
+    if FailNextRecoveryCompleteAudit then
     begin
+      FailNextRecoveryCompleteAudit := False;
+      AOutcome := aroRemovedPendingAudit;
+      AError := 'Argo orphan pin removed but completion audit flush failed; ' +
+        'retry to reconcile';
       Exit;
     end;
+    if not AppendDurableAuditRecord(LAuditPath, LAuditLine, AError) then
+    begin
+      AOutcome := aroRemovedPendingAudit;
+      AError := 'Argo orphan pin removed but completion audit flush failed; ' +
+        'retry to reconcile (' + AError + ')';
+      Exit;
+    end;
+    AOutcome := aroRecovered;
     Result := True;
   finally
     LLease.Free;

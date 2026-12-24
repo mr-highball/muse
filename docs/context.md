@@ -143,8 +143,10 @@ so it should not be the service's per-turn persistence format.
 
 `muse.sessions` covers explicit/session parity, fork isolation, restart,
 authorship and per-turn metadata, no-candidate retry behavior, binary frames,
-digest forgery, invalid numeric/options data, revision rebinding and unavailable
-readers. Its `emit` and `verify` modes exercise a restart in separate processes.
+digest forgery, invalid numeric/options data, revision rebinding, framed
+two-turn `clsHistory` branching and unavailable readers. Its `emit` and
+`verify` modes exercise a restart in separate processes, including authentic
+v3 checkpoints and `.v5child` lineage artifacts.
 
 `muse.pipeline` trains and publishes two real Argo revisions, saves two branches,
 forked from one shared parent for `dawn` and `train`, reopens them cold, and
