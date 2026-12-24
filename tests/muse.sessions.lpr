@@ -1059,7 +1059,32 @@ var
   LReader: TFixtureReader;
   LReply: TContextSnapshot;
   LStore: TContextStore;
+  LRefBytes: TBytes;
+  LV3: TContextSnapshot;
+  LV3Bytes: TBytes;
+  LV3Child: TContextSnapshot;
+  LV3Digest: AnsiString;
+  LV3Ref: String;
   LReference: String;
+
+  procedure PutU32(var AData: TBytes; const AOffset: Integer;
+    const AValue: Cardinal);
+  begin
+    AData[AOffset] := Byte(AValue and $FF);
+    AData[AOffset + 1] := Byte((AValue shr 8) and $FF);
+    AData[AOffset + 2] := Byte((AValue shr 16) and $FF);
+    AData[AOffset + 3] := Byte((AValue shr 24) and $FF);
+  end;
+
+  function StripSingleNodeV4Tail(const AV4: TBytes): TBytes;
+  var
+    LTailBytes: Integer;
+  begin
+    LTailBytes := 12 + 9 + 31;
+    Result := Copy(AV4, 0, Length(AV4) - LTailBytes);
+    PutU32(Result, 8, MinimumContextSnapshotVersion);
+  end;
+
 begin
   LReader := TFixtureReader.Create('crossing', 'v1', 1000);
   LStore := TContextStore.Create;
@@ -1076,6 +1101,24 @@ begin
     Check(LStore.Get(LReference, LReply), 'Restart reply was not stored');
     Check(LReply.Graph.Output = 'boat', 'Restart fixture has no real output');
     WriteBytes(APath, EncodeContextSnapshot(LReply));
+
+    { Emit an authentic v3 snapshot and a v4 child branching from it for
+      separate-process v3 re-encode and lineage verification. }
+    LV3 := CopyContextSnapshot(LParent);
+    LV3.Reference := '';
+    LRefBytes := StripSingleNodeV4Tail(EncodeContextSnapshot(LV3));
+    TSHA256.DigestHexa(LRefBytes, LV3Digest);
+    LV3Ref := 'ctx-' + LowerCase(LV3Digest);
+    LV3.Reference := LV3Ref;
+    LV3Bytes := StripSingleNodeV4Tail(EncodeContextSnapshot(LV3));
+    WriteBytes(APath + '.v3', LV3Bytes);
+    Check(DecodeContextSnapshot(LV3Bytes, LV3, LReference),
+      'Restart v3 fixture failed to decode: ' + LReference);
+    Check(ContinueContext(LReader, 'dawn', LOptions, LV3, LV3Child,
+      LDiagnostic) and (LV3Child.ParentReference = LV3Ref),
+      'Restart v4 child of v3 parent failed');
+    WriteBytes(APath + '.v4child', EncodeContextSnapshot(LV3Child));
+
     { Preserve the bytes but add one unresolved constraint across restart. }
     LReply.Reference := '';
     LReply.Graph.Reason := grBudget;
@@ -1102,16 +1145,31 @@ var
   LDiagnostic: TContextDiagnostic;
   LError: String;
   LExplicit: TContextSnapshot;
+  LMigrated: TContextSnapshot;
   LOptions: TGenerationOptions;
+  LOriginal: TBytes;
   LReader: TFixtureReader;
   LReference: String;
+  LReencoded: TBytes;
+  LRoundTrip: TContextSnapshot;
   LSession: TContextSession;
   LSessionReply: TContextSnapshot;
   LStore: TContextStore;
+  LStored: TContextSnapshot;
+  LV3: TContextSnapshot;
+  LV3Child: TContextSnapshot;
+  LV3Original: TBytes;
 begin
-  Check(DecodeContextSnapshot(ReadBytes(APath), LDecoded, LError),
+  LOriginal := ReadBytes(APath);
+  Check(DecodeContextSnapshot(LOriginal, LDecoded, LError),
     'Restart fixture decode failed: ' + LError);
   LBefore := EncodeContextSnapshot(LDecoded);
+  Check(SameByteArrays(LBefore, LOriginal),
+    'Restart re-encode changed persisted snapshot representation');
+  Check(DecodeContextSnapshot(LBefore, LRoundTrip, LError) and
+    (LRoundTrip.Reference = LDecoded.Reference) and
+    (LRoundTrip.Version = LDecoded.Version),
+    'Restart re-encoded snapshot failed second decode: ' + LError);
   LReader := TFixtureReader.Create('crossing', 'v1', 1000);
   LStore := TContextStore.Create;
   LSession := nil;
@@ -1119,6 +1177,12 @@ begin
     LOptions := DefaultGenerationOptions;
     LOptions.Seed := 42;
     LReference := LStore.Add(LDecoded);
+    Check(LStore.Get(LReference, LStored),
+      'Restart snapshot disappeared from store');
+    LReencoded := EncodeContextSnapshot(LStored);
+    Check(SameByteArrays(LReencoded, LOriginal) and
+      DecodeContextSnapshot(LReencoded, LRoundTrip, LError),
+      'Stored restart snapshot failed re-encode second decode: ' + LError);
     LSession := TContextSession.Create(LStore, LReference);
     Check(ContinueContext(LReader, 'next', LOptions, LDecoded, LExplicit,
       LDiagnostic), 'Restart explicit continuation failed');
@@ -1129,6 +1193,39 @@ begin
       'Restart lost real history-based output parity');
     Check(SameByteArrays(EncodeContextSnapshot(LDecoded), LBefore),
       'Restart continuation changed old message bytes');
+    if FileExists(APath + '.v3') and FileExists(APath + '.v4child') then
+    begin
+      LV3Original := ReadBytes(APath + '.v3');
+      Check(DecodeContextSnapshot(LV3Original, LV3, LError) and
+        (LV3.Version = MinimumContextSnapshotVersion),
+        'Restart v3 snapshot failed decode: ' + LError);
+      LReencoded := EncodeContextSnapshot(LV3);
+      Check(SameByteArrays(LReencoded, LV3Original) and
+        DecodeContextSnapshot(LReencoded, LRoundTrip, LError) and
+        (LRoundTrip.Version = MinimumContextSnapshotVersion) and
+        (LRoundTrip.Reference = LV3.Reference),
+        'Restart v3 direct re-encode failed second decode: ' + LError);
+      Check(LStore.Add(LV3) = LV3.Reference,
+        'Restart store rejected v3 snapshot');
+      Check(LStore.Get(LV3.Reference, LStored) and
+        SameByteArrays(EncodeContextSnapshot(LStored), LV3Original) and
+        DecodeContextSnapshot(EncodeContextSnapshot(LStored), LRoundTrip,
+        LError), 'Restart stored v3 re-encode failed second decode');
+      Check(DecodeContextSnapshot(ReadBytes(APath + '.v4child'), LV3Child,
+        LError) and (LV3Child.Version = ContextSnapshotVersion) and
+        (LV3Child.ParentReference = LV3.Reference),
+        'Restart v4 child of v3 parent failed decode: ' + LError);
+      Check(ContinueContext(LReader, 'next', LOptions, LV3Child, LExplicit,
+        LDiagnostic) and (LExplicit.ParentReference = LV3Child.Reference) and
+        (LExplicit.Graph.Output = 'port'),
+        'Restart continuation from v4 child of v3 failed');
+      Check(MigrateContextSnapshot(LV3, LMigrated, LDiagnostic) and
+        (LMigrated.Version = ContextSnapshotVersion) and
+        (LMigrated.ParentReference = LV3.Reference) and
+        (LMigrated.Reference <> LV3.Reference) and
+        DecodeContextSnapshot(EncodeContextSnapshot(LMigrated), LRoundTrip,
+        LError), 'Restart explicit v3 migration failed');
+    end;
     Check(DecodeContextSnapshot(ReadBytes(APath + '.open'), LDecoded, LError),
       'Restart lost the unresolved graph');
     LSession.Free;
@@ -1156,16 +1253,21 @@ procedure CheckContextCloudVersions;
 var
   LChild: TContextSnapshot;
   LDecoded: TContextSnapshot;
+  LDecoded2: TContextSnapshot;
   LDiagnostic: TContextDiagnostic;
   LError: String;
   LFailed: TContextSnapshot;
+  LMigrated: TContextSnapshot;
+  LMigratedSame: TContextSnapshot;
   LOptions: TGenerationOptions;
   LParent: TContextSnapshot;
   LReaderV1: TFixtureReader;
   LReaderV2: TFixtureReader;
   LRebound: TContextSnapshot;
+  LReencoded: TBytes;
   LRejected: Boolean;
   LStore: TContextStore;
+  LStored: TContextSnapshot;
   LV3Bytes: TBytes;
   LV3Digest: AnsiString;
   LV3NoRef: TBytes;
@@ -1215,19 +1317,99 @@ begin
     Check(DecodeContextSnapshot(LV3Bytes, LDecoded, LError),
       'Failed to decode authentic v3 snapshot: ' + LError);
     Check((LDecoded.Reference = LV3Ref) and
+      (LDecoded.Version = MinimumContextSnapshotVersion) and
       (Length(LDecoded.Graph.ActiveClouds) = 0) and
       not LDecoded.Options.CloudLookup.Enabled,
-      'Decoded v3 snapshot lost reference or fabricated cloud state');
+      'Decoded v3 snapshot lost reference, version or fabricated cloud state');
+
+    { Direct re-encode + second decode preserves exact v3 bytes and digest. }
+    LReencoded := EncodeContextSnapshot(LDecoded);
+    Check(SameByteArrays(LReencoded, LV3Bytes),
+      'Direct v3 re-encode altered original v3 bytes');
+    Check(DecodeContextSnapshot(LReencoded, LDecoded2, LError) and
+      (LDecoded2.Reference = LV3Ref) and
+      (LDecoded2.Version = MinimumContextSnapshotVersion),
+      'Re-encoded v3 snapshot failed second decode: ' + LError);
+
+    { TContextStore.Add/Get preserves v3 representation on re-export. }
     Check(LStore.Add(LDecoded) = LV3Ref,
       'Context store rejected decoded v3 snapshot');
+    Check(LStore.Get(LV3Ref, LStored) and
+      (LStored.Version = MinimumContextSnapshotVersion),
+      'Context store lost v3 snapshot version');
+    LReencoded := EncodeContextSnapshot(LStored);
+    Check(SameByteArrays(LReencoded, LV3Bytes) and
+      DecodeContextSnapshot(LReencoded, LDecoded2, LError) and
+      (LDecoded2.Reference = LV3Ref),
+      'Stored v3 snapshot failed re-encode second decode: ' + LError);
+
+    { v4 child continuing or rebinding from v3 parent retains v3 lineage
+      while leaving the v3 parent intact. }
     Check(ContinueContext(LReaderV1, 'dawn', LOptions, LDecoded, LChild,
-      LDiagnostic) and (LChild.ParentReference = LV3Ref) and
+      LDiagnostic) and (LChild.Version = ContextSnapshotVersion) and
+      (LChild.ParentReference = LV3Ref) and (LChild.Reference <> LV3Ref) and
       (LChild.Graph.Output = 'boat'),
       'Continuation from decoded v3 snapshot failed');
+    CheckSnapshotRoundTrip(LChild);
+    Check(LStore.Add(LChild) = LChild.Reference,
+      'Context store rejected v4 child of v3 parent');
+    Check(LStore.Get(LV3Ref, LStored) and
+      SameByteArrays(EncodeContextSnapshot(LStored), LV3Bytes),
+      'Creating v4 child altered stored v3 parent');
     Check(RebindContext(LReaderV2, LOptions, LDecoded, LRebound,
       LDiagnostic) and LRebound.NeutralRebind and
+      (LRebound.Version = ContextSnapshotVersion) and
       (LRebound.ParentReference = LV3Ref),
       'Rebind from decoded v3 snapshot failed');
+    CheckSnapshotRoundTrip(LRebound);
+
+    { Explicit migration creates a new v4 checkpoint linked to the v3 parent
+      without repointing the original v3 branch; migrating v4 is idempotent. }
+    Check(MigrateContextSnapshot(LDecoded, LMigrated, LDiagnostic) and
+      (LDiagnostic.Status = csReady) and
+      (LMigrated.Version = ContextSnapshotVersion) and
+      (LMigrated.ParentReference = LV3Ref) and
+      (LMigrated.Reference <> LV3Ref),
+      'Explicit v3-to-v4 migration failed: ' + LDiagnostic.Message);
+    CheckSnapshotRoundTrip(LMigrated);
+    Check(LStore.Add(LMigrated) = LMigrated.Reference,
+      'Context store rejected migrated v4 snapshot');
+    Check(MigrateContextSnapshot(LMigrated, LMigratedSame, LDiagnostic) and
+      (LMigratedSame.Reference = LMigrated.Reference) and
+      (LMigratedSame.ParentReference = LMigrated.ParentReference) and
+      (LMigratedSame.Version = ContextSnapshotVersion),
+      'Migrating an already-v4 snapshot changed its identity');
+
+    { Reject v3 snapshots mutated with cloud state and v4 snapshots carrying
+      a v3 reference digest. }
+    LFailed := CopyContextSnapshot(LDecoded);
+    LFailed.Reference := '';
+    LFailed.Graph.Nodes[0].CloudId := 7;
+    LRejected := False;
+    try
+      LStore.Add(LFailed);
+    except
+      on EReadError do
+      begin
+        LRejected := True;
+      end;
+    end;
+    Check(LRejected, 'Version 3 snapshot with cloud state was accepted');
+    LFailed := CopyContextSnapshot(LDecoded);
+    LFailed.Version := ContextSnapshotVersion;
+    LRejected := False;
+    try
+      LStore.Add(LFailed);
+    except
+      on EArgumentException do
+      begin
+        LRejected := True;
+      end;
+    end;
+    Check(LRejected, 'Version 4 snapshot carrying v3 digest was accepted');
+    Check(not MigrateContextSnapshot(LFailed, LMigratedSame, LDiagnostic) and
+      (LDiagnostic.Status = csInvalidSnapshot),
+      'MigrateContextSnapshot accepted version/digest mismatch');
 
     { Verify v4 cloud-bearing snapshot round-trip preserves all cloud fields. }
     LFailed := CopyContextSnapshot(LParent);

@@ -45,14 +45,20 @@ and replay on upgrades. No WFC types pass through the library API.
 - Z propagates the decision to continue or finish. The last plane forces
   padding backwards. A live proposal cannot precede padding.
 - The fourth lane encodes bounded active cloud transitions `(PrevState, NextState)`
-  over at most `16` active states (`0` = uncovered, `1..15` = top active clouds
-  bounded before allocating WFC tables). Each transition binds through the step's
-  owner and boundary cells and enforces temporal continuity (`NextState[t] = PrevState[t+1]`)
-  along `CTime`. Hard cloud links exclude the uncovered fallback so the cloud lane
-  alone can rule out inconsistent paths; soft cloud links retain `(0 -> 0)` and
-  steer preference via WFC weights. When `CloudLookup.Enabled` is false (the
-  default for island-only baselines), all states default to `(0 -> 0)` with zero
-  cloud overhead.
+  over at most `16` active states (`0` = exclusively uncovered, `1..MaxActiveStates-1`
+  = bounded active cloud IDs). Each transition binds through the step's owner
+  and boundary cells, keeps proposal-specific transition weights distinct even
+  when proposals share the same `(PrevState, NextState)` pair, and enforces
+  temporal continuity (`NextState[t] = PrevState[t+1]`) along `CTime`. Hard
+  cloud links exclude the uncovered fallback and are rejected cleanly if their
+  cloud IDs cannot fit within `MaxActiveStates` (never aliasing onto slot `0`),
+  setting `CloudLimited` and `Diagnostics.SearchLimited` (`gbExtent`) and
+  preserving the best previously feasible bytes with consistent bindings. Soft
+  cloud links preserve their deliberate `(0 -> 0)` uncovered exit even when
+  active cloud state slots are exhausted, clearing unrepresented target cloud
+  metadata so reported bindings always match the resolved WFC state. When
+  `CloudLookup.Enabled` is false (the default for island-only baselines), all
+  states default to `(0 -> 0)` with zero cloud overhead.
 
 These are constraint dimensions. The separate [learned XYZ positions](learning.md)
 provide the prompt-conditioned distance bias during proposal scoring (margin-bounded

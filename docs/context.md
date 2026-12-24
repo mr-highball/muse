@@ -80,12 +80,24 @@ bytes.
 Version 4 extends version 3 by persisting per-node cloud bindings (`CloudId`,
 `PriorCloudId`, `CloudDependencies`), graph cloud metadata (`ActiveClouds`,
 `CloudReads`, `CloudLimited`), and `CloudLookup`/`CloudMask` options.
+`TContextSnapshot.Version` records the decoded wire version (`3` or `4`, with
+`0` defaulting to version `4` unless a cloud-free snapshot carries an authentic
+version 3 `ctx-*` reference). `EncodeContextSnapshot` and `TContextStore.Add`
+preserve the exact version 3 wire representation and reference digest for
+unchanged version 3 checkpoints so direct, stored and separate-process re-exports
+remain readable on restart without silently rewriting old branches.
 `DecodeContextSnapshot`, `TContextStore.Add`, `ContinueContext` and
-`RebindContext` continue to accept version 3 snapshots (validating v3 `ctx-*`
-digests using the v3 encoding and defaulting cloud fields to empty/disabled).
-On cross-revision `ContinueContext` or `RebindContext`, revision-local cloud
-and island bindings are stripped and reconstructed solely from immutable
-authored frame bytes; neutral rebinds carry empty `Nodes` and `ActiveClouds`.
+`RebindContext` accept version 3 snapshots (validating v3 `ctx-*` digests using
+the v3 encoding and rejecting cloud state on version 3 snapshots). Continuing or
+rebinding from a version 3 parent always publishes a new version 4 snapshot
+whose `ParentReference` points to the immutable version 3 checkpoint. Callers
+that want an upgraded checkpoint without adding a turn can call
+`MigrateContextSnapshot`, which creates a new version 4 identity referencing the
+original version 3 checkpoint as `ParentReference` and is idempotent on
+version 4 inputs. On cross-revision `ContinueContext` or `RebindContext`,
+revision-local cloud and island bindings are stripped and reconstructed solely
+from immutable authored frame bytes; neutral rebinds carry empty `Nodes` and
+`ActiveClouds`.
 A snapshot is accepted only when its complete encoding, including the 68-byte
 `ctx-*` reference, fits the byte limit. Decode, store, continuation and
 rebinding share the same graph, frame, cloud, identity and option validation.

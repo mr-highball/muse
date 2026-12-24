@@ -137,7 +137,10 @@ const
   CTime = 1;
   CBinding = 0;
   CBoundary = 4;
+  CMaximumCloudTransitions = 1024;
   CReverse: array[0..5] of Integer = (2, 3, 0, 1, 5, 4);
+type
+  TTransitionIndexList = array of Integer;
 var
   LModel: TReferenceModel;
   LReport: TReferenceSolveReport;
@@ -153,15 +156,26 @@ var
   LBoundary: Integer;
   LTransValue: Integer;
   LLen: Integer;
-  LPairIndex: array[0..MaximumActiveCloudStates - 1,
+  LPairHead: array[0..MaximumActiveCloudStates - 1,
     0..MaximumActiveCloudStates - 1] of Integer;
-  LPairPrev: array[0..MaximumActiveCloudStates * MaximumActiveCloudStates - 1] of Byte;
-  LPairNext: array[0..MaximumActiveCloudStates * MaximumActiveCloudStates - 1] of Byte;
-  LPairWeight: array[0..MaximumActiveCloudStates * MaximumActiveCloudStates - 1] of Integer;
+  LPairNextSame: array[0..CMaximumCloudTransitions - 1] of Integer;
+  LPairPrev: array[0..CMaximumCloudTransitions - 1] of Byte;
+  LPairNext: array[0..CMaximumCloudTransitions - 1] of Byte;
+  LPairWeight: array[0..CMaximumCloudTransitions - 1] of Integer;
   LPairCount: Integer;
+  LStateTrans: array of TTransitionIndexList;
+  LStatePairs: array[0..MaximumActiveCloudStates - 1,
+    0..MaximumActiveCloudStates - 1] of Integer;
+  LStatePrevList: array[0..MaximumActiveCloudStates *
+    MaximumActiveCloudStates - 1] of Byte;
+  LStateNextList: array[0..MaximumActiveCloudStates *
+    MaximumActiveCloudStates - 1] of Byte;
+  LStatePairCount: Integer;
+  LTransSlot: Integer;
   LInitialAllowed: array[0..MaximumActiveCloudStates - 1] of Boolean;
   LStateByte: Byte;
   LStep: TCloudStepTransition;
+  LStepWeight: Integer;
   I: Integer;
   J: Integer;
   K: Integer;
@@ -183,25 +197,33 @@ var
     LModel.Compatibility[(CReverse[AAxis] * LCount + ANext) * LCount + AValue] := 1;
   end;
 
-  function RegisterPair(const APrev, ANext: Byte; const AWeight: Integer): Integer;
+  function RegisterTransition(const APrev, ANext: Byte;
+    const AWeight: Integer): Integer;
   var
     LClamped: Integer;
+    LSlot: Integer;
   begin
     LClamped := Max(1, Min(1000000, AWeight));
-    Result := LPairIndex[APrev, ANext];
-    if Result < 0 then
+    LSlot := LPairHead[APrev, ANext];
+    while LSlot >= 0 do
     begin
-      Result := LPairCount;
-      Inc(LPairCount);
-      LPairIndex[APrev, ANext] := Result;
-      LPairPrev[Result] := APrev;
-      LPairNext[Result] := ANext;
-      LPairWeight[Result] := LClamped;
-    end
-    else if LClamped > LPairWeight[Result] then
-    begin
-      LPairWeight[Result] := LClamped;
+      if LPairWeight[LSlot] = LClamped then
+      begin
+        Exit(LSlot);
+      end;
+      LSlot := LPairNextSame[LSlot];
     end;
+    if LPairCount >= CMaximumCloudTransitions then
+    begin
+      Exit(-1);
+    end;
+    Result := LPairCount;
+    Inc(LPairCount);
+    LPairPrev[Result] := APrev;
+    LPairNext[Result] := ANext;
+    LPairWeight[Result] := LClamped;
+    LPairNextSame[Result] := LPairHead[APrev, ANext];
+    LPairHead[APrev, ANext] := Result;
   end;
 
 begin
@@ -254,18 +276,31 @@ begin
   begin
     for J := 0 to MaximumActiveCloudStates - 1 do
     begin
-      LPairIndex[I, J] := -1;
+      LPairHead[I, J] := -1;
+      LStatePairs[I, J] := 0;
     end;
   end;
   LPairCount := 0;
+  SetLength(LStateTrans, Length(AStates));
   for I := 0 to High(AStates) do
   begin
+    LStateTrans[I] := nil;
     if Length(AStates[I].CloudTransitions) = 0 then
     begin
-      RegisterPair(0, 0, 1);
+      if (AStates[I].Layer > 0) or LInitialAllowed[0] then
+      begin
+        LTransSlot := RegisterTransition(0, 0, 1);
+        if LTransSlot < 0 then
+        begin
+          Exit(csLimit);
+        end;
+        SetLength(LStateTrans[I], 1);
+        LStateTrans[I][0] := LTransSlot;
+      end;
     end
     else
     begin
+      LStatePairCount := 0;
       for LStep in AStates[I].CloudTransitions do
       begin
         if (LStep.PrevState >= MaximumActiveCloudStates) or
@@ -273,7 +308,34 @@ begin
         begin
           Exit(csContradiction);
         end;
-        RegisterPair(LStep.PrevState, LStep.NextState, LStep.Weight);
+        if (AStates[I].Layer = 0) and not LInitialAllowed[LStep.PrevState] then
+        begin
+          Continue;
+        end;
+        LStepWeight := Max(1, Min(1000000, LStep.Weight));
+        if LStatePairs[LStep.PrevState, LStep.NextState] = 0 then
+        begin
+          LStatePrevList[LStatePairCount] := LStep.PrevState;
+          LStateNextList[LStatePairCount] := LStep.NextState;
+          Inc(LStatePairCount);
+          LStatePairs[LStep.PrevState, LStep.NextState] := LStepWeight;
+        end
+        else if LStepWeight > LStatePairs[LStep.PrevState, LStep.NextState] then
+        begin
+          LStatePairs[LStep.PrevState, LStep.NextState] := LStepWeight;
+        end;
+      end;
+      SetLength(LStateTrans[I], LStatePairCount);
+      for J := 0 to LStatePairCount - 1 do
+      begin
+        LTransSlot := RegisterTransition(LStatePrevList[J], LStateNextList[J],
+          LStatePairs[LStatePrevList[J], LStateNextList[J]]);
+        LStatePairs[LStatePrevList[J], LStateNextList[J]] := 0;
+        if LTransSlot < 0 then
+        begin
+          Exit(csLimit);
+        end;
+        LStateTrans[I][J] := LTransSlot;
       end;
     end;
   end;
@@ -359,7 +421,8 @@ begin
     LValue := CFirst + I;
     LOwner := LValue + Length(AStates);
     LBoundary := CLive + Ord(AStates[I].Terminal);
-    LModel.ValueWeights[LValue] := Max(1, Round(AStates[I].Weight * 1000000));
+    LModel.ValueWeights[LValue] :=
+      Max(1, Min(1000000, Round(AStates[I].Weight * 1000000)));
     Permit(LCell, LValue);
     Permit(LCell + 1, LOwner);
     Permit(LCell + 2, LBoundary);
@@ -367,29 +430,12 @@ begin
     Bind(LValue, CBoundary, LBoundary);
     Bind(LValue, CTime, CEnd);
     Bind(LOwner, CTime, CEnd);
-    if Length(AStates[I].CloudTransitions) = 0 then
+    for J := 0 to High(LStateTrans[I]) do
     begin
-      if (AStates[I].Layer > 0) or LInitialAllowed[0] then
-      begin
-        LTransValue := LTransBase + LPairIndex[0, 0];
-        Permit(LCell + 3, LTransValue);
-        Bind(LOwner, CBoundary, LTransValue);
-        Bind(LBoundary, CBinding, LTransValue);
-      end;
-    end
-    else
-    begin
-      for LStep in AStates[I].CloudTransitions do
-      begin
-        if (AStates[I].Layer = 0) and not LInitialAllowed[LStep.PrevState] then
-        begin
-          Continue;
-        end;
-        LTransValue := LTransBase + LPairIndex[LStep.PrevState, LStep.NextState];
-        Permit(LCell + 3, LTransValue);
-        Bind(LOwner, CBoundary, LTransValue);
-        Bind(LBoundary, CBinding, LTransValue);
-      end;
+      LTransValue := LTransBase + LStateTrans[I][J];
+      Permit(LCell + 3, LTransValue);
+      Bind(LOwner, CBoundary, LTransValue);
+      Bind(LBoundary, CBinding, LTransValue);
     end;
     if LParent >= 0 then
     begin

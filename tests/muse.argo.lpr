@@ -1074,6 +1074,7 @@ end;
 
 procedure CheckPinHardeningAndRecovery(const AScratchRoot: String);
 var
+  LAuditPath: String;
   LAuditText: TStringList;
   LChurnA: TPinChurnThread;
   LChurnB: TPinChurnThread;
@@ -1093,6 +1094,7 @@ var
   LRoot: String;
   LToken1: String;
   LToken2: String;
+  LToken3: String;
   LTokenReplay: String;
 begin
   LRoot := IncludeTrailingPathDelimiter(AScratchRoot) + 'pin-hardening';
@@ -1209,17 +1211,114 @@ begin
   Check(TArgoWriter.ReleaseRevisionPin(LRoot, LToken1, LError), LError);
   Check(not TArgoWriter.RemoveRevision(LRoot, 'v1', LError),
     'Second owner pin did not keep revision protected');
+  { 5a. Directory occupying pins/recovery.audit must fail closed leaving pin. }
+  LAuditPath := IncludeTrailingPathDelimiter(LRoot) + 'pins' +
+    DirectorySeparator + 'recovery.audit';
+  Check(ForceDirectories(NativePath(LAuditPath)),
+    'Could not create directory at recovery.audit');
+  Check((not TArgoWriter.RecoverOrphanPin(LRoot, LToken2, 'operator',
+    'blocked by audit directory', LRecovered, LError)) and (not LRecovered) and
+    (LError <> ''), 'Orphan recovery succeeded when recovery.audit is a dir');
+  Check(TArgoWriter.ListPinRecords(LRoot, LPinRecords, LError) and
+    (Length(LPinRecords) = 1) and (LPinRecords[0].Token = LToken2),
+    'Orphan recovery deleted pin despite directory audit failure');
+  Check(RemoveDir(NativePath(LAuditPath)), 'Cleanup recovery.audit directory');
+
+  { 5b. Unwritable/locked and read-only audit must fail closed leaving pin. }
+  LLocked := TFileStream.Create(NativePath(LAuditPath),
+    fmCreate or fmShareExclusive);
+  try
+    Check((not TArgoWriter.RecoverOrphanPin(LRoot, LToken2, 'operator',
+      'blocked by locked audit', LRecovered, LError)) and (not LRecovered) and
+      (LError <> ''), 'Orphan recovery succeeded while audit file was locked');
+    Check(TArgoWriter.ListPinRecords(LRoot, LPinRecords, LError) and
+      (Length(LPinRecords) = 1) and (LPinRecords[0].Token = LToken2),
+      'Orphan recovery deleted pin despite locked audit file');
+  finally
+    LLocked.Free;
+  end;
+  Check(FileSetAttr(NativePath(LAuditPath), faReadOnly) = 0,
+    'Could not mark recovery.audit read-only');
+  try
+    Check((not TArgoWriter.RecoverOrphanPin(LRoot, LToken2, 'operator',
+      'blocked by read-only audit', LRecovered, LError)) and
+      (not LRecovered) and (LError <> ''),
+      'Orphan recovery succeeded while audit file was read-only');
+    Check(TArgoWriter.ListPinRecords(LRoot, LPinRecords, LError) and
+      (Length(LPinRecords) = 1) and (LPinRecords[0].Token = LToken2),
+      'Orphan recovery deleted pin despite read-only audit file');
+  finally
+    Check(FileSetAttr(NativePath(LAuditPath), 0) = 0,
+      'Could not clear read-only on recovery.audit');
+  end;
+  Check(DeleteFile(NativePath(LAuditPath)), 'Cleanup empty recovery.audit');
+
+  { 5c. Normal recovery writes durable intent + complete records. }
   Check(TArgoWriter.RecoverOrphanPin(LRoot, LToken2, 'operator',
     'confirmed dead reader', LRecovered, LError) and LRecovered, LError);
   Check(TArgoWriter.ListPinRecords(LRoot, LPinRecords, LError) and
     (Length(LPinRecords) = 0), 'Recovered orphan pin still present');
   LAuditText := TStringList.Create;
   try
-    LAuditText.LoadFromFile(NativePath(IncludeTrailingPathDelimiter(LRoot) +
-      'pins' + DirectorySeparator + 'recovery.audit'));
-    Check((LAuditText.Count = 1) and
-      (Pos('|operator|' + LToken2 + '|v1|confirmed dead reader',
-      LAuditText[0]) > 0), 'Orphan recovery audit entry was not recorded');
+    LAuditText.LoadFromFile(NativePath(LAuditPath));
+    Check((LAuditText.Count = 2) and
+      (Pos('|intent|operator|' + LToken2 + '|v1|confirmed dead reader',
+      LAuditText[0]) > 0) and
+      (Pos('|complete|operator|' + LToken2 + '|v1|confirmed dead reader',
+      LAuditText[1]) > 0),
+      'Orphan recovery did not record both intent and complete entries');
+  finally
+    LAuditText.Free;
+  end;
+
+  { 5d. Interrupted recovery retry (pin deleted after intent) completes cleanly. }
+  Check(TArgoWriter.AcquireRevisionPin(LRoot, 'v1', LToken3, LError) =
+    rsReady, LError);
+  LPinFile := TFileStream.Create(NativePath(LAuditPath),
+    fmOpenReadWrite or fmShareDenyWrite);
+  try
+    LPinFile.Position := LPinFile.Size;
+    LPinFile.WriteBuffer(PAnsiChar('1700000000|intent|operator|' + LToken3 +
+      '|v1|interrupted crash'#10 + 'partial-torn-line')^,
+      Length('1700000000|intent|operator|' + LToken3 +
+      '|v1|interrupted crash'#10 + 'partial-torn-line'));
+  finally
+    LPinFile.Free;
+  end;
+  Check(DeleteFile(NativePath(IncludeTrailingPathDelimiter(LRoot) + 'pins' +
+    DirectorySeparator + LToken3 + '.pin')),
+    'Could not simulate post-intent pin deletion');
+  Check(FileSetAttr(NativePath(LAuditPath), faReadOnly) = 0,
+    'Could not mark audit read-only for retry failure check');
+  try
+    Check((not TArgoWriter.RecoverOrphanPin(LRoot, LToken3, 'operator',
+      'retry while unwritable', LRecovered, LError)) and (not LRecovered) and
+      (LError <> ''),
+      'Interrupted recovery retry swallowed unwritable completion failure');
+  finally
+    Check(FileSetAttr(NativePath(LAuditPath), 0) = 0,
+      'Could not restore audit writability');
+  end;
+  Check(TArgoWriter.RecoverOrphanPin(LRoot, LToken3, 'operator',
+    'retry after crash', LRecovered, LError) and (not LRecovered), LError);
+  LAuditText := TStringList.Create;
+  try
+    LAuditText.LoadFromFile(NativePath(LAuditPath));
+    Check((LAuditText.Count = 5) and
+      (Pos('|complete|operator|' + LToken3 + '|v1|retry after crash',
+      LAuditText[4]) > 0),
+      'Interrupted recovery retry did not flush completion record');
+  finally
+    LAuditText.Free;
+  end;
+  { Subsequent retry after completion is an idempotent no-op. }
+  Check(TArgoWriter.RecoverOrphanPin(LRoot, LToken3, 'operator',
+    'second retry', LRecovered, LError) and (not LRecovered), LError);
+  LAuditText := TStringList.Create;
+  try
+    LAuditText.LoadFromFile(NativePath(LAuditPath));
+    Check(LAuditText.Count = 5,
+      'Completed recovery retry wrote duplicate audit entries');
   finally
     LAuditText.Free;
   end;
@@ -1610,6 +1709,10 @@ const
     Ord('n'), Ord('g'), Ord('s'), 1, 0, 0, 0, 3, 0, 0, 0);
   CNewSpanCloud: array[0..16] of Byte = (5, 0, 0, 0, Ord('w'), Ord('i'),
     Ord('n'), Ord('g'), Ord('s'), 1, 0, 0, 0, 2, 0, 0, 0);
+  COldOwnedLink: array[0..20] of Byte = (2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0,
+    5, 0, 0, 0, Ord('w'), Ord('i'), Ord('n'), Ord('g'), Ord('s'));
+  CNewUnownedLink: array[0..20] of Byte = (2, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0,
+    5, 0, 0, 0, Ord('w'), Ord('i'), Ord('n'), Ord('g'), Ord('s'));
 var
   LBadModel: TMuseModel;
   LBefore: TArgoReadStats;
@@ -1721,6 +1824,14 @@ begin
     LBadModel, LError), 'Writer accepted unowned cloud link TargetSpan');
 
   LBadModel := MakeCloudFixtureModel;
+  LBadModel.Clouds[0].Links[0].TargetCloud := 3;
+  LBadModel.Clouds[0].Links[0].TargetIsland := 0;
+  LBadModel.Clouds[0].Links[0].TargetSpan := 'not-owned-anywhere';
+  Check(not TArgoWriter.WriteModel(LRoot, 'c-model', 'bad-cloud-only-span',
+    LBadModel, LError) and (Pos('island', LowerCase(LError)) > 0),
+    'Writer accepted cloud-only TargetCloud>0 link with nonempty TargetSpan');
+
+  LBadModel := MakeCloudFixtureModel;
   LBadModel.Clouds[0].Members[0].Weight := 1000001;
   Check(not TArgoWriter.WriteModel(LRoot, 'c-model', 'bad-weight', LBadModel,
     LError), 'Writer accepted cloud member weight above 1e6');
@@ -1781,8 +1892,11 @@ begin
       'Cloud 1 did not round-trip intact');
     Check((LCloud2.Id = 2) and (LCloud2.Kind = ckContext) and
       (LCloud2.Sequence = '') and (not LCloud2.Position.Placed) and
-      (LCloud2.DescriptionGain = -5) and (LCloud2.Members[0].Ordinal = -1),
-      'Cloud 2 negative gain/context fields did not round-trip intact');
+      (LCloud2.DescriptionGain = -5) and (LCloud2.Members[0].Ordinal = -1) and
+      (Length(LCloud2.Links) = 1) and (LCloud2.Links[0].TargetCloud = 1) and
+      (LCloud2.Links[0].TargetIsland = 0) and
+      (LCloud2.Links[0].TargetSpan = ''),
+      'Cloud 2 negative gain/context/cloud-only fields did not round-trip');
     Check((LCloud3.Id = 3) and (LCloud3.Level = 2) and
       (LCloud3.Kind = ckHybrid) and (LCloud3.Sequence = 'wings'),
       'Cloud 3 did not round-trip intact');
@@ -1970,6 +2084,46 @@ begin
     LReader.Free;
   end;
 
+  { 4e. Tampered TargetIsland=0 with nonempty TargetSpan caught on Read/Full. }
+  Check(TArgoWriter.WriteModel(LRoot, 'c-model', 'v3-unowned-span',
+    LModel, LError), LError);
+  Check(TArgoWriter.ListRevisionObjects(LRoot, 'v3-unowned-span', LRefs,
+    LError) = rsReady, LError);
+  Check(FindObjectByMagic(LRoot, LRefs, aokIndexPage, 'ARGOCIR1',
+    LCloudRootRef), 'Missing ARGOCIR1');
+  Check(FindObjectByMagic(LRoot, LRefs, aokIndexPage, 'ARGOCIL1',
+    LCloudLeafRef), 'Missing ARGOCIL1');
+  Check(FindObjectByMagic(LRoot, LRefs, aokCloudPack, 'ARGOCLD1',
+    LCloudPackRef), 'Missing ARGOCLD1');
+  LBytes := ReadWholeFileBytes(IncludeTrailingPathDelimiter(LRoot) +
+    'objects' + DirectorySeparator + LCloudPackRef.ObjectID + '.argo');
+  Check(ReplaceBytePattern(LBytes, COldOwnedLink, CNewUnownedLink),
+    'Could not patch TargetIsland=0 with TargetSpan in ARGOCLD1');
+  LNewPackID := ArgoSha256(LBytes);
+  WriteWholeFileBytes(IncludeTrailingPathDelimiter(LRoot) + 'objects' +
+    DirectorySeparator + LNewPackID + '.argo', LBytes);
+  LNewLeafID := RehashChildRef(LRoot, LCloudLeafRef.ObjectID,
+    LCloudPackRef.ObjectID, LNewPackID, LCloudPackRef.Size, LCloudPackRef.Size);
+  LNewRootID := RehashChildRef(LRoot, LCloudRootRef.ObjectID,
+    LCloudLeafRef.ObjectID, LNewLeafID, LCloudLeafRef.Size, LCloudLeafRef.Size);
+  LManifestPath := IncludeTrailingPathDelimiter(LRoot) + 'revisions' +
+    DirectorySeparator + 'v3-unowned-span' + DirectorySeparator +
+    'manifest.argo';
+  RehashObjectRef(LManifestPath, LCloudRootRef.ObjectID, LNewRootID,
+    LCloudRootRef.Size, LCloudRootRef.Size);
+  LReader := TArgoStore.Create(LRoot, 'v3-unowned-span', 4);
+  try
+    Check(LReader.ReadCloud(1, LCloud, LError) = rsDamaged,
+      'Rehashed TargetIsland=0 + TargetSpan<>"" passed ReadCloud');
+    LBefore := LReader.Stats;
+    Check(LReader.FullValidation(LError) = rsDamaged,
+      'Rehashed TargetIsland=0 + TargetSpan<>"" passed FullValidation');
+    Check(LReader.Stats.CloudPackReads = LBefore.CloudPackReads + 1,
+      'Failed TargetIsland=0 cloud pack stayed cached');
+  finally
+    LReader.Free;
+  end;
+
   { 5. GC preserves retained v3 cloud objects and collects orphaned packs. }
   LRoot := IncludeTrailingPathDelimiter(AScratchRoot) + 'clouds-gc';
   Check(TArgoWriter.WriteModel(LRoot, 'gc-model', 'gc-keep', LModel, LError),
@@ -2055,6 +2209,62 @@ begin
       (LReader.Stats.DecodedClouds = LStats.DecodedClouds) and
       (LReader.Stats.CloudCacheHits >= 3),
       'Warm 520-cloud repeat performed extra cloud I/O');
+  finally
+    LReader.Free;
+  end;
+
+  { 7. Multi-page ARGOCIR1 & ARGOSCR1 root boundary and magic corruption. }
+  Check(TArgoWriter.WriteModel(LRoot, 'scale-model', 'scale-bad-cidroot',
+    LScaleModel, LError), LError);
+  Check(TArgoWriter.ListRevisionObjects(LRoot, 'scale-bad-cidroot', LRefs,
+    LError) = rsReady, LError);
+  Check(FindObjectByMagic(LRoot, LRefs, aokIndexPage, 'ARGOCIR1',
+    LCloudRootRef), 'Missing multi-page ARGOCIR1');
+  LBytes := ReadWholeFileBytes(IncludeTrailingPathDelimiter(LRoot) +
+    'objects' + DirectorySeparator + LCloudRootRef.ObjectID + '.argo');
+  { Shrink first page LastID from 64 to 63 while keeping root ordered. }
+  Check(LBytes[20] = 64, 'Unexpected multi-page ARGOCIR1 first LastID');
+  LBytes[20] := 63;
+  LNewRootID := ArgoSha256(LBytes);
+  WriteWholeFileBytes(IncludeTrailingPathDelimiter(LRoot) + 'objects' +
+    DirectorySeparator + LNewRootID + '.argo', LBytes);
+  LManifestPath := IncludeTrailingPathDelimiter(LRoot) + 'revisions' +
+    DirectorySeparator + 'scale-bad-cidroot' + DirectorySeparator +
+    'manifest.argo';
+  RehashObjectRef(LManifestPath, LCloudRootRef.ObjectID, LNewRootID,
+    LCloudRootRef.Size, LCloudRootRef.Size);
+  LReader := TArgoStore.Create(LRoot, 'scale-bad-cidroot', 4);
+  try
+    Check((LReader.OpenStatus = rsReady) and
+      (LReader.FullValidation(LError) = rsDamaged),
+      'Multi-page ARGOCIR1 boundary corruption passed FullValidation');
+  finally
+    LReader.Free;
+  end;
+
+  Check(TArgoWriter.WriteModel(LRoot, 'scale-model', 'scale-bad-scmagic',
+    LScaleModel, LError), LError);
+  Check(TArgoWriter.ListRevisionObjects(LRoot, 'scale-bad-scmagic', LRefs,
+    LError) = rsReady, LError);
+  Check(FindObjectByMagic(LRoot, LRefs, aokIndexPage, 'ARGOSCR1',
+    LSpanRootRef), 'Missing multi-page ARGOSCR1');
+  LBytes := ReadWholeFileBytes(IncludeTrailingPathDelimiter(LRoot) +
+    'objects' + DirectorySeparator + LSpanRootRef.ObjectID + '.argo');
+  LBytes[0] := Ord('X');
+  LNewRootID := ArgoSha256(LBytes);
+  WriteWholeFileBytes(IncludeTrailingPathDelimiter(LRoot) + 'objects' +
+    DirectorySeparator + LNewRootID + '.argo', LBytes);
+  LManifestPath := IncludeTrailingPathDelimiter(LRoot) + 'revisions' +
+    DirectorySeparator + 'scale-bad-scmagic' + DirectorySeparator +
+    'manifest.argo';
+  RehashObjectRef(LManifestPath, LSpanRootRef.ObjectID, LNewRootID,
+    LSpanRootRef.Size, LSpanRootRef.Size);
+  LReader := TArgoStore.Create(LRoot, 'scale-bad-scmagic', 4);
+  try
+    Check((LReader.OpenStatus = rsReady) and
+      (LReader.FindCloudsBySpan('sp-0520', LCloudIds, LError) = rsDamaged) and
+      (LReader.FullValidation(LError) = rsDamaged),
+      'Wrong-magic multi-page ARGOSCR1 was accepted');
   finally
     LReader.Free;
   end;

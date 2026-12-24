@@ -224,11 +224,13 @@ end;
 procedure CheckCloudLattice;
 var
   LClouds: TCloudStateArray;
+  LHighWins: Integer;
   LInitial: TCloudStateArray;
   LLeaf: Integer;
   LPathAWins: Integer;
   LSeed: Cardinal;
   LStates: TPathStates;
+  LSwappedWins: Integer;
 begin
   { Hold proposals, owners, endings and seed identical; only the WFC 4th
     (cloud transition) lane varies. }
@@ -344,6 +346,144 @@ begin
     (LLeaf = 3) and (Length(LClouds) = 2) and (LClouds[0] = 0) and
     (LClouds[1] = 0),
     'Soft cloud preference wrongly made uncovered alternative infeasible');
+
+  { Proposal-specific transition strengths must survive when two equal-weight
+    proposals share the exact same (PrevState, NextState) pair, and swapping
+    the two strengths with fixed topology, local scores and seeds must flip
+    selection cleanly. }
+  LStates := nil;
+  SetLength(LStates, 2);
+  LStates[0].Parent := -1;
+  LStates[0].Layer := 0;
+  LStates[0].Terminal := True;
+  LStates[0].Weight := 1.0;
+  SetLength(LStates[0].CloudTransitions, 1);
+  LStates[0].CloudTransitions[0].PrevState := 1;
+  LStates[0].CloudTransitions[0].NextState := 2;
+  LStates[0].CloudTransitions[0].Weight := 1000000;
+
+  LStates[1].Parent := -1;
+  LStates[1].Layer := 0;
+  LStates[1].Terminal := True;
+  LStates[1].Weight := 1.0;
+  SetLength(LStates[1].CloudTransitions, 1);
+  LStates[1].CloudTransitions[0].PrevState := 1;
+  LStates[1].CloudTransitions[0].NextState := 2;
+  LStates[1].CloudTransitions[0].Weight := 1;
+
+  LInitial := [1];
+  LHighWins := 0;
+  for LSeed := 0 to 999 do
+  begin
+    Check(CollapsePaths(LStates, LInitial, LSeed, 1024, LLeaf, LClouds) =
+      csResolved, 'Shared-pair weighted cloud solve failed');
+    if LLeaf = 0 then
+    begin
+      Inc(LHighWins);
+    end;
+  end;
+  Check(LHighWins = 1000,
+    'Shared (Prev,Next) cloud pair merged proposal-specific strengths');
+
+  LStates[0].CloudTransitions[0].Weight := 1;
+  LStates[1].CloudTransitions[0].Weight := 1000000;
+  LSwappedWins := 0;
+  for LSeed := 0 to 999 do
+  begin
+    Check(CollapsePaths(LStates, LInitial, LSeed, 1024, LLeaf, LClouds) =
+      csResolved, 'Swapped shared-pair weighted cloud solve failed');
+    if LLeaf = 1 then
+    begin
+      Inc(LSwappedWins);
+    end;
+  end;
+  Check(LSwappedWins = 1000,
+    'Swapping proposal-specific strengths on shared pair failed to flip');
+
+  { Distinct-pair control with identical seeds. }
+  LStates[0].CloudTransitions[0].Weight := 1000000;
+  LStates[1].CloudTransitions[0].NextState := 3;
+  LStates[1].CloudTransitions[0].Weight := 1;
+  LHighWins := 0;
+  for LSeed := 0 to 999 do
+  begin
+    Check(CollapsePaths(LStates, LInitial, LSeed, 1024, LLeaf, LClouds) =
+      csResolved, 'Distinct-pair weighted cloud solve failed');
+    if LLeaf = 0 then
+    begin
+      Inc(LHighWins);
+    end;
+  end;
+  Check(LHighWins = 1000,
+    'Distinct-pair high-strength proposal did not dominate');
+
+  { Arc-consistency pruning of an infeasible high-weight transition must not
+    leave ghost weight on the surviving uncovered (0->0) path. }
+  LStates := nil;
+  SetLength(LStates, 4);
+  LStates[0].Parent := -1;
+  LStates[0].Layer := 0;
+  LStates[0].Source := 1;
+  LStates[0].Target := 2;
+  LStates[0].Weight := 0.5;
+  SetLength(LStates[0].CloudTransitions, 2);
+  LStates[0].CloudTransitions[0].PrevState := 0;
+  LStates[0].CloudTransitions[0].NextState := 0;
+  LStates[0].CloudTransitions[0].Weight := 1;
+  LStates[0].CloudTransitions[1].PrevState := 1;
+  LStates[0].CloudTransitions[1].NextState := 2;
+  LStates[0].CloudTransitions[1].Weight := 1000000;
+
+  LStates[1].Parent := -1;
+  LStates[1].Layer := 0;
+  LStates[1].Source := 1;
+  LStates[1].Target := 3;
+  LStates[1].Weight := 0.5;
+  SetLength(LStates[1].CloudTransitions, 1);
+  LStates[1].CloudTransitions[0].PrevState := 0;
+  LStates[1].CloudTransitions[0].NextState := 0;
+  LStates[1].CloudTransitions[0].Weight := 1;
+
+  LStates[2].Parent := 0;
+  LStates[2].Layer := 1;
+  LStates[2].Source := 2;
+  LStates[2].Target := 4;
+  LStates[2].FollowsValue := True;
+  LStates[2].Weight := 0.5;
+  LStates[2].Terminal := True;
+  SetLength(LStates[2].CloudTransitions, 1);
+  LStates[2].CloudTransitions[0].PrevState := 0;
+  LStates[2].CloudTransitions[0].NextState := 0;
+  LStates[2].CloudTransitions[0].Weight := 1;
+
+  LStates[3].Parent := 1;
+  LStates[3].Layer := 1;
+  LStates[3].Source := 3;
+  LStates[3].Target := 5;
+  LStates[3].FollowsValue := True;
+  LStates[3].Weight := 0.5;
+  LStates[3].Terminal := True;
+  SetLength(LStates[3].CloudTransitions, 1);
+  LStates[3].CloudTransitions[0].PrevState := 0;
+  LStates[3].CloudTransitions[0].NextState := 0;
+  LStates[3].CloudTransitions[0].Weight := 1;
+
+  LInitial := [0, 1];
+  LPathAWins := 0;
+  for LSeed := 0 to 199 do
+  begin
+    Check((CollapsePaths(LStates, LInitial,
+      Cardinal((QWord(LSeed) * 2654435761) and $FFFFFFFF), 32, LLeaf,
+      LClouds) = csResolved) and (Length(LClouds) = 2) and
+      (LClouds[0] = 0) and (LClouds[1] = 0),
+      'Pruned-transition fallback failed');
+    if LLeaf = 2 then
+    begin
+      Inc(LPathAWins);
+    end;
+  end;
+  Check((LPathAWins >= 70) and (LPathAWins <= 130),
+    'Pruned cloud transition biased the surviving uncovered tie');
 end;
 
 procedure CheckBinding(const ARoot: String);
@@ -1126,6 +1266,7 @@ var
   LReader: TMemoryModelReader;
   LReply: TReplyGraph;
   LReplyAlt: TReplyGraph;
+  LSignal: TCloudCandidateSignal;
 begin
   { Build a controlled model with strictly equal local island probabilities
     for A->X->1 and A->Y->2 (0.5 each) plus a hard two-step cloud chain
@@ -1365,8 +1506,19 @@ begin
     LOptions.CloudLookup.UseInCollapse := True;
     LReplyAlt := Generate(LReader, 'A', nil, LOptions);
     Check(LReplyAlt.HasCandidate and (LReplyAlt.Reason = grComplete) and
-      (LReplyAlt.Output = 'XZ') and (LReplyAlt.Nodes[0].CloudId = 2),
+      (LReplyAlt.Output = 'XZ') and (LReplyAlt.Nodes[0].CloudId = 2) and
+      not LReplyAlt.CloudLimited,
       'Soft cloud TargetCloud>0 stranded uncovered continuation in WFC lane');
+    { Deliberate soft exit must survive MaxActiveStates=1 while recording
+      exhaustion and keeping resolved bindings consistent with state 0. }
+    LOptions.CloudLookup.MaxActiveStates := 1;
+    LReplyAlt := Generate(LReader, 'A', nil, LOptions);
+    Check(LReplyAlt.HasCandidate and (LReplyAlt.Reason = grComplete) and
+      (LReplyAlt.Output = 'XZ') and LReplyAlt.CloudLimited and
+      (LReplyAlt.Nodes[0].CloudId = 0) and
+      (LReplyAlt.Nodes[0].PriorCloudId = 0) and
+      (Length(LReplyAlt.Nodes[0].CloudDependencies) = 0),
+      'Soft cloud exit at MaxActiveStates=1 lost exit or leaked cloud binding');
   finally
     LReader.Free;
   end;
@@ -1379,11 +1531,130 @@ begin
     LOptions.CloudLookup.UseInCollapse := True;
     LReply := Generate(LReader, 'A', nil, LOptions);
     Check(LReply.HasCandidate and (LReply.Reason = grContradiction) and
-      (LReply.Output = 'X'),
+      (LReply.Output = 'X') and (not LReply.CloudLimited) and
+      (LReply.Nodes[0].CloudId = 2),
       'Explicit Hard TargetCloud>0 link did not reject uncovered Step 1');
+    { MaxActiveStates=1 and MaxActiveStates=2 cannot represent C1->C2 without
+      aliasing onto uncovered slot 0; reject the hard proposal cleanly and
+      record cloud/search exhaustion. }
+    LOptions.CloudLookup.MaxActiveStates := 1;
+    LReplyAlt := Generate(LReader, 'A', nil, LOptions);
+    Check((not LReplyAlt.HasCandidate) and (LReplyAlt.Output = '') and
+      (Length(LReplyAlt.Nodes) = 0) and (LReplyAlt.Reason = grBudget) and
+      (LReplyAlt.Diagnostics.Budget = gbExtent) and
+      LReplyAlt.Diagnostics.SearchLimited and LReplyAlt.CloudLimited,
+      'MaxActiveStates=1 aliased hard cloud transition onto uncovered slot 0');
+    LOptions.CloudLookup.MaxActiveStates := 2;
+    LReplyAlt := Generate(LReader, 'A', nil, LOptions);
+    Check((not LReplyAlt.HasCandidate) and (LReplyAlt.Output = '') and
+      (Length(LReplyAlt.Nodes) = 0) and (LReplyAlt.Reason = grBudget) and
+      (LReplyAlt.Diagnostics.Budget = gbExtent) and
+      LReplyAlt.Diagnostics.SearchLimited and LReplyAlt.CloudLimited,
+      'MaxActiveStates=2 accepted unrepresentable two-cloud hard transition');
   finally
     LReader.Free;
   end;
+
+  { Later pass exhausting active cloud state slots: Step 0 (C1->C2) fits in
+    MaxActiveStates=3 (slots 0, 1, 2), while Step 1 (C2->C3) overflows. Must
+    reject Step 1 cleanly, record exhaustion, and return the best previously
+    feasible bytes ('X') with consistent bindings and open suffix domain. }
+  SetLength(LModel.Clouds, 3);
+  SetLength(LModel.Clouds[1].Links, 1);
+  LModel.Clouds[1].Links[0].TargetCloud := 3;
+  LModel.Clouds[1].Links[0].TargetIsland := 3;
+  LModel.Clouds[1].Links[0].TargetSpan := 'Z';
+  LModel.Clouds[1].Links[0].Scope := clsPrompt;
+  LModel.Clouds[1].Links[0].Support := 10;
+  LModel.Clouds[1].Links[0].Trials := 10;
+  LModel.Clouds[1].Links[0].Weight := 900000;
+  LModel.Clouds[1].Links[0].Hard := True;
+  LModel.Clouds[2].Id := 3;
+  LModel.Clouds[2].Level := 1;
+  LModel.Clouds[2].Kind := ckSequence;
+  LModel.Clouds[2].Sequence := 'Z';
+  LModel.Clouds[2].Support := 10;
+  SetLength(LModel.Clouds[2].Members, 1);
+  LModel.Clouds[2].Members[0].Span := 'Z';
+  LModel.Clouds[2].Members[0].IslandId := 3;
+  LModel.Clouds[2].Members[0].Ordinal := 0;
+
+  LReader := TMemoryModelReader.Create('hard-later-overflow', 'v1', LModel);
+  try
+    LOptions := DefaultGenerationOptions;
+    LOptions.CloudLookup := DefaultCloudLookupLimits;
+    LOptions.CloudLookup.UseInCollapse := True;
+    LReply := Generate(LReader, 'A', nil, LOptions);
+    Check(LReply.HasCandidate and (LReply.Reason = grComplete) and
+      (LReply.Output = 'XZ') and (not LReply.CloudLimited) and
+      (LReply.Nodes[0].CloudId = 2) and (LReply.Nodes[1].CloudId = 3) and
+      (LReply.Nodes[1].PriorCloudId = 2),
+      'Two-step hard cloud chain failed at default MaxActiveStates');
+    LOptions.CloudLookup.MaxActiveStates := 3;
+    LReplyAlt := Generate(LReader, 'A', nil, LOptions);
+    Check(LReplyAlt.HasCandidate and (LReplyAlt.Output = 'X') and
+      (LReplyAlt.Reason = grBudget) and
+      (LReplyAlt.Diagnostics.Budget = gbExtent) and
+      LReplyAlt.Diagnostics.SearchLimited and LReplyAlt.CloudLimited and
+      (LReplyAlt.Unresolved = 1) and (Length(LReplyAlt.Nodes) = 2) and
+      (LReplyAlt.Nodes[0].Value = 'X') and (LReplyAlt.Nodes[0].CloudId = 2) and
+      LReplyAlt.Nodes[1].Open and (LReplyAlt.Nodes[1].Cue = 'X') and
+      (Length(LReplyAlt.Nodes[1].Domain) = 1) and
+      (LReplyAlt.Nodes[1].Domain[0] = 'Z'),
+      'Later-pass cloud slot overflow did not preserve best feasible prefix');
+  finally
+    LReader.Free;
+  end;
+
+  { Evaluation ownership check: (TargetIsland = 0, TargetSpan <> '') must
+    never act as a wildcard span match, while owned (TargetIsland > 0) and
+    cloud-only (TargetCloud > 0, TargetIsland = 0, TargetSpan = '') match. }
+  LActA := Default(TCloudActivation);
+  SetLength(LActA.Clouds, 2);
+  LActA.Clouds[0].Id := 1;
+  LActA.Clouds[0].Level := 1;
+  LActA.Clouds[0].Kind := ckSequence;
+  LActA.Clouds[0].Sequence := 'A';
+  LActA.Clouds[0].Support := 10;
+  SetLength(LActA.Clouds[0].Links, 1);
+  LActA.Clouds[0].Links[0].TargetCloud := 2;
+  LActA.Clouds[0].Links[0].TargetIsland := 0;
+  LActA.Clouds[0].Links[0].TargetSpan := 'X';
+  LActA.Clouds[0].Links[0].Scope := clsPrompt;
+  LActA.Clouds[0].Links[0].Support := 10;
+  LActA.Clouds[0].Links[0].Trials := 10;
+  LActA.Clouds[0].Links[0].Weight := 900000;
+  LActA.Clouds[1].Id := 2;
+  LActA.Clouds[1].Level := 1;
+  LActA.Clouds[1].Kind := ckSequence;
+  LActA.Clouds[1].Sequence := 'X';
+  LActA.Clouds[1].Support := 10;
+  SetLength(LActA.Hypotheses, 1);
+  LActA.Hypotheses[0].CloudId := 1;
+  LActA.Hypotheses[0].Cause := ccPrompt;
+  LActA.Hypotheses[0].Complete := True;
+  LActA.Hypotheses[0].EndOffset := 1;
+  LActA.Hypotheses[0].Score := 1.0;
+
+  LSignal := EvaluateCloudCandidate(LActA, 2, 'X', 1, Default(TCloudMask),
+    False, Default(TIslandPosition));
+  Check(not LSignal.Matched,
+    'EvaluateCloudCandidate wildcard-matched unowned TargetSpan');
+  LActA.Clouds[0].Links[0].TargetIsland := 2;
+  LSignal := EvaluateCloudCandidate(LActA, 2, 'X', 1, Default(TCloudMask),
+    False, Default(TIslandPosition));
+  Check(LSignal.Matched and (LSignal.TargetCloudId = 2),
+    'EvaluateCloudCandidate failed to match owned TargetIsland + TargetSpan');
+  LSignal := EvaluateCloudCandidate(LActA, 3, 'X', 1, Default(TCloudMask),
+    False, Default(TIslandPosition));
+  Check(not LSignal.Matched,
+    'EvaluateCloudCandidate matched wrong TargetIsland for owned TargetSpan');
+  LActA.Clouds[0].Links[0].TargetIsland := 0;
+  LActA.Clouds[0].Links[0].TargetSpan := '';
+  LSignal := EvaluateCloudCandidate(LActA, 2, 'X', 1, Default(TCloudMask),
+    False, Default(TIslandPosition));
+  Check(LSignal.Matched and (LSignal.TargetCloudId = 2),
+    'EvaluateCloudCandidate failed valid cloud-only TargetCloud>0 transition');
 
   { Request-level CloudLookup.Clouds budget must hold across multi-step
     Generate expansions on models with > 64 clouds. }

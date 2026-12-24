@@ -1078,6 +1078,7 @@ begin
     begin
       LLink := ACloud.Links[LIndex];
       if ((LLink.TargetCloud = 0) and (LLink.TargetIsland = 0)) or
+          ((LLink.TargetIsland = 0) and (LLink.TargetSpan <> '')) or
           (Ord(LLink.Scope) > Ord(High(TCloudLinkScope))) or
           (LLink.Support < 0) or (LLink.Conflict < 0) or
           (LLink.Trials < 0) or (LLink.MinDistance < 0) or
@@ -1205,6 +1206,8 @@ begin
         ACloud.Links[LIndex].Hard := LFlag = 1;
         if ((ACloud.Links[LIndex].TargetCloud = 0) and
             (ACloud.Links[LIndex].TargetIsland = 0)) or
+            ((ACloud.Links[LIndex].TargetIsland = 0) and
+            (ACloud.Links[LIndex].TargetSpan <> '')) or
             (ACloud.Links[LIndex].Support < 0) or
             (ACloud.Links[LIndex].Conflict < 0) or
             (ACloud.Links[LIndex].Trials < 0) or
@@ -2567,6 +2570,11 @@ begin
         begin
           raise EArgumentException.Create('Invalid Argo cloud link');
         end;
+        if (LCloudLink.TargetIsland = 0) and (LCloudLink.TargetSpan <> '') then
+        begin
+          raise EArgumentException.Create(
+            'Argo cloud link target span requires an owning target island');
+        end;
         if LCloudLink.TargetIsland > 0 then
         begin
           if not FindIslandIndex(LIslands, LCloudLink.TargetIsland,
@@ -3339,19 +3347,230 @@ begin
   end;
 end;
 
+function ParseRecoveryAuditLine(const ALine: RawByteString;
+  out APhase, AToken, ARevision: String): Boolean;
+var
+  LField: Integer;
+  LFields: array[0..5] of String;
+  LIndex: Integer;
+  LStart: Integer;
+begin
+  APhase := '';
+  AToken := '';
+  ARevision := '';
+  LField := 0;
+  LStart := 1;
+  for LIndex := 1 to Length(ALine) do
+  begin
+    if ALine[LIndex] = '|' then
+    begin
+      if LField >= 5 then
+      begin
+        Exit(False);
+      end;
+      LFields[LField] := String(Copy(ALine, LStart, LIndex - LStart));
+      Inc(LField);
+      LStart := LIndex + 1;
+    end;
+  end;
+  if LField <> 5 then
+  begin
+    Exit(False);
+  end;
+  LFields[5] := String(Copy(ALine, LStart, Length(ALine) - LStart + 1));
+  if (LFields[1] <> 'intent') and (LFields[1] <> 'complete') then
+  begin
+    Exit(False);
+  end;
+  if not IsArgoIdentifier(LFields[3]) then
+  begin
+    Exit(False);
+  end;
+  APhase := LFields[1];
+  AToken := LFields[3];
+  ARevision := LFields[4];
+  Result := True;
+end;
+
+function InspectRecoveryAuditState(const AAuditPath, APinToken: String;
+  out AHasPendingIntent: Boolean; out APendingRevision: String;
+  out AError: String): Boolean;
+var
+  LBytes: RawByteString;
+  LEnd: Integer;
+  LFile: TFileStream;
+  LLine: RawByteString;
+  LPhase: String;
+  LRevision: String;
+  LStart: Integer;
+  LToken: String;
+begin
+  AHasPendingIntent := False;
+  APendingRevision := '';
+  AError := '';
+  if DirectoryExists(AAuditPath) then
+  begin
+    AError := 'Argo orphan recovery audit path is a directory';
+    Exit(False);
+  end;
+  if not FileExists(AAuditPath) then
+  begin
+    Exit(True);
+  end;
+  try
+    LFile := TFileStream.Create(AAuditPath, fmOpenRead or fmShareDenyWrite);
+    try
+      if LFile.Size > CMaximumObjectBytes then
+      begin
+        AError := 'Argo orphan recovery audit exceeds size limit';
+        Exit(False);
+      end;
+      SetLength(LBytes, LFile.Size);
+      if LFile.Size > 0 then
+      begin
+        LFile.ReadBuffer(LBytes[1], LFile.Size);
+      end;
+    finally
+      LFile.Free;
+    end;
+  except
+    on LException: Exception do
+    begin
+      AError := 'Could not read Argo orphan recovery audit: ' +
+        LException.Message;
+      Exit(False);
+    end;
+  end;
+  LStart := 1;
+  while LStart <= Length(LBytes) do
+  begin
+    LEnd := LStart;
+    while (LEnd <= Length(LBytes)) and (LBytes[LEnd] <> #10) do
+    begin
+      Inc(LEnd);
+    end;
+    if LEnd > Length(LBytes) then
+    begin
+      { Ignore an incomplete unterminated trailing line from a prior crash. }
+      Break;
+    end;
+    LLine := Copy(LBytes, LStart, LEnd - LStart);
+    if (Length(LLine) > 0) and (LLine[Length(LLine)] = #13) then
+    begin
+      SetLength(LLine, Length(LLine) - 1);
+    end;
+    if (LLine <> '') and
+        ParseRecoveryAuditLine(LLine, LPhase, LToken, LRevision) and
+        (LToken = APinToken) then
+    begin
+      if LPhase = 'intent' then
+      begin
+        AHasPendingIntent := True;
+        APendingRevision := LRevision;
+      end
+      else if LPhase = 'complete' then
+      begin
+        AHasPendingIntent := False;
+        APendingRevision := '';
+      end;
+    end;
+    LStart := LEnd + 1;
+  end;
+  Result := True;
+end;
+
+function AppendDurableAuditRecord(const AAuditPath: String;
+  const ALine: RawByteString; out AError: String): Boolean;
+var
+  LExpectedEnd: Int64;
+  LLastByte: Byte;
+  LStream: TFileStream;
+begin
+  Result := False;
+  AError := '';
+  if DirectoryExists(AAuditPath) then
+  begin
+    AError := 'Argo orphan recovery audit path is a directory';
+    Exit;
+  end;
+  if not ForceDirectories(ExtractFileDir(AAuditPath)) then
+  begin
+    AError := 'Could not create Argo orphan recovery audit directory';
+    Exit;
+  end;
+  try
+    if FileExists(AAuditPath) then
+    begin
+      LStream := TFileStream.Create(AAuditPath,
+        fmOpenReadWrite or fmShareExclusive);
+    end
+    else
+    begin
+      LStream := TFileStream.Create(AAuditPath, fmCreate);
+    end;
+    try
+      if LStream.Size > 0 then
+      begin
+        LStream.Position := LStream.Size - 1;
+        LStream.ReadBuffer(LLastByte, 1);
+        if LLastByte <> Ord(#10) then
+        begin
+          LStream.Position := LStream.Size;
+          LStream.WriteByte(Ord(#10));
+        end;
+      end;
+      LStream.Position := LStream.Size;
+      LExpectedEnd := LStream.Position + Length(ALine);
+      if Length(ALine) > 0 then
+      begin
+        LStream.WriteBuffer(ALine[1], Length(ALine));
+      end;
+      if LStream.Position <> LExpectedEnd then
+      begin
+        AError := 'Short write on Argo orphan recovery audit';
+        Exit;
+      end;
+      if not FileFlush(LStream.Handle) then
+      begin
+        AError := 'Could not flush Argo orphan recovery audit';
+        Exit;
+      end;
+    finally
+      LStream.Free;
+    end;
+    Result := True;
+  except
+    on LException: Exception do
+    begin
+      AError := 'Could not write Argo orphan recovery audit: ' +
+        LException.Message;
+    end;
+  end;
+end;
+
+function FormatRecoveryAuditLine(const APhase, AActorID, APinToken,
+  ARevisionLabel, AReasonText: String): RawByteString;
+begin
+  Result := UTF8Encode(IntToStr(DateTimeToUnix(Now, False)) + '|' +
+    APhase + '|' + AActorID + '|' + APinToken + '|' + ARevisionLabel + '|' +
+    AReasonText + #10);
+end;
+
 class function TArgoWriter.RecoverOrphanPin(const ARoot, APinToken, AActorID,
   AReason: String; out ARemoved: Boolean; out AError: String): Boolean;
 var
   LAuditLine: RawByteString;
   LAuditPath: String;
   LDisappeared: Boolean;
+  LHasPendingIntent: Boolean;
   LInfo: TArgoPinInfo;
   LLease: TLifecycleLease;
   LPath: String;
+  LPendingRevision: String;
+  LPinDir: String;
   LReadError: String;
   LRevisionLabel: String;
   LReasonText: String;
-  LStream: TFileStream;
 begin
   ARemoved := False;
   AError := '';
@@ -3377,6 +3596,18 @@ begin
     Exit;
   end;
   try
+    LPinDir := PinDir(ARoot);
+    if FileExists(LPinDir) and (not DirectoryExists(LPinDir)) then
+    begin
+      AError := 'Argo pin path is not a directory';
+      Exit;
+    end;
+    LAuditPath := Combine(LPinDir, 'recovery.audit');
+    if not InspectRecoveryAuditState(LAuditPath, APinToken,
+        LHasPendingIntent, LPendingRevision, AError) then
+    begin
+      Exit;
+    end;
     LPath := PinFile(ARoot, APinToken);
     if DirectoryExists(LPath) then
     begin
@@ -3385,6 +3616,23 @@ begin
     end;
     if not FileExists(LPath) then
     begin
+      if LHasPendingIntent then
+      begin
+        if LPendingRevision <> '' then
+        begin
+          LRevisionLabel := LPendingRevision;
+        end
+        else
+        begin
+          LRevisionLabel := 'corrupt';
+        end;
+        LAuditLine := FormatRecoveryAuditLine('complete', AActorID, APinToken,
+          LRevisionLabel, LReasonText);
+        if not AppendDurableAuditRecord(LAuditPath, LAuditLine, AError) then
+        begin
+          Exit;
+        end;
+      end;
       Exit(True);
     end;
     if ReadSinglePinRecord(APinToken, LPath, LInfo, LDisappeared,
@@ -3396,38 +3644,23 @@ begin
     begin
       LRevisionLabel := 'corrupt';
     end;
+    LAuditLine := FormatRecoveryAuditLine('intent', AActorID, APinToken,
+      LRevisionLabel, LReasonText);
+    if not AppendDurableAuditRecord(LAuditPath, LAuditLine, AError) then
+    begin
+      Exit;
+    end;
     if not DeleteFile(LPath) then
     begin
       AError := 'Could not remove orphan Argo revision pin';
       Exit;
     end;
     ARemoved := True;
-    try
-      LAuditPath := Combine(PinDir(ARoot), 'recovery.audit');
-      LAuditLine := UTF8Encode(IntToStr(DateTimeToUnix(Now, False)) + '|' +
-        AActorID + '|' + APinToken + '|' + LRevisionLabel + '|' +
-        LReasonText + #10);
-      if FileExists(LAuditPath) then
-      begin
-        LStream := TFileStream.Create(LAuditPath,
-          fmOpenReadWrite or fmShareDenyWrite);
-      end
-      else
-      begin
-        LStream := TFileStream.Create(LAuditPath, fmCreate);
-      end;
-      try
-        LStream.Position := LStream.Size;
-        LStream.WriteBuffer(LAuditLine[1], Length(LAuditLine));
-        FileFlush(LStream.Handle);
-      finally
-        LStream.Free;
-      end;
-    except
-      on Exception do
-      begin
-        { Audit append is best-effort once the orphan pin has been removed. }
-      end;
+    LAuditLine := FormatRecoveryAuditLine('complete', AActorID, APinToken,
+      LRevisionLabel, LReasonText);
+    if not AppendDurableAuditRecord(LAuditPath, LAuditLine, AError) then
+    begin
+      Exit;
     end;
     Result := True;
   finally
@@ -5031,6 +5264,14 @@ begin
               (LCloudLink.TargetIsland = 0)) then
           begin
             LError := 'Argo cloud link target is out of range';
+            SetError(LError);
+            Result := rsDamaged;
+            Break;
+          end;
+          if (LCloudLink.TargetIsland = 0) and
+              (LCloudLink.TargetSpan <> '') then
+          begin
+            LError := 'Argo cloud link target span requires an owning island';
             SetError(LError);
             Result := rsDamaged;
             Break;

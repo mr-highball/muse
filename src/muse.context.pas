@@ -50,6 +50,7 @@ type
     Graph: TReplyGraph;
     Options: TGenerationOptions;
     NeutralRebind: Boolean;
+    Version: Integer;
   end;
 
   TContextStatus = (csReady, csMissing, csIncompatible, csUnavailable,
@@ -103,6 +104,9 @@ function ContinueContextReference(const AReader: TMuseReader;
 function RebindContext(const AReader: TMuseReader;
   const AOptions: TGenerationOptions; const APrior: TContextSnapshot;
   out ASnapshot: TContextSnapshot;
+  out ADiagnostic: TContextDiagnostic): Boolean;
+function MigrateContextSnapshot(const ASource: TContextSnapshot;
+  out AMigrated: TContextSnapshot;
   out ADiagnostic: TContextDiagnostic): Boolean;
 function CopyContextSnapshot(const ASource: TContextSnapshot): TContextSnapshot;
 function EncodeContextSnapshot(const ASnapshot: TContextSnapshot): TBytes;
@@ -542,21 +546,41 @@ begin
   end;
 end;
 
+function EffectiveSnapshotVersion(const ASnapshot: TContextSnapshot): Integer;
+begin
+  if ASnapshot.Version = MinimumContextSnapshotVersion then
+  begin
+    Exit(MinimumContextSnapshotVersion);
+  end;
+  if ASnapshot.Version = ContextSnapshotVersion then
+  begin
+    Exit(ContextSnapshotVersion);
+  end;
+  if ASnapshot.Version = 0 then
+  begin
+    if (ASnapshot.Reference <> '') and not HasCloudState(ASnapshot) and
+      (ASnapshot.Reference = SnapshotReferenceVersion(ASnapshot,
+      MinimumContextSnapshotVersion)) then
+    begin
+      Exit(MinimumContextSnapshotVersion);
+    end;
+    Exit(ContextSnapshotVersion);
+  end;
+  raise EReadError.Create('Context snapshot version is unsupported');
+end;
+
 function ReferenceMatches(const ASnapshot: TContextSnapshot): Boolean;
+var
+  LVersion: Integer;
 begin
   try
     if not ValidReference(ASnapshot.Reference, False) then
     begin
       Exit(False);
     end;
-    if ASnapshot.Reference = SnapshotReferenceVersion(ASnapshot,
-      ContextSnapshotVersion) then
-    begin
-      Exit(True);
-    end;
-    Result := not HasCloudState(ASnapshot) and
-      (ASnapshot.Reference = SnapshotReferenceVersion(ASnapshot,
-      MinimumContextSnapshotVersion));
+    LVersion := EffectiveSnapshotVersion(ASnapshot);
+    Result := ASnapshot.Reference =
+      SnapshotReferenceVersion(ASnapshot, LVersion);
   except
     on Exception do
     begin
@@ -693,6 +717,7 @@ begin
       AReader.Revision, False, False, grNoEvidence);
     AppendFrame(ASnapshot.Frames, caMuse, LGraph.Output, AReader.ModelId,
       AReader.Revision, True, LGraph.HasCandidate, LGraph.Reason);
+    ASnapshot.Version := ContextSnapshotVersion;
     ASnapshot.ModelId := AReader.ModelId;
     ASnapshot.Revision := AReader.Revision;
     ASnapshot.Graph := CopyReplyGraph(LGraph);
@@ -902,6 +927,7 @@ begin
   end;
   try
     ASnapshot := CopyContextSnapshot(APrior);
+    ASnapshot.Version := ContextSnapshotVersion;
     ASnapshot.ParentReference := APrior.Reference;
     ASnapshot.ModelId := AReader.ModelId;
     ASnapshot.Revision := AReader.Revision;
@@ -945,6 +971,85 @@ begin
   ADiagnostic.Status := csReady;
   ADiagnostic.GenerationReason := LGraph.Reason;
   ADiagnostic.Generation := LGraph.Diagnostics;
+  Result := True;
+end;
+
+function MigrateContextSnapshot(const ASource: TContextSnapshot;
+  out AMigrated: TContextSnapshot;
+  out ADiagnostic: TContextDiagnostic): Boolean;
+var
+  LVersion: Integer;
+begin
+  Result := False;
+  AMigrated := Default(TContextSnapshot);
+  ADiagnostic := Default(TContextDiagnostic);
+  ADiagnostic.RetryReference := ASource.Reference;
+  if ASource.Reference = '' then
+  begin
+    ADiagnostic.Status := csMissing;
+    ADiagnostic.Message := 'Source context reference is missing';
+    Exit;
+  end;
+  try
+    ValidateSnapshot(ASource);
+    if not ReferenceMatches(ASource) then
+    begin
+      raise EReadError.Create('Source context reference digest is invalid');
+    end;
+    LVersion := EffectiveSnapshotVersion(ASource);
+  except
+    on LException: Exception do
+    begin
+      ADiagnostic.Status := csInvalidSnapshot;
+      ADiagnostic.Message := LException.Message;
+      Exit;
+    end;
+  end;
+  try
+    AMigrated := CopyContextSnapshot(ASource);
+    AMigrated.Version := ContextSnapshotVersion;
+    if LVersion < ContextSnapshotVersion then
+    begin
+      AMigrated.ParentReference := ASource.Reference;
+      AMigrated.Reference := '';
+      AMigrated.Reference := SnapshotReference(AMigrated);
+    end;
+    ValidateSnapshot(AMigrated);
+    EncodeContextSnapshot(AMigrated);
+  except
+    on LException: ERangeError do
+    begin
+      AMigrated := Default(TContextSnapshot);
+      ADiagnostic.Status := csTooLarge;
+      ADiagnostic.Message := LException.Message;
+      Exit;
+    end;
+    on LException: EReadError do
+    begin
+      AMigrated := Default(TContextSnapshot);
+      ADiagnostic.Status := csInvalidSnapshot;
+      ADiagnostic.Message := LException.Message;
+      Exit;
+    end;
+    on LException: EArgumentException do
+    begin
+      AMigrated := Default(TContextSnapshot);
+      ADiagnostic.Status := csInvalidSnapshot;
+      ADiagnostic.Message := LException.Message;
+      Exit;
+    end;
+    on LException: EConvertError do
+    begin
+      AMigrated := Default(TContextSnapshot);
+      ADiagnostic.Status := csInvalidSnapshot;
+      ADiagnostic.Message := LException.Message;
+      Exit;
+    end;
+  end;
+  ADiagnostic.Status := csReady;
+  ADiagnostic.NeutralRebind := AMigrated.NeutralRebind;
+  ADiagnostic.GenerationReason := AMigrated.Graph.Reason;
+  ADiagnostic.Generation := AMigrated.Graph.Diagnostics;
   Result := True;
 end;
 
@@ -1156,6 +1261,18 @@ end;
 
 procedure ValidateSnapshot(const ASnapshot: TContextSnapshot);
 begin
+  if (ASnapshot.Version <> 0) and
+    ((ASnapshot.Version < MinimumContextSnapshotVersion) or
+    (ASnapshot.Version > ContextSnapshotVersion)) then
+  begin
+    raise EReadError.Create('Context snapshot version is unsupported');
+  end;
+  if (ASnapshot.Version = MinimumContextSnapshotVersion) and
+    HasCloudState(ASnapshot) then
+  begin
+    raise EReadError.Create(
+      'Version 3 context snapshot cannot contain cloud state');
+  end;
   if not ValidReference(ASnapshot.ParentReference, True) then
   begin
     raise EReadError.Create('Context parent reference is invalid');
@@ -1322,6 +1439,17 @@ var
   LIndex: Integer;
   LWriter: TContextWriter;
 begin
+  if (AVersion < MinimumContextSnapshotVersion) or
+    (AVersion > ContextSnapshotVersion) then
+  begin
+    raise EReadError.Create('Context snapshot version is unsupported');
+  end;
+  if (AVersion = MinimumContextSnapshotVersion) and
+    HasCloudState(ASnapshot) then
+  begin
+    raise EReadError.Create(
+      'Version 3 context snapshot cannot encode cloud state');
+  end;
   LWriter := Default(TContextWriter);
   for LIndex := 0 to High(CContextMagic) do
   begin
@@ -1356,7 +1484,8 @@ end;
 
 function EncodeContextSnapshot(const ASnapshot: TContextSnapshot): TBytes;
 begin
-  Result := EncodeContextSnapshotVersion(ASnapshot, ContextSnapshotVersion);
+  Result := EncodeContextSnapshotVersion(ASnapshot,
+    EffectiveSnapshotVersion(ASnapshot));
 end;
 
 function DecodeContextSnapshot(const ABytes: TBytes;
@@ -1394,6 +1523,7 @@ begin
     begin
       raise EReadError.Create('Context snapshot version is unsupported');
     end;
+    ASnapshot.Version := LVersion;
     ASnapshot.Reference := LReader.GetString;
     ASnapshot.ParentReference := LReader.GetString;
     if not ValidReference(ASnapshot.Reference, False) or
@@ -1466,6 +1596,7 @@ var
   LDigest: AnsiString;
 begin
   LCanonical := CopyContextSnapshot(ASnapshot);
+  LCanonical.Version := AVersion;
   LCanonical.Reference := '';
   LBytes := EncodeContextSnapshotVersion(LCanonical, AVersion);
   TSHA256.DigestHexa(LBytes, LDigest);
@@ -1496,30 +1627,16 @@ var
   LCandidateBytes: TBytes;
   LExistingBytes: TBytes;
   LIndex: Integer;
-  LV3Reference: String;
+  LVersion: Integer;
 begin
   LCandidate := CopyContextSnapshot(ASnapshot);
   ValidateSnapshot(LCandidate);
-  Result := SnapshotReference(LCandidate);
+  LVersion := EffectiveSnapshotVersion(LCandidate);
+  LCandidate.Version := LVersion;
+  Result := SnapshotReferenceVersion(LCandidate, LVersion);
   if (LCandidate.Reference <> '') and (LCandidate.Reference <> Result) then
   begin
-    if not HasCloudState(LCandidate) then
-    begin
-      LV3Reference := SnapshotReferenceVersion(LCandidate,
-        MinimumContextSnapshotVersion);
-      if LCandidate.Reference = LV3Reference then
-      begin
-        Result := LV3Reference;
-      end
-      else
-      begin
-        raise EArgumentException.Create('Context reference digest is invalid');
-      end;
-    end
-    else
-    begin
-      raise EArgumentException.Create('Context reference digest is invalid');
-    end;
+    raise EArgumentException.Create('Context reference digest is invalid');
   end;
   LCandidate.Reference := Result;
   LCandidateBytes := EncodeContextSnapshot(LCandidate);

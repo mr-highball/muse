@@ -2429,13 +2429,15 @@ begin
     begin
       if AClouds[I].Links[J].TargetSpan <> '' then
       begin
-        if LMap.Find(AClouds[I].Links[J].TargetSpan, LIslandId, LPos) then
+        if LMap.Find(AClouds[I].Links[J].TargetSpan, LIslandId, LPos) and
+          (LIslandId > 0) then
         begin
           AClouds[I].Links[J].TargetIsland := LIslandId;
         end
         else
         begin
           AClouds[I].Links[J].TargetIsland := 0;
+          AClouds[I].Links[J].TargetSpan := '';
         end;
       end
       else if (AClouds[I].Links[J].TargetIsland > 0) and
@@ -2966,7 +2968,7 @@ var
       end;
       LConflict := LTrials - LLinksAgg.Items[LAggIdx].Support;
       LTgtSpan := RawByteString(AnsiChar(LLinksAgg.Items[LAggIdx].NextByte));
-      if not LMap.Find(LTgtSpan, LTgtIsland, LPos3D) then
+      if (not LMap.Find(LTgtSpan, LTgtIsland, LPos3D)) or (LTgtIsland = 0) then
       begin
         LTgtIsland := 0;
         LTgtSpan := '';
@@ -3368,7 +3370,7 @@ var
         begin
           Continue;
         end;
-        if not LMap.Find(LTgtByteSpan, LTgtI, LPosT) then
+        if (not LMap.Find(LTgtByteSpan, LTgtI, LPosT)) or (LTgtI = 0) then
         begin
           Continue;
         end;

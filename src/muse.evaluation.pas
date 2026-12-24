@@ -419,9 +419,9 @@ var
 begin
   if ALink.TargetSpan <> '' then
   begin
-    Result := (ALink.TargetSpan = AValue) and
-      ((ALink.TargetIsland = 0) or (ATargetIsland = 0) or
-      (ALink.TargetIsland = ATargetIsland));
+    Result := (ALink.TargetIsland > 0) and
+      (ALink.TargetIsland = ATargetIsland) and
+      (ALink.TargetSpan = AValue);
     Exit;
   end;
   if ALink.TargetIsland > 0 then

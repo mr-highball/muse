@@ -55,7 +55,10 @@ same content-addressed `objects/<sha256>.argo` pool:
   `DescriptionGain`, optional placed 3D coordinates (±1,000,000), member spans
   with owning island IDs and weights (`0..1,000,000`), and directed cloud links
   (`ConditionCloud`, `TargetCloud`, `TargetIsland`, `TargetSpan`, scope,
-  evidence counts, distance bounds, weight and hard/soft flag).
+  evidence counts, distance bounds, weight and hard/soft flag). A nonempty
+  `TargetSpan` strictly requires `TargetIsland > 0` owning that span; pure
+  cloud-only links (`TargetCloud > 0`, `TargetIsland = 0`) must carry an empty
+  `TargetSpan`.
 - Cloud ID index (`ARGOCIR1` root / `ARGOCIL1` leaf, version 3), mapping each
   cloud ID to its verified cloud pack and byte slice.
 - Span-to-cloud index (`ARGOSCR1` root / `ARGOSCL1` leaf, version 3), mapping
@@ -80,7 +83,9 @@ target ownership for every nonempty emitted value (empty terminal values
 represent end-of-reply links), required cues and nonnegative, consistent
 evidence counters. For cloud-bearing models (`WriteModel(..., AModel, ...)`),
 it also validates sequential cloud IDs (`1..CloudCount`), member island and
-span ownership, cloud-link target cloud/island/span validity and bounds before
+span ownership, cloud-link target cloud/island/span ownership (requiring
+`TargetIsland > 0` owning `TargetSpan` whenever `TargetSpan <> ''`, and
+`TargetSpan = ''` on pure cloud-only links) and bounds before
 writing. It writes content-addressed objects first, then publishes
 the revision manifest with a non-overwriting atomic placement (`RenameFile` on
 Windows and `fpLink` + `fpUnlink` on POSIX). An existing revision is never
@@ -164,7 +169,15 @@ with `op=<owner-digest>|<operation-id>`) and can outlive a crashed reader.
 Use `TArgoWriter.ListPinRecords` to inspect active pins and
 `TArgoWriter.RecoverOrphanPin` for explicit, audited orphan recovery
 (`pins/recovery.audit`) after confirming the reader is dead; pins never expire
-automatically.
+automatically. Under the exclusive storage lease, `RecoverOrphanPin` first
+validates `pins/recovery.audit` (failing closed if it is a directory, locked,
+unwritable or unreadable) and appends and flushes a durable `intent` record
+(`<utc>|intent|<actor>|<token>|<revision>|<reason>\n`) before deleting the
+`.pin` file. If intent persistence or flush fails, the pin remains untouched.
+After deleting the `.pin` file, it appends and flushes a matching `complete`
+record without swallowing errors; an interrupted recovery whose pin was
+already deleted after a flushed `intent` can be retried idempotently to record
+its `complete` entry.
 
 `ListPinnedRevisions` returns a sorted, validated snapshot under the shared
 storage lease. Remote allowlist reloads use it to ensure every live reader's

@@ -15,6 +15,7 @@ uses
   {$ENDIF}
   Classes,
   SysUtils,
+  argo.store,
   muse.baseline,
   muse.cases,
   muse.clouds,
@@ -307,8 +308,10 @@ begin
     begin
       Check((LLink.TargetCloud > 0) or (LLink.TargetIsland > 0),
         'Cloud link lacked both TargetCloud and TargetIsland');
-      if (LLink.TargetIsland > 0) and (LLink.TargetSpan <> '') then
+      if LLink.TargetSpan <> '' then
       begin
+        Check(LLink.TargetIsland > 0,
+          'Cloud link with nonempty TargetSpan lacked TargetIsland');
         Check(IslandOwnsSpan(AModel.Islands, LLink.TargetIsland,
           LLink.TargetSpan), 'Cloud link TargetIsland does not own TargetSpan');
       end;
@@ -918,10 +921,51 @@ var
   LMultiIslandRes: TLearningResult;
   LMultiStats: TCloudLearnStats;
   LFoundSoftTargetCloud: Boolean;
+  LCloudOnlyLink: TCloudLink;
   LDeadLink: TCloudLink;
   LBeforeRemapLinks: Integer;
+  LRemappedModel: TMuseModel;
+  LTempRoot: String;
+  LArgoErr: String;
+  LArgoOk: Boolean;
+  LStore: TArgoStore;
+  LGuid: TGuid;
   I: Integer;
   J: Integer;
+
+  procedure RemoveTree(const APath: String);
+  var
+    LRec: TSearchRec;
+    LChild: String;
+  begin
+    if not DirectoryExists(APath) then
+    begin
+      Exit;
+    end;
+    if FindFirst(IncludeTrailingPathDelimiter(APath) + '*', faAnyFile, LRec) = 0 then
+    begin
+      try
+        repeat
+          if (LRec.Name = '.') or (LRec.Name = '..') then
+          begin
+            Continue;
+          end;
+          LChild := IncludeTrailingPathDelimiter(APath) + LRec.Name;
+          if (LRec.Attr and faDirectory) <> 0 then
+          begin
+            RemoveTree(LChild);
+          end
+          else
+          begin
+            DeleteFile(LChild);
+          end;
+        until FindNext(LRec) <> 0;
+      finally
+        FindClose(LRec);
+      end;
+    end;
+    RemoveDir(APath);
+  end;
 
   function RelabelBytes(const AInput: RawByteString;
     const AMask: Byte): RawByteString;
@@ -1027,12 +1071,20 @@ begin
     'Multi-step corpus did not exercise a contextual TargetCloud > 0 link');
 
   { RemapCloudIslands updates Member.IslandId and Link.TargetIsland after
-    island IDs change, and prunes dead (TargetCloud=0, TargetIsland=0) links. }
+    island IDs change: (a) TargetCloud > 0 whose island was pruned clears
+    TargetIsland=0 and TargetSpan='' (valid cloud-only Argo v3 link), and
+    (b) TargetCloud = 0 whose island was pruned is dropped cleanly. }
   LShifted := Copy(LModelA.Islands);
   for I := 0 to High(LShifted) do
   begin
     Inc(LShifted[I].Id, 100);
   end;
+  LCloudOnlyLink := Default(TCloudLink);
+  LCloudOnlyLink.TargetCloud := LModelA.Clouds[High(LModelA.Clouds)].Id;
+  LCloudOnlyLink.TargetIsland := 999998;
+  LCloudOnlyLink.TargetSpan := 'pruned-cloud-span';
+  LCloudOnlyLink.Support := 2;
+  LCloudOnlyLink.Trials := 2;
   LDeadLink := Default(TCloudLink);
   LDeadLink.TargetCloud := 0;
   LDeadLink.TargetIsland := 999999;
@@ -1040,11 +1092,17 @@ begin
   LDeadLink.Support := 2;
   LDeadLink.Trials := 2;
   LBeforeRemapLinks := Length(LModelA.Clouds[0].Links);
-  SetLength(LModelA.Clouds[0].Links, LBeforeRemapLinks + 1);
-  LModelA.Clouds[0].Links[LBeforeRemapLinks] := LDeadLink;
+  SetLength(LModelA.Clouds[0].Links, LBeforeRemapLinks + 2);
+  LModelA.Clouds[0].Links[LBeforeRemapLinks] := LCloudOnlyLink;
+  LModelA.Clouds[0].Links[LBeforeRemapLinks + 1] := LDeadLink;
   RemapCloudIslands(LModelA.Clouds, LShifted);
-  Check(Length(LModelA.Clouds[0].Links) = LBeforeRemapLinks,
-    'RemapCloudIslands did not prune dead (TargetCloud=0, TargetIsland=0) link');
+  Check(Length(LModelA.Clouds[0].Links) = LBeforeRemapLinks + 1,
+    'RemapCloudIslands did not keep cloud-only link and prune dead link');
+  Check((LModelA.Clouds[0].Links[LBeforeRemapLinks].TargetCloud =
+    LCloudOnlyLink.TargetCloud) and
+    (LModelA.Clouds[0].Links[LBeforeRemapLinks].TargetIsland = 0) and
+    (LModelA.Clouds[0].Links[LBeforeRemapLinks].TargetSpan = ''),
+    'RemapCloudIslands did not clear TargetSpan when TargetIsland became 0');
   for I := 0 to High(LModelA.Clouds) do
   begin
     for J := 0 to High(LModelA.Clouds[I].Members) do
@@ -1066,6 +1124,50 @@ begin
           'RemapCloudIslands did not update Link.TargetIsland');
       end;
     end;
+  end;
+  { Verify remapped cloud-only (TargetCloud > 0, TargetIsland = 0,
+    TargetSpan = '') + pruned dead link pass Argo v3 WriteModel & FullValidation. }
+  LRemappedModel := BuildModelFromExamples(LExamples, 16, 32, 1,
+    LIslandResA, LStatsA);
+  LBeforeRemapLinks := Length(LRemappedModel.Clouds[0].Links);
+  LCloudOnlyLink.TargetCloud :=
+    LRemappedModel.Clouds[High(LRemappedModel.Clouds)].Id;
+  SetLength(LRemappedModel.Clouds[0].Links, LBeforeRemapLinks + 2);
+  LRemappedModel.Clouds[0].Links[LBeforeRemapLinks] := LCloudOnlyLink;
+  LRemappedModel.Clouds[0].Links[LBeforeRemapLinks + 1] := LDeadLink;
+  RemapCloudIslands(LRemappedModel.Clouds, LRemappedModel.Islands);
+  Check(Length(LRemappedModel.Clouds[0].Links) = LBeforeRemapLinks + 1,
+    'Argo remap did not keep cloud-only link and prune dead link');
+  Check((LRemappedModel.Clouds[0].Links[LBeforeRemapLinks].TargetCloud =
+    LCloudOnlyLink.TargetCloud) and
+    (LRemappedModel.Clouds[0].Links[LBeforeRemapLinks].TargetIsland = 0) and
+    (LRemappedModel.Clouds[0].Links[LBeforeRemapLinks].TargetSpan = ''),
+    'Argo remap did not clear TargetSpan for pruned island');
+  VerifyCloudOwnershipAndRecovery(LRemappedModel);
+  CreateGUID(LGuid);
+  LTempRoot := IncludeTrailingPathDelimiter(GetTempDir(False)) +
+    'muse-cloud-remap-' + StringReplace(GUIDToString(LGuid), '{', '',
+    [rfReplaceAll]);
+  LTempRoot := StringReplace(LTempRoot, '}', '', [rfReplaceAll]);
+  try
+    LArgoOk := TArgoWriter.WriteModel(LTempRoot, 'cloud-remap-test', 'r1',
+      LRemappedModel, LArgoErr);
+    Check(LArgoOk,
+      'TArgoWriter.WriteModel rejected remapped cloud-only model: ' + LArgoErr);
+    LStore := TArgoStore.Create(LTempRoot, 'r1', 32);
+    try
+      Check(LStore.OpenStatus = rsReady,
+        'TArgoStore failed to open remapped cloud-only model: ' +
+        LStore.LastError);
+      LArgoOk := LStore.FullValidation(LArgoErr) = rsReady;
+      Check(LArgoOk,
+        'TArgoStore.FullValidation failed on remapped cloud-only model: ' +
+        LArgoErr);
+    finally
+      LStore.Free;
+    end;
+  finally
+    RemoveTree(LTempRoot);
   end;
   WriteLn('C03 geometry, relabeling invariance & island remap: OK');
 end;
