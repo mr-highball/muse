@@ -13,7 +13,7 @@ param(
   [string[]] $Tests = @(
     'boundary', 'smoke', 'replay', 'benchmark', 'evidence', 'adaptive',
     'cloud', 'ranking', 'argo', 'routing', 'collapse', 'sessions', 'pipeline',
-    'lifecycle', 'remote'
+    'lifecycle', 'remote', 'nextbyte', 'propagation', 'learnedpaths'
   )
 )
 
@@ -61,7 +61,7 @@ try {
   New-Item -ItemType Directory -Force -Path $units, $bin | Out-Null
   $options = $target + @(
     '-Mdelphi', '-Sa', '-Cr', '-Co', '-Ci', '-gl',
-    '-Fusrc', '-Fusrc/internal', '-Futests/fixtures', '-Fuvendor/wfc/src',
+    '-Fusrc', '-Fusrc/internal', '-Futests/fixtures', '-Fuvendor/wfc/src', '-Futools',
     "-FU$units", "-FE$bin"
   )
   $suffix = if ($os -in 'win32', 'win64') { '.exe' } else { '' }
@@ -86,7 +86,7 @@ try {
         }
         & $executable verify "$run/replay.txt"
       }
-      { $_ -in 'argo', 'routing', 'collapse', 'benchmark' } {
+      { $_ -in 'argo', 'routing', 'collapse', 'benchmark', 'learnedpaths' } {
         & $executable "$run/$test"
       }
       'sessions' {
@@ -132,7 +132,7 @@ try {
     $tools += 'muse.atlas'
   }
   if ($CompileScaleProbes) {
-    $tools += 'muse.scale', 'muse.stage-scale', 'argo.scale'
+    $tools += 'muse.scale', 'muse.stage-scale', 'argo.scale', 'muse.predict'
   }
   foreach ($tool in $tools) {
     & $fpc.Source @options "tools/$tool.lpr"
