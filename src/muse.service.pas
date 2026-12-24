@@ -1296,6 +1296,7 @@ var
   LParentTurnId: String;
   LReader: TMuseReader;
   LRequestId: String;
+  LSignature: String;
   LStoreStatus: TServiceStoreStatus;
   LTurn: TServiceTurn;
 begin
@@ -1385,15 +1386,46 @@ begin
       AResponse.ErrorMessage := LError;
       Exit(MapStoreError(LStoreStatus));
     end;
-    if LHasParent and (LParentByRef.TurnId <> LParentTurn.TurnId) then
+    if LHasParent and (LParentByRef.SnapshotRef <> LParentTurn.SnapshotRef) then
     begin
       AResponse.ErrorMessage :=
         'Parent turn ID disagrees with parent graph reference';
       Exit(ssInvalidRequest);
     end;
-    LParentTurn := LParentByRef;
-    LParentTurnId := LParentTurn.TurnId;
-    LHasParent := True;
+    if not LHasParent then
+    begin
+      LParentTurn := LParentByRef;
+      LParentTurnId := LParentTurn.TurnId;
+      LHasParent := True;
+    end;
+  end;
+
+  if ARequest.UseOptions then
+  begin
+    LOptions := ARequest.Options;
+  end
+  else
+  begin
+    LOptions := DefaultGenerationOptions;
+  end;
+  LSignature := '';
+  if LRequestId <> '' then
+  begin
+    LSignature := GenerationRequestSignature(ARequest.BranchId, ARequest.ParentTurnId,
+      ARequest.ParentGraphRef, ARequest.ModelId, ARequest.RevisionId, ARequest.PromptBytes,
+      ARequest.RebindOnly, LOptions);
+    LStoreStatus := FStore.FindTurnByRequestIdOwned(LCaller.Id, LRequestId,
+      LSignature, LExisting, LError);
+    if LStoreStatus = sssOk then
+    begin
+      PopulateResponseFromTurn(LExisting, True, AResponse);
+      Exit(ssOk);
+    end;
+    if LStoreStatus <> sssNotFound then
+    begin
+      AResponse.ErrorMessage := LError;
+      Exit(MapStoreError(LStoreStatus));
+    end;
   end;
 
   if (not LHasParent) and (ARequest.BranchId <> '') and
@@ -1414,31 +1446,6 @@ begin
   begin
     AResponse.ErrorMessage := 'Rebind requires an existing parent turn';
     Exit(ssInvalidRequest);
-  end;
-
-  { Check idempotent request replay before running generation. }
-  if LRequestId <> '' then
-  begin
-    LStoreStatus := FStore.FindTurnByRequestIdOwned(LCaller.Id,
-      ARequest.BranchId, LParentTurnId, LRequestId, LExisting, LError);
-    if LStoreStatus = sssOk then
-    begin
-      if (LExisting.ModelId <> ARequest.ModelId) or
-          (LExisting.RevisionId <> ARequest.RevisionId) or
-          (LExisting.PromptBytes <> ARequest.PromptBytes) then
-      begin
-        AResponse.ErrorMessage :=
-          'Request ID was already used with different parameters';
-        Exit(ssConflict);
-      end;
-      PopulateResponseFromTurn(LExisting, True, AResponse);
-      Exit(ssOk);
-    end
-    else if LStoreStatus <> sssNotFound then
-    begin
-      AResponse.ErrorMessage := LError;
-      Exit(MapStoreError(LStoreStatus));
-    end;
   end;
 
   LStoreStatus := FStore.FindModel(ARequest.ModelId, LModel, LError);
@@ -1469,14 +1476,6 @@ begin
     Exit;
   end;
   try
-    if ARequest.UseOptions then
-    begin
-      LOptions := ARequest.Options;
-    end
-    else
-    begin
-      LOptions := DefaultGenerationOptions;
-    end;
     if LHasParent then
     begin
       if ARequest.RebindOnly then
@@ -1548,6 +1547,7 @@ begin
   LTurn.BranchId := ARequest.BranchId;
   LTurn.ParentTurnId := LParentTurnId;
   LTurn.RequestId := LRequestId;
+  LTurn.RequestSignature := LSignature;
   LTurn.ModelId := ARequest.ModelId;
   LTurn.RevisionId := ARequest.RevisionId;
   LTurn.PromptBytes := ARequest.PromptBytes;

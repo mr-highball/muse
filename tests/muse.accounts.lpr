@@ -26,7 +26,8 @@ uses
   muse.service,
   muse.service.crypto,
   muse.service.http,
-  muse.service.store;
+  muse.service.store,
+  muse.training;
 
 const
   CExpectedBytes267Sha256 =
@@ -565,6 +566,11 @@ begin
   Check(TArgoWriter.WriteModel(AArgoRoot, 'v2-alpha', 'rev2', LIslands,
     LError), 'WriteModel v2-alpha/rev2 failed: ' + LError);
 
+  { Share the native one-round stopping fixture with the service check. }
+  LIslands := Train(['AZ', 'AX1', 'AX1', 'AX1', 'AY2', 'AY2', 'AY2', 'AY2', 'AY2'], 1, 4);
+  Check(TArgoWriter.WriteModel(AArgoRoot, 'v2-alpha', 'round-limit', LIslands,
+    LError), 'Could not stage round-limit revision');
+
   WriteDefaultRevisionMarker(AManagerRoot, 'rev1');
   LReader := TArgoStore.Create(AArgoRoot, 'rev1', 16);
   try
@@ -782,6 +788,84 @@ begin
     Result.Free;
     raise;
   end;
+end;
+
+procedure CheckDamagedPack(const AClient: TMuseServiceHttpClient;
+  const AToken, AArgoRoot: String; const AParent: TServiceGenerateResponse);
+var
+  LBody: String;
+  LBranch: TServiceBranchInfo;
+  LCode: Integer;
+  LError: String;
+  LFile: TFileStream;
+  LOriginal: TBytes;
+  LPath: String;
+  LReference: TArgoArtifactReference;
+  LReferences: TArgoArtifactReferences;
+  LRequest: TServiceGenerateRequest;
+  LResponse: TServiceGenerateResponse;
+  LTurns: TServiceTurnInfos;
+begin
+  Check(TArgoWriter.ListRevisionObjects(AArgoRoot, 'rev1', LReferences,
+    LError) = rsReady, 'Could not list the test revision');
+  LPath := '';
+  for LReference in LReferences do
+  begin
+    if LReference.Kind = aokIsland then
+    begin
+      LPath := IncludeTrailingPathDelimiter(AArgoRoot) + 'objects' + PathDelim +
+        LReference.ObjectID + '.argo';
+      Break;
+    end;
+  end;
+  Check(LPath <> '', 'Missing island pack for the test revision');
+  LOriginal := LoadFileBytes(LPath);
+  Check(Length(LOriginal) > 0, 'Empty test pack');
+  LRequest := Default(TServiceGenerateRequest);
+  LRequest.BranchId := AParent.BranchId;
+  LRequest.ParentTurnId := AParent.TurnId;
+  LRequest.RequestId := 'damaged_retry';
+  LRequest.ModelId := 'v2-alpha';
+  LRequest.RevisionId := 'rev1';
+  LRequest.PromptBytes := 'dawn';
+  LRequest.DeclaredByteLength := 4;
+
+  { Only the disposable fixture pack changes. Restore before retrying. }
+  LFile := TFileStream.Create(LPath, fmOpenReadWrite or fmShareDenyWrite);
+  try
+    LFile.WriteByte(LOriginal[0] xor $80);
+    Check(AClient.RawJsonRequest('POST', '/v1/generate', AToken,
+      '{"branch_id":"' + AParent.BranchId + '","parent_turn_id":"' +
+      AParent.TurnId + '","request_id":"damaged_retry","model_id":"v2-alpha",' +
+      '"revision_id":"rev1","byte_length":4,"payload_base64":"ZGF3bg=="}',
+      LCode, LBody, LError) and (LCode = 500) and (Pos('"damaged"', LBody) > 0),
+      'Damaged pack did not return HTTP 500 with a damaged status');
+    Check(AClient.GenerateTurn(AToken, LRequest, LResponse) = ssDamaged,
+      'Client did not distinguish a damaged read from an outage');
+    Check((not LResponse.Committed) and (not LResponse.HasCandidate) and
+      (LResponse.TurnId = '') and (LResponse.ReplyBytes = '') and
+      (LResponse.Diagnostic.Status = csDamaged) and
+      (LResponse.Diagnostic.Generation.ReadStatus = rsDamaged) and
+      (LResponse.ParentGraphRef = AParent.GraphRef),
+      'Damaged read did not retain the original parent and diagnostics');
+  finally
+    try
+      LFile.Position := 0;
+      LFile.WriteBuffer(LOriginal[0], 1);
+    finally
+      LFile.Free;
+    end;
+  end;
+  Check(SameByteArrays(LOriginal, LoadFileBytes(LPath)), 'Pack restoration failed');
+  Check((AClient.GetBranch(AToken, AParent.BranchId, LBranch, LError) = ssOk) and
+    (LBranch.TipTurnId = AParent.TurnId), 'Damaged read changed the branch tip');
+  Check((AClient.ListBranchTurns(AToken, AParent.BranchId, LTurns, LError) = ssOk) and
+    (Length(LTurns) = 1), 'Damaged read appended a turn');
+  Check((AClient.GenerateTurn(AToken, LRequest, LResponse) = ssOk) and
+    LResponse.Committed and (not LResponse.IdempotentReplay) and
+    (LResponse.ParentGraphRef = AParent.GraphRef) and (LResponse.ReplyBytes = 'X'),
+    'Retry on restored revision failed');
+  WriteLn('damaged-pack-http500-retry=PASS');
 end;
 
 procedure RunSuite(const ARoot, ADaemonPath: String);
@@ -1154,6 +1238,29 @@ begin
         (LGenResp.Reason = grComplete) and (LGenResp.ReplyByteLength = 0) and
         (LGenResp.ReplyBytes = '') and (Length(LGenResp.Graph.Nodes) = 1),
         'Completed empty output metadata mismatch');
+
+      LGenReq := Default(TServiceGenerateRequest);
+      LGenReq.ModelId := 'v2-alpha';
+      LGenReq.RevisionId := 'round-limit';
+      LGenReq.PromptBytes := 'A';
+      LGenReq.DeclaredByteLength := 1;
+      LGenReq.UseOptions := True;
+      LGenReq.Options := DefaultGenerationOptions;
+      LGenReq.Options.MaxRounds := 1;
+      FreeAndNil(LNativeStore);
+      LNativeStore := TArgoStore.Create(LArgoV2, 'round-limit', 64);
+      LNativeGraph := Generate(LNativeStore, 'A', nil, LGenReq.Options);
+      Check((LNativeGraph.Reason = grComplete) and (LNativeGraph.Output = 'Z') and
+        LNativeGraph.Diagnostics.SearchLimited and
+        (LNativeGraph.Diagnostics.Budget = gbRounds),
+        'Expected a complete answer with a truncated alternative');
+      Check((LClient.GenerateTurn(LAliceToken, LGenReq, LGenResp) = ssOk) and
+        LGenResp.Committed and LGenResp.HasCandidate and
+        (LGenResp.Reason = grComplete) and (LGenResp.ReplyBytes = 'Z') and
+        LGenResp.Diagnostic.Generation.SearchLimited,
+        'Service lost the completed answer or its independent search limit');
+      CheckReplyGraphExactParity(LNativeGraph, LGenResp.Graph, 'limited-complete');
+      WriteLn('complete-limited-http=PASS');
     finally
       LNativeStore.Free;
     end;
@@ -1186,7 +1293,7 @@ begin
 
     { Explicit cross-revision RebindOnly works without adding a prompt. }
     LGenReq := Default(TServiceGenerateRequest);
-    LGenReq.BranchId := LAliceBranch.BranchId;
+    LGenReq.RequestId := 'fork_rebind';
     LGenReq.ParentTurnId := LTurn1.TurnId;
     LGenReq.ModelId := 'v2-alpha';
     LGenReq.RevisionId := 'rev2';
@@ -1199,6 +1306,10 @@ begin
       LGenResp.Diagnostic.NeutralRebind and (LGenResp.RevisionId = 'rev2') and
       (LGenResp.ReplyBytes = 'Z'),
       'Cross-revision neutral rebind lost authored bytes or flags');
+    Check(LGenResp.BranchId <> LAliceBranch.BranchId, 'Rebind replaced source branch');
+    LGenReq.RebindOnly := False;
+    Check(LClient.GenerateTurn(LAliceToken, LGenReq, LResp) = ssConflict,
+      'Empty prompt replayed a rebind operation');
 
     { Real Argo v3 cloud generation parity + MaxActiveStates=1 exhaustion. }
     LNativeStore := TArgoStore.Create(LArgoV3, 'rev1', 64);
@@ -1250,6 +1361,15 @@ begin
       LNativeStore.Free;
     end;
     WriteLn('parity-bytes267-v2-v3-exhaustion=PASS');
+
+    LGenReq := Default(TServiceGenerateRequest);
+    LGenReq.ModelId := 'v2-alpha';
+    LGenReq.RevisionId := 'rev1';
+    LGenReq.PromptBytes := 'base';
+    LGenReq.DeclaredByteLength := 4;
+    Check(LClient.GenerateTurn(LAliceToken, LGenReq, LResp) = ssOk,
+      'Could not start the damaged pack test');
+    CheckDamagedPack(LClient, LAliceToken, LArgoV2, LResp);
 
     { 4. Atomic single-transaction commit + FailNextTurnCommit + idempotent
          RequestId retry + service restart persistence. }
@@ -1317,6 +1437,33 @@ begin
       'Idempotent replay after restart lost turn identity');
     WriteLn('atomic-commit-fail-retry-restart=PASS');
 
+    LGenReq := Default(TServiceGenerateRequest);
+    LGenReq.BranchId := LAliceBranch2.BranchId;
+    LGenReq.RequestId := 'req_atomic_parent';
+    LGenReq.ModelId := 'v2-alpha';
+    LGenReq.RevisionId := 'rev1';
+    LGenReq.PromptBytes := 'base';
+    LGenReq.DeclaredByteLength := 4;
+    Check((LClient.GenerateTurn(LAliceToken, LGenReq, LResp) = ssOk) and
+      LResp.IdempotentReplay and (LResp.TurnId = LTurnAtomic1.TurnId),
+      'Retry with implicit parent duplicated a turn after tip advance');
+    LGenReq.UseOptions := True;
+    LGenReq.Options := DefaultGenerationOptions;
+    Inc(LGenReq.Options.MaxBytes);
+    Check(LClient.GenerateTurn(LAliceToken, LGenReq, LResp) = ssConflict,
+      'Changed budget with a reused request ID was accepted');
+    LGenReq.Options := DefaultGenerationOptions;
+    Check((LClient.GenerateTurn(LAliceToken, LGenReq, LResp) = ssOk) and
+      LResp.IdempotentReplay, 'Explicit defaults changed effective request identity');
+    LGenReq.RequestId := 'req_atomic_stale';
+    LGenReq.ParentTurnId := LTurnAtomic1.TurnId;
+    Check(LClient.GenerateTurn(LAliceToken, LGenReq, LResp) = ssConflict,
+      'Stale writer replaced a newer branch tip');
+    Check((LClient.GetBranch(LAliceToken, LAliceBranch2.BranchId, LBranch,
+      LError) = ssOk) and (LBranch.TipTurnId = LTurnAtomic2.TurnId),
+      'Replay or stale write changed the current tip');
+    WriteLn('implicit-replay-settings-stale-writer=PASS');
+
     { 5. Unchanged v3 (513 B) & v4 (565 B) import/export + v5 child linked
          to v3 parent across restart. }
     Check(LClient.ImportCheckpoint(LAliceToken, 'crossing', '',
@@ -1374,6 +1521,21 @@ begin
       (LDecoded.Version = 5) and
       (LDecoded.ParentReference = CExpectedGenuineV3Ref),
       'Exported v5 child failed public decode or lost v3 parent ref');
+
+    Check(LClient.ImportCheckpoint(LAliceToken, 'crossing', LV4Turn.BranchId,
+      LExportBytes, LTurn, LError) = ssConflict,
+      'Imported a v3 descendant under a different v4 parent');
+    Check((LClient.GetBranch(LAliceToken, LV4Turn.BranchId, LBranch,
+      LError) = ssOk) and (LBranch.TipTurnId = LV4Turn.TurnId),
+      'Lineage conflict changed the v4 branch tip');
+    Check(LClient.ImportCheckpoint(LAliceToken, 'crossing', '',
+      GenuineV3Bytes, LTurn, LError) = ssOk, 'Could not create detached v3 root');
+    LBranch.BranchId := LTurn.BranchId;
+    Check((LClient.ImportCheckpoint(LAliceToken, 'crossing', LBranch.BranchId,
+      LExportBytes, LTurn, LError) = ssOk) and
+      (LTurn.ParentSnapshotRef = CExpectedGenuineV3Ref),
+      'Failed to import a child with a matching v3 parent');
+    WriteLn('checkpoint-parent-match=PASS');
 
     RestartInProcessServer;
     Check(LClient.ExportCheckpoint(LAliceToken, LV3Turn.TurnId, LExportBytes,

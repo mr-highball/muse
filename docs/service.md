@@ -2,9 +2,9 @@
 
 The M13 service wraps `muse.model`, `muse.clouds`, `muse.generation` and
 `muse.context` over pinned Argo v2 and v3 readers behind built-in accounts,
-owner-scoped conversations, an ACID durable store and an explicit loopback
-HTTP wire contract. The browser UI (M14–M16 Nyx) consumes this contract
-without ever touching Argo storage directly.
+owner-scoped conversations, an atomic single-file store and an explicit
+loopback HTTP wire contract. The planned Nyx browser UI will consume the
+service API. Only the native process needs access to Argo storage.
 
 ## Architecture and dependency boundary
 
@@ -128,15 +128,26 @@ nonnegative integer `byte_length` (or `reply_byte_length`).
 Generation outcomes follow the
 [context outcome contract](context.md#outcome-and-persistence-contract):
 
-- **Atomic commit & idempotent retry.** On `csReady`, the immutable turn,
+- **Atomic commit and idempotent retry.** On `csReady`, the immutable turn,
   authored prompt/reply bytes, full `TReplyGraph` (including cloud bindings and
   diagnostics), generation options, snapshot checkpoint and branch tip update
   commit together in one locked store transaction. If commit fails midway, the
   prior parent and branch tip remain untouched and resumable; retrying with the
   same `request_id` commits once (`idempotent_replay: false`), and subsequent
   replays return the exact committed turn (`idempotent_replay: true`) with zero
-  duplication. Reusing `request_id` with different parameters returns
-  `409 Conflict`.
+  duplication. A nonempty `request_id` is unique per owner. Use a fresh
+  ID for each new action. Replay the original branch and parent selectors
+  exactly, including any omissions. The request identity includes the model,
+  pinned revision, prompt bytes, rebind operation and effective generation
+  options. Explicit defaults and omitted defaults agree. A changed request
+  returns `409 Conflict`. Lookup happens before inferring a mutable tip and
+  again under the commit lease. An empty request ID disables replay.
+- **Branch concurrency.** On a populated branch, only the current tip can
+  receive a new child. Pass its turn ID to detect intervening writes.
+  Refresh on conflict. To fork from an earlier turn, omit `branch_id` and
+  send the owned parent turn ID. An import into a populated branch must
+  reference its tip's snapshot. Import into a new branch to preserve a
+  detached checkpoint with an external parent.
 - **Completed empty output vs hard state exhaustion.** A completed empty answer
   returns `200 OK` with `status: "ok"`, `committed: true`, `has_candidate: true`,
   `reason: "complete"`, `reply_byte_length: 0`, `reply_base64: ""`. Hard WFC
@@ -145,6 +156,13 @@ Generation outcomes follow the
   `reason: "budget"`, `diagnostic.generation.budget: "extent"`,
   `diagnostic.generation.search_limited: true`, `graph.cloud_limited: true` and
   zero graph nodes.
+- **Complete with a limited search.** A complete committed candidate
+  can also report `search_limited: true`. Display its bytes as a finished
+  reply and keep the limitation visible separately.
+- **Damaged read.** A corrupt pack returns HTTP 500 with `status: "damaged"`.
+  Keep the old tip and show no new reply. The original request can commit
+  after repair of the pinned revision. An unavailable reader is a separate
+  outcome.
 - **Mid-turn unavailable storage.** When a later read returns `rsUnavailable`
   after a valid partial candidate was formed, the service commits the exact
   best-effort bytes with `reason: "unavailable"`,
@@ -160,6 +178,24 @@ Generation outcomes follow the
   `removed_pending_audit`, `recovered`, `reconciled`, `already_recovered`). A
   completion-audit flush failure after pin deletion returns HTTP `500` with
   `outcome: "removed_pending_audit"` until retried and reconciled.
+
+### Service state compatibility
+
+The file keeps its `MUSESVC1` magic. Format 2 adds a signature of the
+original generation request per turn. The reader accepts format 1 and
+upgrades on the next successful write. A format 1 turn keeps its prior
+snapshot bytes and can be read and exported. Its original selectors and
+operation cannot be reconstructed reliably. Reuse of that request ID
+returns a conflict. Read the saved turn before starting another action.
+Older daemons cannot open upgraded state. Back up the stopped service's
+state before upgrading if rollback is needed. The HTTP protocol stays at 1.
+
+Each transaction currently reads and rewrites a complete state file.
+The writer rejects a replacement over 128 MiB including its checksum or
+more than 1,048,576 entries in a top-level collection. These bounds keep
+the file readable by the same implementation. The file contains the full
+checkpoint for each turn. Test long histories and abrupt interruption
+before relying on the store for a larger installation.
 
 ## Synthetic example exchanges
 

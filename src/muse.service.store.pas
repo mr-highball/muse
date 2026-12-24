@@ -19,7 +19,7 @@ uses
   muse.model;
 
 const
-  ServiceStoreFormatVersion = 1;
+  ServiceStoreFormatVersion = 2;
 
 type
   TServiceRole = (srUser, srAdmin);
@@ -71,6 +71,7 @@ type
     BranchId: String;
     ParentTurnId: String;
     RequestId: String;
+    RequestSignature: String;
     ModelId: String;
     RevisionId: String;
     PromptBytes: RawByteString;
@@ -163,7 +164,7 @@ type
       const ASnapshotRef: String; out ATurn: TServiceTurn;
       out AError: String): TServiceStoreStatus;
     function FindTurnByRequestIdOwned(const AOwnerUserId: QWord;
-      const ABranchId, AParentTurnId, ARequestId: String;
+      const ARequestId, ASignature: String;
       out ATurn: TServiceTurn; out AError: String): TServiceStoreStatus;
     function ListBranchTurnsOwned(const AOwnerUserId: QWord;
       const ABranchId: String; out ATurns: TServiceTurns;
@@ -178,6 +179,9 @@ type
   end;
 
 function CopyServiceTurn(const ASource: TServiceTurn): TServiceTurn;
+function GenerationRequestSignature(const ABranchId, AParentTurnId, AParentGraphRef,
+  AModelId, ARevisionId: String; const APrompt: RawByteString;
+  const ARebindOnly: Boolean; const AOptions: TGenerationOptions): String;
 
 implementation
 
@@ -521,6 +525,34 @@ begin
   PutU32(AStream, AOpt.CloudMask.ToCloudId);
 end;
 
+function GenerationRequestSignature(const ABranchId, AParentTurnId, AParentGraphRef,
+  AModelId, ARevisionId: String; const APrompt: RawByteString;
+  const ARebindOnly: Boolean; const AOptions: TGenerationOptions): String;
+var
+  LBytes: TBytes;
+  LStream: TMemoryStream;
+begin
+  { Preserve omitted selectors. The current branch tip can change before
+    a retry and is deliberately absent from this caller-supplied identity. }
+  LStream := TMemoryStream.Create;
+  try
+    PutStr(LStream, ABranchId);
+    PutStr(LStream, AParentTurnId);
+    PutStr(LStream, AParentGraphRef);
+    PutStr(LStream, AModelId);
+    PutStr(LStream, ARevisionId);
+    PutRaw(LStream, APrompt);
+    PutBool(LStream, ARebindOnly);
+    PutOptions(LStream, AOptions);
+    SetLength(LBytes, LStream.Size);
+    LStream.Position := 0;
+    LStream.ReadBuffer(LBytes[0], Length(LBytes));
+    Result := ArgoSha256(LBytes);
+  finally
+    LStream.Free;
+  end;
+end;
+
 function GetOptions(const AStream: TStream): TGenerationOptions;
 begin
   Result := Default(TGenerationOptions);
@@ -717,6 +749,7 @@ var
   LBytes: TBytes;
   LExpectedDigest: String;
   LFile: TFileStream;
+  LFormatVersion: Cardinal;
   LIndex: Integer;
   LMagic: RawByteString;
   LPayload: TBytes;
@@ -785,7 +818,8 @@ begin
         AError := 'Unexpected service state magic';
         Exit(sssDamaged);
       end;
-      if GetU32(LStream) <> ServiceStoreFormatVersion then
+      LFormatVersion := GetU32(LStream);
+      if (LFormatVersion <> 1) and (LFormatVersion <> ServiceStoreFormatVersion) then
       begin
         AError := 'Unsupported service state format version';
         Exit(sssDamaged);
@@ -854,6 +888,10 @@ begin
         AState.Turns[LIndex].BranchId := GetStr(LStream);
         AState.Turns[LIndex].ParentTurnId := GetStr(LStream);
         AState.Turns[LIndex].RequestId := GetStr(LStream);
+        if LFormatVersion >= 2 then
+        begin
+          AState.Turns[LIndex].RequestSignature := GetStr(LStream);
+        end;
         AState.Turns[LIndex].ModelId := GetStr(LStream);
         AState.Turns[LIndex].RevisionId := GetStr(LStream);
         AState.Turns[LIndex].PromptBytes := GetRaw(LStream);
@@ -910,6 +948,15 @@ begin
   try
     try
       LStream.WriteBuffer(CStoreMagic[1], 8);
+      if (Length(AState.Accounts) > CMaxCollectionItems) or
+        (Length(AState.Sessions) > CMaxCollectionItems) or
+        (Length(AState.Models) > CMaxCollectionItems) or
+        (Length(AState.Branches) > CMaxCollectionItems) or
+        (Length(AState.Turns) > CMaxCollectionItems) then
+      begin
+        AError := 'Service state collection limit reached';
+        Exit(sssUnavailable);
+      end;
       PutU32(LStream, ServiceStoreFormatVersion);
       PutU64(LStream, AState.NextAccountId);
       PutU64(LStream, AState.NextBranchSeq);
@@ -965,6 +1012,7 @@ begin
         PutStr(LStream, AState.Turns[LIndex].BranchId);
         PutStr(LStream, AState.Turns[LIndex].ParentTurnId);
         PutStr(LStream, AState.Turns[LIndex].RequestId);
+        PutStr(LStream, AState.Turns[LIndex].RequestSignature);
         PutStr(LStream, AState.Turns[LIndex].ModelId);
         PutStr(LStream, AState.Turns[LIndex].RevisionId);
         PutRaw(LStream, AState.Turns[LIndex].PromptBytes);
@@ -981,6 +1029,11 @@ begin
         PutI64(LStream, AState.Turns[LIndex].CreatedUtc);
       end;
 
+      if LStream.Size > CMaxStateBytes - CSha256HexBytes then
+      begin
+        AError := 'Service state size limit reached';
+        Exit(sssUnavailable);
+      end;
       SetLength(LPayload, LStream.Size);
       if LStream.Size > 0 then
       begin
@@ -1790,8 +1843,27 @@ begin
   end;
 end;
 
+function CheckReplay(const AExisting: TServiceTurn; const ASignature: String;
+  out AError: String): TServiceStoreStatus;
+begin
+  { Version 1 omitted the operation and original branch selectors. Replaying
+    such a key cannot distinguish an empty prompt from a graph rebind. }
+  if AExisting.RequestSignature = '' then
+  begin
+    AError := 'Legacy request ID already committed. Read the saved turn';
+    Exit(sssConflict);
+  end;
+  if AExisting.RequestSignature <> ASignature then
+  begin
+    AError := 'Request ID was already used with different parameters';
+    Exit(sssConflict);
+  end;
+  AError := '';
+  Result := sssOk;
+end;
+
 function TMuseServiceStore.FindTurnByRequestIdOwned(const AOwnerUserId: QWord;
-  const ABranchId, AParentTurnId, ARequestId: String;
+  const ARequestId, ASignature: String;
   out ATurn: TServiceTurn; out AError: String): TServiceStoreStatus;
 var
   LIndex: Integer;
@@ -1818,12 +1890,14 @@ begin
     for LIndex := High(LState.Turns) downto 0 do
     begin
       if (LState.Turns[LIndex].OwnerUserId = AOwnerUserId) and
-          (LState.Turns[LIndex].RequestId = ARequestId) and
-          ((ABranchId = '') or (LState.Turns[LIndex].BranchId = ABranchId)) and
-          (LState.Turns[LIndex].ParentTurnId = AParentTurnId) then
+          (LState.Turns[LIndex].RequestId = ARequestId) then
       begin
-        ATurn := CopyServiceTurn(LState.Turns[LIndex]);
-        Exit(sssOk);
+        Result := CheckReplay(LState.Turns[LIndex], ASignature, AError);
+        if Result = sssOk then
+        begin
+          ATurn := CopyServiceTurn(LState.Turns[LIndex]);
+        end;
+        Exit;
       end;
     end;
     Result := sssNotFound;
@@ -1950,6 +2024,11 @@ begin
         if (LState.Turns[LIndex].TurnId = ATurn.ParentTurnId) and
             (LState.Turns[LIndex].OwnerUserId = ATurn.OwnerUserId) then
         begin
+          if LState.Turns[LIndex].SnapshotRef <> ATurn.ParentSnapshotRef then
+          begin
+            AError := 'Checkpoint lineage does not match the selected parent';
+            Exit(sssConflict);
+          end;
           LParentFound := True;
           Break;
         end;
@@ -1966,17 +2045,12 @@ begin
       for LIndex := High(LState.Turns) downto 0 do
       begin
         if (LState.Turns[LIndex].OwnerUserId = ATurn.OwnerUserId) and
-            (LState.Turns[LIndex].RequestId = ATurn.RequestId) and
-            ((ATurn.BranchId = '') or
-            (LState.Turns[LIndex].BranchId = ATurn.BranchId)) and
-            (LState.Turns[LIndex].ParentTurnId = ATurn.ParentTurnId) then
+            (LState.Turns[LIndex].RequestId = ATurn.RequestId) then
         begin
-          if (LState.Turns[LIndex].ModelId <> ATurn.ModelId) or
-              (LState.Turns[LIndex].RevisionId <> ATurn.RevisionId) or
-              (LState.Turns[LIndex].PromptBytes <> ATurn.PromptBytes) then
+          Result := CheckReplay(LState.Turns[LIndex], ATurn.RequestSignature, AError);
+          if Result <> sssOk then
           begin
-            AError := 'Request ID was already used with different parameters';
-            Exit(sssConflict);
+            Exit;
           end;
           AAlreadyCommitted := True;
           AExistingTurn := CopyServiceTurn(LState.Turns[LIndex]);
@@ -1994,6 +2068,14 @@ begin
       end;
     end;
 
+    { Replay wins over an intervening tip change. A new child can only
+      extend the observed tip or start a separate branch. }
+    if (LBranchIndex >= 0) and (LState.Branches[LBranchIndex].TipTurnId <> '') and
+      (LState.Branches[LBranchIndex].TipTurnId <> ATurn.ParentTurnId) then
+    begin
+      AError := 'Branch tip changed. Refresh the branch or create a new branch';
+      Exit(sssConflict);
+    end;
     if LBranchIndex < 0 then
     begin
       LBranchIndex := Length(LState.Branches);

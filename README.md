@@ -31,7 +31,7 @@ process has no training input.
 | M10 | [Explicit snapshots and sessions](docs/context.md) | `sessions,pipeline` |
 | M11 | [Incremental learning, publication and retention](docs/revisions.md) | `lifecycle` |
 | M12 | [Authenticated peer transport](docs/remote.md) | `remote` |
-| M13 | [Native loopback service, built-in accounts and ACID branch store](docs/service.md) | `accounts` |
+| M13 | [Native loopback service, built-in accounts and atomic branch updates](docs/service.md) | `accounts` |
 
 The learner streams independent byte sources with bounded evidence tables.
 Explicit learning (`muse.learn.v6.1` plus `muse.clouds.v2`) can consolidate or
