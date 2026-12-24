@@ -28,6 +28,7 @@ const
   DefaultMaxEditScratchBytes = Int64(16) * 1024 * 1024;
   DefaultMinEditSupport = 2;
   DefaultEditCachePages = 64;
+  MaximumDistinctEditRecords = 65536;
 
 type
   TGraphEditStatus = (
@@ -59,6 +60,8 @@ type
     TemplateCount: Integer;
     RuleCount: Integer;
     KnownPromptCount: Integer;
+    RecordLimitReached: Boolean;
+    ScratchLimitReached: Boolean;
     PrunedAnchors: Int64;
     PrunedRules: Int64;
     PrunedPrompts: Int64;
@@ -343,6 +346,7 @@ type
     Next: array of Integer;
     Count: Integer;
     Capacity: Integer;
+    Overflow: Boolean;
     procedure Init(const AMaxEntries: Integer);
     function InsertIfNew(const ADigest: TDigest128): Boolean;
   end;
@@ -446,7 +450,6 @@ type
   TFamilyBuilder = record
     Signature: RawByteString;
     RecordCount: Integer;
-    SampleRecord: RawByteString;
     SubCounts: TSubCountMap;
     Literals: TMuseSpans;
     GapStats: array of TFamilyGapStat;
@@ -777,6 +780,7 @@ end;
 procedure TDigestSet.Init(const AMaxEntries: Integer);
 begin
   Count := 0;
+  Overflow := False;
   Capacity := Max(16, AMaxEntries);
   SetLength(Heads, NextPow2(Min(65536, Capacity * 2)));
   FillChar(Heads[0], Length(Heads) * SizeOf(Integer), 0);
@@ -807,6 +811,7 @@ begin
   end;
   if Count >= Capacity then
   begin
+    Overflow := True;
     Exit(False);
   end;
   if Count = Length(Lo) then
@@ -2137,9 +2142,11 @@ begin
   Result := 0;
 end;
 
-function LearnGraphEditIndex(const AModelId, ARevision, AManifestDigest: String;
-  const ARecords: TMuseSpans; const AIslands: TMuseIslands;
-  const AOptions: TGraphEditOptions; out AIndex: TGraphEditIndex): Boolean;
+function LearnGraphEditIndexCore(const AModelId, ARevision,
+  AManifestDigest: String; const ARecords: TMuseSpans;
+  const ASources: array of TLearningSource; const AUseSources: Boolean;
+  const AIslands: TMuseIslands; const AOptions: TGraphEditOptions;
+  out AIndex: TGraphEditIndex): Boolean;
 const
   CMaxSkeletonSample = 64;
 var
@@ -2214,6 +2221,62 @@ var
   LPairClean: array of Integer;
   LPairIdx: Integer;
   LSetCleanIdx: Integer;
+  LRecordCount: Integer;
+  LSampleBytes: Int64;
+
+  function ReadRecord(const AIndex: Integer;
+    out ARecord: RawByteString): Boolean;
+  var
+    LSavedPos: Int64;
+    LBuffer: TBytes;
+    LChunk: array[0..4095] of Byte;
+    LRead: Integer;
+    LTotal: Integer;
+  begin
+    ARecord := '';
+    if not AUseSources then
+    begin
+      if (AIndex < 0) or (AIndex > High(ARecords)) then
+      begin
+        Exit(False);
+      end;
+      ARecord := ARecords[AIndex];
+      Exit(True);
+    end;
+    if (AIndex < 0) or (AIndex > High(ASources)) or
+      (not ASources[AIndex].Selected) or (ASources[AIndex].Stream = nil) then
+    begin
+      Exit(False);
+    end;
+    LSavedPos := ASources[AIndex].Stream.Position;
+    LBuffer := nil;
+    LTotal := 0;
+    try
+      repeat
+        LRead := ASources[AIndex].Stream.Read(LChunk[0],
+          Min(Int64(SizeOf(LChunk)), Int64(LOpts.MaxRecordBytes) - LTotal + 1));
+        if LRead <= 0 then
+        begin
+          Break;
+        end;
+        if LRead > LOpts.MaxRecordBytes - LTotal then
+        begin
+          Exit(False);
+        end;
+        SetLength(LBuffer, LTotal + LRead);
+        Move(LChunk[0], LBuffer[LTotal], LRead);
+        Inc(LTotal, LRead);
+      until False;
+    finally
+      ASources[AIndex].Stream.Position := LSavedPos;
+    end;
+    if (LTotal <= 0) or (LTotal > LOpts.MaxRecordBytes) then
+    begin
+      Exit(False);
+    end;
+    SetString(ARecord, PAnsiChar(@LBuffer[0]), LTotal);
+    Result := True;
+  end;
 
   procedure AddRoute(var AAnchor: TGraphEditAnchor; const ACode: Word);
   var
@@ -2244,8 +2307,16 @@ begin
   AIndex.Revision := ARevision;
   AIndex.ManifestDigest := AManifestDigest;
   AIndex.Options := LOpts;
+  if AUseSources then
+  begin
+    LRecordCount := Length(ASources);
+  end
+  else
+  begin
+    LRecordCount := Length(ARecords);
+  end;
   if (AModelId = '') or (ARevision = '') or (Length(AIslands) = 0) or
-    (Length(ARecords) < 3) then
+    (LRecordCount < 3) then
   begin
     Exit;
   end;
@@ -2257,7 +2328,7 @@ begin
 
   { Pass 1a: deduplicate records via irreversible 128-bit digests and collect
     bounded prefix/pair frequencies without storing raw records. }
-  LSeenRecs.Init(Max(64, Min(65536, Length(ARecords))));
+  LSeenRecs.Init(Max(64, Min(MaximumDistinctEditRecords, LRecordCount)));
   FillChar(LFirstFreq, SizeOf(LFirstFreq), 0);
   FillChar(LPairFreq, SizeOf(LPairFreq), 0);
   FillChar(LPairSeen, SizeOf(LPairSeen), 0);
@@ -2265,9 +2336,12 @@ begin
   LPre3.Init(256);
   LPre4.Init(256);
   LRecOrdinal := 0;
-  for LRecIdx := 0 to High(ARecords) do
+  for LRecIdx := 0 to LRecordCount - 1 do
   begin
-    LRec := ARecords[LRecIdx];
+    if not ReadRecord(LRecIdx, LRec) then
+    begin
+      Continue;
+    end;
     Inc(AIndex.Stats.SourceRecords);
     if (Length(LRec) < 3) or (Length(LRec) > LOpts.MaxRecordBytes) then
     begin
@@ -2276,6 +2350,11 @@ begin
     LDig := RecordDigest128(LRec);
     if not LSeenRecs.InsertIfNew(LDig) then
     begin
+      if LSeenRecs.Overflow then
+      begin
+        AIndex.Stats.RecordLimitReached := True;
+        Exit(False);
+      end;
       Continue;
     end;
     Inc(LRecOrdinal);
@@ -2316,10 +2395,14 @@ begin
   LFamSamples := nil;
   LFamSampleKeys := nil;
   LFamCount := 0;
-  LSeenRecs.Init(Max(64, Min(65536, Length(ARecords))));
-  for LRecIdx := 0 to High(ARecords) do
+  LSampleBytes := 0;
+  LSeenRecs.Init(Max(64, Min(MaximumDistinctEditRecords, LRecordCount)));
+  for LRecIdx := 0 to LRecordCount - 1 do
   begin
-    LRec := ARecords[LRecIdx];
+    if not ReadRecord(LRecIdx, LRec) then
+    begin
+      Continue;
+    end;
     if (Length(LRec) < 3) or (Length(LRec) > LOpts.MaxRecordBytes) then
     begin
       Continue;
@@ -2359,11 +2442,16 @@ begin
       SetLength(LFamSampleKeys, LFamCount);
       LFamilies[LFamIdx] := Default(TFamilyBuilder);
       LFamilies[LFamIdx].Signature := LSig;
-      LFamilies[LFamIdx].SampleRecord := LRec;
     end;
     Inc(LFamilies[LFamIdx].RecordCount);
     if Length(LFamSamples[LFamIdx]) < CMaxSkeletonSample then
     begin
+      Inc(LSampleBytes, Length(LRec));
+      if LSampleBytes > LOpts.MaxScratchBytes then
+      begin
+        AIndex.Stats.ScratchLimitReached := True;
+        Exit(False);
+      end;
       SetLength(LFamSamples[LFamIdx], Length(LFamSamples[LFamIdx]) + 1);
       SetLength(LFamSampleKeys[LFamIdx], Length(LFamSampleKeys[LFamIdx]) + 1);
       LFamSamples[LFamIdx][High(LFamSamples[LFamIdx])] := LRec;
@@ -2383,6 +2471,12 @@ begin
       end;
       if LDig.Hi < LMaxSampleKey then
       begin
+        Inc(LSampleBytes, Length(LRec) - Length(LFamSamples[LFamIdx][LMaxSamplePos]));
+        if LSampleBytes > LOpts.MaxScratchBytes then
+        begin
+          AIndex.Stats.ScratchLimitReached := True;
+          Exit(False);
+        end;
         LFamSamples[LFamIdx][LMaxSamplePos] := LRec;
         LFamSampleKeys[LFamIdx][LMaxSamplePos] := LDig.Hi;
       end;
@@ -2418,10 +2512,13 @@ begin
 
   { Pass 1c: stream gap width & byte-variety statistics across all distinct
     records to detect combinatorially factorized fixed-width multi-byte gaps. }
-  LSeenRecs.Init(Max(64, Min(65536, Length(ARecords))));
-  for LRecIdx := 0 to High(ARecords) do
+  LSeenRecs.Init(Max(64, Min(MaximumDistinctEditRecords, LRecordCount)));
+  for LRecIdx := 0 to LRecordCount - 1 do
   begin
-    LRec := ARecords[LRecIdx];
+    if not ReadRecord(LRecIdx, LRec) then
+    begin
+      Continue;
+    end;
     if (Length(LRec) < 3) or (Length(LRec) > LOpts.MaxRecordBytes) then
     begin
       Continue;
@@ -2599,11 +2696,14 @@ begin
   LBaseMap.Init(Min(LOpts.MaxRules, 4096));
   LPromptHashes := nil;
   LPromptHashCount := 0;
-  LSeenRecs.Init(Max(64, Min(65536, Length(ARecords))));
+  LSeenRecs.Init(Max(64, Min(MaximumDistinctEditRecords, LRecordCount)));
   LRecOrdinal := 0;
-  for LRecIdx := 0 to High(ARecords) do
+  for LRecIdx := 0 to LRecordCount - 1 do
   begin
-    LRec := ARecords[LRecIdx];
+    if not ReadRecord(LRecIdx, LRec) then
+    begin
+      Continue;
+    end;
     if (Length(LRec) < 3) or (Length(LRec) > LOpts.MaxRecordBytes) then
     begin
       Continue;
@@ -2918,60 +3018,25 @@ begin
 end;
 
 function LearnGraphEditIndex(const AModelId, ARevision, AManifestDigest: String;
+  const ARecords: TMuseSpans; const AIslands: TMuseIslands;
+  const AOptions: TGraphEditOptions; out AIndex: TGraphEditIndex): Boolean;
+var
+  LSources: array of TLearningSource;
+begin
+  LSources := nil;
+  Result := LearnGraphEditIndexCore(AModelId, ARevision, AManifestDigest,
+    ARecords, LSources, False, AIslands, AOptions, AIndex);
+end;
+
+function LearnGraphEditIndex(const AModelId, ARevision, AManifestDigest: String;
   const ASources: array of TLearningSource; const AIslands: TMuseIslands;
   const AOptions: TGraphEditOptions; out AIndex: TGraphEditIndex): Boolean;
 var
-  LOpts: TGraphEditOptions;
   LRecords: TMuseSpans;
-  I: Integer;
-  LSavedPos: Int64;
-  LBuf: TBytes;
-  LChunk: array[0..4095] of Byte;
-  LRead: Integer;
-  LTotal: Integer;
-  LRec: RawByteString;
 begin
-  LOpts := EffectiveGraphEditOptions(AOptions);
   LRecords := nil;
-  for I := 0 to High(ASources) do
-  begin
-    if (not ASources[I].Selected) or (ASources[I].Stream = nil) then
-    begin
-      Continue;
-    end;
-    LSavedPos := ASources[I].Stream.Position;
-    LBuf := nil;
-    LTotal := 0;
-    try
-      repeat
-        LRead := ASources[I].Stream.Read(LChunk[0], SizeOf(LChunk));
-        if LRead <= 0 then
-        begin
-          Break;
-        end;
-        if LTotal + LRead <= LOpts.MaxRecordBytes + 1 then
-        begin
-          SetLength(LBuf, LTotal + LRead);
-          Move(LChunk[0], LBuf[LTotal], LRead);
-          Inc(LTotal, LRead);
-        end
-        else
-        begin
-          LTotal := LOpts.MaxRecordBytes + 1;
-        end;
-      until False;
-    finally
-      ASources[I].Stream.Position := LSavedPos;
-    end;
-    if (LTotal > 0) and (LTotal <= LOpts.MaxRecordBytes) then
-    begin
-      SetString(LRec, PAnsiChar(@LBuf[0]), LTotal);
-      SetLength(LRecords, Length(LRecords) + 1);
-      LRecords[High(LRecords)] := LRec;
-    end;
-  end;
-  Result := LearnGraphEditIndex(AModelId, ARevision, AManifestDigest,
-    LRecords, AIslands, LOpts, AIndex);
+  Result := LearnGraphEditIndexCore(AModelId, ARevision, AManifestDigest,
+    LRecords, ASources, True, AIslands, AOptions, AIndex);
 end;
 
 procedure WriteUInt16(const AStream: TStream; const AValue: Word);
@@ -4329,6 +4394,14 @@ begin
       AProposal.AnchorId := LAnchor.AnchorId;
       AProposal.ReadStats := LStats;
       Exit(gesUnchanged);
+    end;
+    { Absence from an incomplete table cannot establish novelty. }
+    if FStats.PrunedPrompts > 0 then
+    begin
+      AccumulateStats(LStats);
+      AProposal.Status := gesLimit;
+      AProposal.ReadStats := LStats;
+      Exit(gesLimit);
     end;
     LOutCount := Length(LAnchor.Slots) - LFirstOutSlot;
     if LOutCount <= 0 then

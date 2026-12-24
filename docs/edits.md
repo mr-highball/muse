@@ -12,8 +12,8 @@ $O(R^4)$ and had to be capped at 32 records.
 [`src/muse.edits.pas`](../src/muse.edits.pas) replaces that prototype with
 a public, WFC-independent, bounded, revision-local evidence index stored
 on disk alongside an Argo revision as `revisions/<rev>/edits.index`. No
-raw training records are retained in the index, and no generated edit is
-ever written back during inference.
+complete source collection is copied to the index. Literal fragments,
+conditions and replacement bytes remain readable. Inference is read-only.
 
 ## Streaming discovery and bounded memory
 
@@ -22,6 +22,17 @@ ever written back during inference.
 `TMuseIslands` and explicit `TGraphEditOptions` caps (`MaxAnchors`,
 `MaxTemplates`, `MaxRules`, `MaxKnownPrompts`, `MaxRecordBytes`,
 `MaxScratchBytes`, `MinSupport`, `CachePages`):
+
+The stream overload makes four passes over selected, seekable sources.
+Keep each source stable until learning returns. Each read starts at the
+caller's position, looks at at most `MaxRecordBytes + 1` bytes and restores
+the position even on failure. Oversized records are skipped. The learner
+buffers one input at a time and retains a bounded sample for each family.
+`MaxScratchBytes` caps the total byte lengths of those samples. It excludes
+the current input, digest tables, rule counters and the caller's islands.
+Exhausting it returns false with `ScratchLimitReached`. A 65,537th
+distinct eligible record returns false with `RecordLimitReached`. An
+already counted duplicate can still be recognized at capacity.
 
 1. **Deduplication & family grouping (Pass 1a/1b).** Each incoming record
    is hashed to a 128-bit SHA-256 prefix digest (`TDigestSet`) so duplicate
@@ -43,7 +54,7 @@ ever written back during inference.
    factorizes packed binary fields (`cdBinary`, `opaque-nul-reordered`)
    without fragmenting single-factor multi-byte tokens.
 3. **Conflict-aware streaming rule aggregation (Pass 2).** One linear pass
-   over distinct records records irreversible 128-bit SHA-256 prompt
+   over distinct records computes 128-bit SHA-256 prompt
    hashes (for every interior literal boundary, capped at
    `MaxKnownPrompts`) and accumulates `(AnchorId, SrcSlot, DstSlot,
    ConditionSpan -> TargetOutputSpan)` counts alongside exact
@@ -65,6 +76,11 @@ Every surviving rule records `SourceMask`, `DistinctSources`, `Support`,
 `TargetOutputSpan`, and island IDs (`CondOwnerIslandId`,
 `BaseOwnerIslandId`, `TargetOwnerIslandId`).
 
+In v1, `DistinctSources` counts supporting distinct records. Multiple
+records can originate from one collection. The `SourceMask` aliases
+record ordinals modulo 64. Neither field establishes independent source
+provenance. A source-level experiment needs stable collection identifiers.
+
 ## Revision-local binary format and read-only inference
 
 `TGraphEditWriter.WriteIndex` serializes `muse.edits.v1` (`MUSEEDX1`)
@@ -79,8 +95,9 @@ the complete payload, and atomically replaces `edits.index`
   (literals, slot specs, observed `(SrcSlot, DstSlot)` routes).
 - **Sorted prompt-hash table:** fixed 22-byte entries
   `(AnchorId, BoundaryLit, Digest128)` searched on disk in $O(\log N)$ so
-  previously seen training prompts return `gesUnchanged` without storing
-  raw prompt bytes.
+  retained training prompts return `gesUnchanged`. When the table has
+  pruned entries, a miss on a matching anchor returns `gesLimit` with
+  no proposal. Absence alone cannot establish novelty in a partial table.
 - **Sorted rule bucket directory & bucket payload:** fixed 28-byte entries
   `(KeyHash, AnchorId, SrcSlot, DataOffset, DataBytes)` searched on disk
   in $O(\log B)$ via a 4 KiB LRU page cache and decoded bucket cache.
@@ -90,7 +107,9 @@ the complete payload, and atomically replaces `edits.index`
 Revision)` readers with `gesIncompatible`, and verifies condition and
 target span ownership through `TMuseReader.FindSpan` / `ReadIsland` on
 the pinned revision. `FullValidation` verifies the trailing SHA-256
-digest across the entire file.
+digest across the entire file. Opening the file alone skips that full
+check. The caller must also compare the recorded manifest digest with the
+pinned manifest. A matching revision label alone does not bind the two.
 
 Decoding runs in two deterministic passes over the matched anchor:
 
@@ -140,24 +159,24 @@ notes in `src/muse.edits.pas` and `tests/muse.edit.lpr`, plus
 SHA-256 digests of every `edits.index` file are verified unchanged before
 and after inference.
 
-### Near-linear bounded scaling beyond 1,000 records
+### Scaling on three structured tables
 
 Tested on structured 20-column tables with 20 strictly withheld diagonal
 combinations (`MaxAnchors = 16`, `MaxRules = 2048`,
-`MaxKnownPrompts = 4096`), one Argo island per distinct span, and zero
+`MaxKnownPrompts = 8192`), one Argo island per distinct span, and zero
 raw records retained in `edits.index`:
 
-| Training records (`R`) | Argo islands | Admitted rules | `edits.index` bytes | Win32 learn (ms) | Win64 learn (ms) | Cold bytes (20 queries) | Warm bytes (20 queries) | Active islands (20 queries) | Held-out exact |
-| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 480 | 90 | 90 | 30,783 | 16 | 15 | 31,256 | 0 | 80 | 20/20 |
-| 980 | 140 | 140 | 58,208 | 31 | 31 | 47,640 | 0 | 80 | 20/20 |
-| 1,980 | 240 | 240 | 85,338 | 62 | 47 | 51,736 | 0 | 80 | 20/20 |
+| Training records | Argo islands | Admitted rules | Index bytes | Cold bytes | Warm bytes | Active islands | Held-out exact |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 480 | 90 | 90 | 30,783 | 31,256 | 0 | 80 | 20/20 |
+| 980 | 140 | 140 | 58,208 | 47,640 | 0 | 80 | 20/20 |
+| 1,980 | 240 | 240 | 113,058 | 72,216 | 0 | 80 | 20/20 |
 
-At `R = 1,980` (`4.13×` the `R = 480` size and `61.9×` the prototype's
-32-record limit), learning time scales linearly (`15 ms -> 31 ms -> 47 ms`
-on Win64), query latency stays under 1 ms per query, and 20 cold queries
-page in `51,736 B` out of the `85,338 B` index (`646.7 B` per active
-island) followed by `0 B` on warm replay.
+Reads and active islands are totals over 20 queries. The earlier 4,096
+prompt limit pruned entries from the largest table. Raising the fixture
+budget preserves all hashes. The largest cold run now reads 902.7 index
+bytes per active island. Each warm run reuses the same index cache. These
+counts exclude Argo reads and cannot establish physical disk throughput.
 
 ## Reproduce
 
@@ -172,13 +191,11 @@ exit.
 
 ## Boundaries and open limits
 
-- **Opt-in scope.** Ordinary `Generate`, Argo model files, context
-  snapshots, and HTTP/service responses remain unchanged until a caller
-  explicitly opens a revision's `edits.index`.
+- **Opt-in scope.** Callers run the edit store directly. Ordinary
+  `Generate`, context and HTTP replies do not consume edit proposals.
 - **Skeleton scope.** Anchor extraction assumes each record family shares
-  recurring structural literals (or fixed-width packed frames). Open-ended
-  natural prose without repeated frame delimiters will rightly yield zero
-  anchors and abstain rather than hallucinate edits.
+  recurring structural literals or fixed-width packed frames. False
+  additions on unframed prose and noisy sources remain unmeasured.
 - **Strict conflict-free admission.** Requiring `Conflict = 0` eliminates
   false additions under shuffled and opposing controls. Noisy corpora
   with occasional label errors will abstain on conflicted values until a

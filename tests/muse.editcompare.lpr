@@ -27,6 +27,7 @@ const
   CAlphabet = 256;
   CSeeds = 64;
   CMaxCells = 16;
+  CSearchNodeLimit = 100000;
 
 type
   TCaseFamily = (cfAdjacentChange, cfRepeatedSites, cfAmbiguousTies,
@@ -705,11 +706,8 @@ var
   LFirst: array[0..CMaxCells - 1] of Byte;
   LCell: Integer;
   LFactor: Integer;
-  LFound: Integer;
+  LRemaining: Integer;
   LStartTick: QWord;
-  LSupportedMask: array[0..CMaxCells - 1, 0..CAlphabet - 1] of Byte;
-  LVal: Integer;
-  LCount: Integer;
 
   function ConsistentUpTo(const ADepth: Integer; const AByte: Byte): Boolean;
   var
@@ -745,41 +743,30 @@ var
     Result := True;
   end;
 
-  procedure Search(const ADepth: Integer);
+  function Search(const ADepth, AChangeCell: Integer): Boolean;
   var
     LB: Integer;
-    LI: Integer;
   begin
-    if LFound >= 2 then
-    begin
-      Exit;
-    end;
+    Check(LRemaining > 0, 'Deterministic comparison exceeded its search budget');
+    Dec(LRemaining);
     if ADepth = AProblem.CellCount then
     begin
-      Inc(LFound);
-      if LFound = 1 then
-      begin
-        Move(LAssign[0], LFirst[0], AProblem.CellCount);
-      end;
-      for LI := 0 to AProblem.CellCount - 1 do
-      begin
-        LSupportedMask[LI, LAssign[LI]] := 1;
-      end;
-      Exit;
+      Exit(True);
     end;
     for LB := 0 to CAlphabet - 1 do
     begin
       if (LAllowed[ADepth * CAlphabet + LB] <> 0) and
+        ((ADepth <> AChangeCell) or (LB <> LFirst[ADepth])) and
         ConsistentUpTo(ADepth, Byte(LB)) then
       begin
         LAssign[ADepth] := Byte(LB);
-        Search(ADepth + 1);
-        if LFound >= 2 then
+        if Search(ADepth + 1, AChangeCell) then
         begin
-          Exit;
+          Exit(True);
         end;
       end;
     end;
+    Result := False;
   end;
 
 begin
@@ -811,26 +798,25 @@ begin
   end;
   FillChar(LAssign, SizeOf(LAssign), 0);
   FillChar(LFirst, SizeOf(LFirst), 0);
-  FillChar(LSupportedMask, SizeOf(LSupportedMask), 0);
-  LFound := 0;
-  Search(0);
+  LRemaining := CSearchNodeLimit;
+  if not Search(0, -1) then
+  begin
+    Result.Status := dsConflict;
+    Result.ElapsedUs := Int64(GetTickCount64 - LStartTick) * 1000;
+    Exit;
+  end;
+  Move(LAssign[0], LFirst[0], AProblem.CellCount);
+  { The first two solutions can agree on a cell that a third solution
+    changes. Exclude its first value and look for any complete alternative. }
   for LCell := 0 to AProblem.CellCount - 1 do
   begin
-    LCount := 0;
-    for LVal := 0 to CAlphabet - 1 do
-    begin
-      Inc(LCount, LSupportedMask[LCell, LVal]);
-    end;
-    if LCount = 1 then
+    LRemaining := CSearchNodeLimit;
+    if not Search(0, LCell) then
     begin
       Inc(Result.Singletons);
     end;
   end;
-  if LFound = 0 then
-  begin
-    Result.Status := dsConflict;
-  end
-  else if LFound > 1 then
+  if Result.Singletons < AProblem.CellCount then
   begin
     Result.Status := dsTied;
   end
@@ -851,6 +837,31 @@ begin
     end;
   end;
   Result.ElapsedUs := Int64(GetTickCount64 - LStartTick) * 1000;
+end;
+
+procedure CheckDeterministicSingletonCounting;
+var
+  LCase: TFrozenCase;
+  LOutcome: TDecodeOutcome;
+  LProblem: TPreparedProblem;
+begin
+  { Lexical traversal yields 00, 01 and then 11. Neither cell is fixed. }
+  LCase := Default(TFrozenCase);
+  LProblem := Default(TPreparedProblem);
+  LProblem.CellCount := 2;
+  SetLength(LProblem.InitialAllowed, 2 * CAlphabet);
+  SetLength(LProblem.Adjacency, CAlphabet * CAlphabet);
+  LProblem.InitialAllowed[0] := 1;
+  LProblem.InitialAllowed[1] := 1;
+  LProblem.InitialAllowed[CAlphabet] := 1;
+  LProblem.InitialAllowed[CAlphabet + 1] := 1;
+  LProblem.Adjacency[0] := 1;
+  LProblem.Adjacency[1] := 1;
+  LProblem.Adjacency[CAlphabet + 1] := 1;
+  AddEdge(LProblem.Edges, 0, 1, 1);
+  LOutcome := DecodeDeterministic(LCase, LProblem, False);
+  Check((LOutcome.Status = dsTied) and (LOutcome.Singletons = 0),
+    'Three-solution domain overstated deterministic singleton coverage');
 end;
 
 function DecodeWfcJoint(const ACase: TFrozenCase;
@@ -1392,6 +1403,7 @@ var
   LSingletonRate: Double;
 begin
   ForceDirectories(ARoot);
+  CheckDeterministicSingletonCounting;
   CheckPinControls;
   LCases := BuildFrozenSuite;
   FillChar(LTotals, SizeOf(LTotals), 0);

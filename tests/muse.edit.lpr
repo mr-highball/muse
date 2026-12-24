@@ -735,7 +735,7 @@ begin
     { Verify TLearningSource streaming overload produces byte-identical index. }
     LOrigModel := TrainIslandsModel(LFold.Training);
     LSrcArr := nil;
-    SetLength(LSrcArr, Length(LFold.Training));
+    SetLength(LSrcArr, Length(LFold.Training) + 2);
     try
       for I := 0 to High(LFold.Training) do
       begin
@@ -750,9 +750,34 @@ begin
         end;
         LSrcArr[I].Stream.Position := 0;
       end;
+      I := Length(LFold.Training);
+      LSrcArr[I] := Default(TLearningSource);
+      LSrcArr[I].ContentId := 'stream-overlength';
+      LSrcArr[I].Selected := True;
+      LSrcArr[I].Stream := TMemoryStream.Create;
+      LSrcArr[I].Stream.WriteBuffer(StringOfChar('x',
+        DefaultMaxEditRecordBytes + 1)[1], DefaultMaxEditRecordBytes + 1);
+      LSrcArr[I].Stream.Position := 0;
+      Inc(I);
+      LSrcArr[I] := Default(TLearningSource);
+      LSrcArr[I].ContentId := 'stream-unselected';
+      LSrcArr[I].Selected := False;
+      LSrcArr[I].Stream := TMemoryStream.Create;
+      LSrcArr[I].Stream.WriteBuffer(LFold.Training[0][1],
+        Length(LFold.Training[0]));
+      LSrcArr[I].Stream.Position := 3;
       Check(LearnGraphEditIndex('edits-inv', 'r1', LM1, LSrcArr,
         LOrigModel.Islands, DefaultGraphEditOptions, LStreamIdx),
         'Stream overload LearnGraphEditIndex failed');
+      for I := 0 to High(LFold.Training) do
+      begin
+        Check(LSrcArr[I].Stream.Position = 0,
+          'Stream overload changed a selected source position');
+      end;
+      Check(LSrcArr[Length(LFold.Training)].Stream.Position = 0,
+        'Stream overload changed the overlength source position');
+      Check(LSrcArr[Length(LFold.Training) + 1].Stream.Position = 3,
+        'Stream overload changed an unselected source position');
       LStreamIdxPath := IncludeTrailingPathDelimiter(ARoot) +
         'inv-stream.index';
       Check(TGraphEditWriter.WriteIndex(LStreamIdxPath, LStreamIdx, LErr),
@@ -880,6 +905,74 @@ begin
     LArgo1.Free;
   end;
   WriteLn('Incremental two-revision coexistence & SHA-256 integrity: OK');
+end;
+
+procedure CheckDiscoveryLimits(const ARoot: String);
+var
+  LArgo: TArgoStore;
+  LIndex: TGraphEditIndex;
+  LIndexPath: String;
+  LIslands: TMuseIslands;
+  LManifest: String;
+  LMatrix: TMatrix;
+  LOptions: TGraphEditOptions;
+  LProposal: TGraphEditProposal;
+  LRecord: Integer;
+  LRecords: TMuseSpans;
+  LStatus: TGraphEditStatus;
+  LStore: TGraphEditStore;
+  LTraining: TTraining;
+begin
+  BuildMatrix(cdBinary, LMatrix);
+  BuildTraining(LMatrix, 0, LTraining);
+  LOptions := DefaultGraphEditOptions;
+  LOptions.MaxKnownPrompts := 1;
+  LArgo := PublishArgoAndEditIndex(IncludeTrailingPathDelimiter(ARoot) +
+    'limits', 'edits-limits', 'r1', LTraining.Bytes, LOptions,
+    LIndexPath, LIndex, LManifest);
+  try
+    Check(LIndex.Stats.PrunedPrompts > 0, 'Prompt limit did not apply');
+    LStore := TGraphEditStore.Create(LIndexPath, 64);
+    try
+      for LRecord := 0 to High(LTraining.Bytes) do
+      begin
+        LStatus := LStore.Propose(LArgo, Copy(LTraining.Bytes[LRecord], 1, 4),
+          EmptyGraphEditMask, LProposal);
+        Check((LStatus in [gesUnchanged, gesLimit]) and (LProposal.Output = ''),
+          'Incomplete prompt table permitted an edit on a seen prompt');
+      end;
+      Check((LStore.Propose(LArgo, #$F0#$10#$20#$7E, EmptyGraphEditMask,
+        LProposal) = gesLimit) and (LProposal.Output = ''),
+        'Novelty was assumed after pruning known prompts');
+    finally
+      LStore.Free;
+    end;
+  finally
+    LArgo.Free;
+  end;
+
+  SetLength(LIslands, 1);
+  LIslands[0].Id := 1;
+  LIslands[0].Spans := ['a'];
+  LOptions := DefaultGraphEditOptions;
+  LOptions.MaxScratchBytes := 1;
+  Check((not LearnGraphEditIndex('edits-limits', 'r1', LManifest, LTraining.Bytes,
+    LIslands, LOptions, LIndex)) and LIndex.Stats.ScratchLimitReached,
+    'Skeleton sample data exceeded the scratch budget');
+  LOptions := DefaultGraphEditOptions;
+  SetLength(LRecords, MaximumDistinctEditRecords + 2);
+  for LRecord := 0 to MaximumDistinctEditRecords - 1 do
+  begin
+    LRecords[LRecord] := 'a' + AnsiChar(LRecord shr 8) + AnsiChar(LRecord and $FF);
+  end;
+  LRecords[MaximumDistinctEditRecords] := LRecords[0];
+  LRecords[High(LRecords)] := 'new';
+  Check((not LearnGraphEditIndex('edits-limits', 'r1', LManifest, LRecords,
+    LIslands, LOptions, LIndex)) and LIndex.Stats.RecordLimitReached and
+    (LIndex.Stats.SourceRecords = Length(LRecords)) and
+    (LIndex.Stats.DistinctRecords = MaximumDistinctEditRecords),
+    'Record overflow was ignored or a duplicate consumed capacity');
+  WriteLn('Record, sample and prompt limits: OK');
 end;
 
 procedure CheckBoundedScaling(const ARoot: String);
@@ -1017,7 +1110,7 @@ begin
     LOpts := DefaultGraphEditOptions;
     LOpts.MaxAnchors := 16;
     LOpts.MaxRules := 2048;
-    LOpts.MaxKnownPrompts := 4096;
+    LOpts.MaxKnownPrompts := 8192;
     LStartMs := GetTickCount64;
     Check(LearnGraphEditIndex('edits-scale', 'r' + IntToStr(LStep),
       StringOfChar('0', 64), LTrain, LIslands, LOpts, LIdx),
@@ -1025,6 +1118,7 @@ begin
     LLearnMs := GetTickCount64 - LStartMs;
 
     Check((LIdx.Stats.AnchorCount = 1) and
+      (LIdx.Stats.PrunedPrompts = 0) and
       (LIdx.Stats.RuleCount <= LOpts.MaxRules) and
       (LIdx.Stats.KnownPromptCount <= LOpts.MaxKnownPrompts),
       'Scale index exceeded strict bounds');
@@ -1158,6 +1252,7 @@ begin
     CheckAmbiguousAndOpposingControls(LRoot);
     CheckRelabelingAndOrderStability(LRoot);
     CheckIncrementalRevisionsAndCorruption(LRoot);
+    CheckDiscoveryLimits(LRoot);
     CheckBoundedScaling(LRoot);
     WriteLn('PASS Muse bounded disk-backed graph-edit index');
   finally

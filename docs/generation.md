@@ -38,7 +38,9 @@ the repeat, or active learned run evidence — an observed span, supported
 zero hardcoded byte exceptions) are damped and terminated with `grRepeated`
 before emitting duplicate cycle copies, while genuine corpus-grounded
 repetitions (whitespace indentation, non-space rules, binary padding, nested
-markup and repeated motifs) pass through intact up to their learned run length. Search is
+markup and repeated motifs) pass the fixture checks. Run evidence can
+come from any active island or sequence. Whether an unrelated active
+example can sustain a loop still needs a controlled test. Search is
 breadth first. `MaxBytes` caps the output, `MaxRounds` caps path depth and
 `MaxBacktracks` limits extra prefix expansions at each depth in aggregate. The
 solver uses the same backtrack bound per solve. One round can complete a
@@ -141,9 +143,18 @@ crossing changes the vehicle, then the gate, while weather remains stable
 end, a byte-bound detour, byte-limit diagnostic parity across free and
 refined paths, non-BFS lattice ordering, infeasible-owner fallback,
 exact-distance non-overlap, paired grounded-vs-ungrounded repetition controls,
-framed multi-document `clsHistory` continue/stop 5-mode comparisons, binary
-prefixes, open choices and a feedback cycle. The separate opt-in
-`muse.editcompare` suite compares deterministic boundary search, independent
-per-site scoring and joint WFC propagation (`PropagateByteConstraints` /
-`CollapseSiteDecisions` in `muse.internal.collapse`) on 24 frozen unseen cases
-backed by Argo v3 revisions.
+framed learning, binary prefixes, open choices and a feedback cycle.
+The 24-source learner check counts 14 `clsHistory` links. The five-mode
+stopping comparison uses a separate hand-built sequence model. It gets
+6/6 complete answers with WFC and 0/6 with scoring alone. This isolates
+the sequence constraint. Learned history still needs an end-to-end test.
+
+The default `editcompare` suite uses Argo v3 links with fixture-supplied
+edit positions, widths, factor identities, anchors and evidence counts.
+The test holds these inputs fixed across decoders. Joint propagation
+and deterministic search each solve 16 of 24 complete answers. A cell
+counts as fixed under deterministic search only if excluding its first
+solution value leaves no solution. The separate weighted keep/change
+test measures repeated-site consistency, with zero inconsistent draws
+in 256 linked trials and 92 when independent. Neither comparison measures
+end-to-end proposal discovery by the [edit store](edits.md).
