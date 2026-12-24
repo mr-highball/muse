@@ -18,10 +18,12 @@ process has no training input.
 | M03 | [Held-out local WFC comparison](docs/replay.md) | `replay,benchmark` |
 | P01 | [Paired next-byte prediction and loss traces](docs/prediction.md) | `nextbyte` |
 | M04–06 | [Source evidence, discovery, clouds and learned scores](docs/learning.md) | `evidence,adaptive,cloud,ranking` |
+| P02 | [Continuations, stopping and paired prompts](docs/continuation.md) | `stopping` (optional) |
 | M07 | [Versioned Argo v2/v3 manifests and cache](docs/argo.md) | `argo` |
 | M08 | [Adaptive graph retrieval](docs/lookup.md) | `routing` |
 | M09 | [Iterative collapse and partial replies](docs/generation.md) | `collapse` |
 | G01 | [Joint constraints on fixed paths](docs/propagation.md) | `propagation,learnedpaths` |
+| G02 | [Withheld combinations and byte analogies](docs/composition.md) | `composition` (optional) |
 | M10 | [Explicit snapshots and sessions](docs/context.md) | `sessions,pipeline` |
 | M11 | [Incremental learning, publication and retention](docs/revisions.md) | `lifecycle` |
 | M12 | [Authenticated peer transport](docs/remote.md) | `remote` |
@@ -54,7 +56,7 @@ The script resolves `fpc` from PATH. Set `FPC` or supply `-Compiler` to select
 another executable. The explicit parameter takes precedence. In a Git checkout
 the build checks the WFC revision against the repository's gitlink.
 
-The default build runs all eighteen native test programs with assertions, range,
+The default build runs eighteen native test programs with assertions, range,
 overflow and I/O checks. Use `-Rebuild` to recompile every program and its
 units from source. `-Win64` requires an installed Windows x64 FPC target.
 Add `-CompileScaleProbes` to compile the four optional measurement tools.
@@ -64,6 +66,7 @@ Run a subset during iteration from PowerShell.
 ./build.ps1 -Rebuild -Win64
 ./build.ps1 -Tests boundary,smoke,replay,benchmark
 ./build.ps1 -Tests nextbyte,propagation,learnedpaths -CompileScaleProbes
+./build.ps1 -Tests stopping,composition
 ./build.ps1 -Tests sessions,pipeline
 ./build.ps1 -Tests remote
 ```
