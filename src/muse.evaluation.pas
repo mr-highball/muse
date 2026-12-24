@@ -33,10 +33,30 @@ type
     Uncertainty: Double;
     Evidence: TPredictions;
   end;
+  TCloudCandidateSignal = record
+    Score: Double;
+    Weight: Integer;
+    FromCloudId: Cardinal;
+    ConditionCloudId: Cardinal;
+    TargetCloudId: Cardinal;
+    Hard: Boolean;
+    Matched: Boolean;
+  end;
 
 function Observed(const ASpan, APrompt: RawByteString; const AContext: TMuseSpans): Boolean;
 function Strength(const ALink: TIslandLink): Double;
 function SegmentScore(const AProbability, AStopChance: Double; const AStop: Boolean): Double;
+function CloudLinkMasked(const AFromCloudId: Cardinal; const ALink: TCloudLink;
+  const AMask: TCloudMask): Boolean;
+function EvaluateCloudCandidate(const AClouds: TCloudActivation;
+  const ATargetIsland: Cardinal; const AValue: RawByteString;
+  const AStreamLength: Integer; const AMask: TCloudMask;
+  const AUseSpatialBias: Boolean;
+  const ATargetPosition: TIslandPosition): TCloudCandidateSignal;
+procedure ApplyCloudScores(const AIslands: TMuseIslands;
+  const AClouds: TCloudActivation; const AStreamLength: Integer;
+  const AMask: TCloudMask; const AUseSpatialBias: Boolean;
+  var AItems: TPredictions);
 function Predict(const AIslands: TMuseIslands; const APrompt: RawByteString;
   const AContext: TMuseSpans; const AInputLength: Integer = -1): TPredictions;
 function PredictWithBackoff(const AIslands: TMuseIslands; const APrompt: RawByteString;
@@ -226,17 +246,24 @@ var
   LSpan: RawByteString;
   LMass: Double;
   LWeighted: Double;
+  LAmplitude: Double;
+  LBestProb: Double;
+  LSecondProb: Double;
+  LMinDist: Integer;
+  LMaxDist: Integer;
+  LPlacedCount: Integer;
   I: Integer;
   J: Integer;
 
-  function Kernel(const ADistance: Integer): Double;
+  function Kernel(const ADistance: Integer; const AScale: Double): Double;
   begin
-    Result := 1 + 0.25 / (1 + Sqr(ADistance / 500000.0));
+    Result := 1 + AScale / (1 + Sqr(ADistance / 500000.0));
   end;
 
 begin
   { Only redistribute competing next-byte mass. Preserve termination,
-    overlapping longer proposals and the raw observed frequencies. }
+    overlapping longer proposals, equidistant symmetries and strict
+    learned majorities. }
   LEnd := Length(APrompt) - Length(AItems[AFirst].Link.Cue);
   if AInputLength >= 0 then
   begin
@@ -267,8 +294,11 @@ begin
   begin
     Exit;
   end;
-  LMass := 0;
-  LWeighted := 0;
+  LBestProb := 0;
+  LSecondProb := 0;
+  LMinDist := High(Integer);
+  LMaxDist := -1;
+  LPlacedCount := 0;
   for I := AFirst to AEnd - 1 do
   begin
     if Length(AItems[I].Link.Value) <> 1 then
@@ -286,8 +316,46 @@ begin
     end;
     AItems[I].Anchor := AIslands[LAnchor].Id;
     AItems[I].Distance := IslandDistance(AIslands[LAnchor].Position, AIslands[J].Position);
-    LMass := LMass + AItems[I].Probability;
-    LWeighted := LWeighted + AItems[I].Probability * Kernel(AItems[I].Distance);
+    Inc(LPlacedCount);
+    if AItems[I].Distance < LMinDist then
+    begin
+      LMinDist := AItems[I].Distance;
+    end;
+    if AItems[I].Distance > LMaxDist then
+    begin
+      LMaxDist := AItems[I].Distance;
+    end;
+    if AItems[I].Probability > LBestProb then
+    begin
+      LSecondProb := LBestProb;
+      LBestProb := AItems[I].Probability;
+    end
+    else if (AItems[I].Probability < LBestProb) and
+      (AItems[I].Probability > LSecondProb) then
+    begin
+      LSecondProb := AItems[I].Probability;
+    end;
+  end;
+  if (LPlacedCount < 2) or (LMinDist = LMaxDist) then
+  begin
+    Exit;
+  end;
+  LAmplitude := 0.05;
+  if (LSecondProb > 0) and (LBestProb > LSecondProb) then
+  begin
+    LAmplitude := Min(LAmplitude,
+      0.25 * (LBestProb - LSecondProb) / LSecondProb);
+  end;
+  LMass := 0;
+  LWeighted := 0;
+  for I := AFirst to AEnd - 1 do
+  begin
+    if AItems[I].Anchor <> 0 then
+    begin
+      LMass := LMass + AItems[I].Probability;
+      LWeighted := LWeighted + AItems[I].Probability *
+        Kernel(AItems[I].Distance, LAmplitude);
+    end;
   end;
   if LWeighted > 0 then
   begin
@@ -296,10 +364,367 @@ begin
       if AItems[I].Anchor <> 0 then
       begin
         AItems[I].Probability := Min(1.0, AItems[I].Probability *
-          Kernel(AItems[I].Distance) * LMass / LWeighted);
+          Kernel(AItems[I].Distance, LAmplitude) * LMass / LWeighted);
       end;
     end;
   end;
+end;
+
+function CloudLinkMasked(const AFromCloudId: Cardinal; const ALink: TCloudLink;
+  const AMask: TCloudMask): Boolean;
+begin
+  if (AMask.FromCloudId = 0) and (AMask.ConditionCloudId = 0) and
+    (AMask.ToCloudId = 0) then
+  begin
+    Exit(False);
+  end;
+  if (AMask.FromCloudId <> 0) and (AMask.FromCloudId <> AFromCloudId) then
+  begin
+    Exit(False);
+  end;
+  if (AMask.ConditionCloudId <> 0) and
+    (AMask.ConditionCloudId <> ALink.ConditionCloud) then
+  begin
+    Exit(False);
+  end;
+  if (AMask.ToCloudId <> 0) and (ALink.TargetCloud <> AMask.ToCloudId) and
+    (ALink.TargetIsland <> AMask.ToCloudId) then
+  begin
+    Exit(False);
+  end;
+  Result := True;
+end;
+
+function FindActiveCloudIndex(const AClouds: TMuseClouds;
+  const ACloudId: Cardinal): Integer;
+var
+  LIndex: Integer;
+begin
+  for LIndex := 0 to High(AClouds) do
+  begin
+    if AClouds[LIndex].Id = ACloudId then
+    begin
+      Exit(LIndex);
+    end;
+  end;
+  Result := -1;
+end;
+
+function CloudMatchesCandidate(const AClouds: TMuseClouds;
+  const ALink: TCloudLink; const ATargetIsland: Cardinal;
+  const AValue: RawByteString): Boolean;
+var
+  LCloudIndex: Integer;
+  LMember: TCloudMember;
+begin
+  if ALink.TargetSpan <> '' then
+  begin
+    Result := (ALink.TargetSpan = AValue) and
+      ((ALink.TargetIsland = 0) or (ATargetIsland = 0) or
+      (ALink.TargetIsland = ATargetIsland));
+    Exit;
+  end;
+  if ALink.TargetIsland > 0 then
+  begin
+    Result := ALink.TargetIsland = ATargetIsland;
+    Exit;
+  end;
+  if ALink.TargetCloud > 0 then
+  begin
+    LCloudIndex := FindActiveCloudIndex(AClouds, ALink.TargetCloud);
+    if LCloudIndex >= 0 then
+    begin
+      if (AValue <> '') and (Length(AClouds[LCloudIndex].Sequence) >= Length(AValue)) and
+        (Copy(AClouds[LCloudIndex].Sequence, 1, Length(AValue)) = AValue) then
+      begin
+        Exit(True);
+      end;
+      for LMember in AClouds[LCloudIndex].Members do
+      begin
+        if (LMember.Span = AValue) and
+          ((ATargetIsland = 0) or (LMember.IslandId = ATargetIsland)) then
+        begin
+          Exit(True);
+        end;
+      end;
+    end;
+  end;
+  Result := False;
+end;
+
+function EvaluateCloudCandidate(const AClouds: TCloudActivation;
+  const ATargetIsland: Cardinal; const AValue: RawByteString;
+  const AStreamLength: Integer; const AMask: TCloudMask;
+  const AUseSpatialBias: Boolean;
+  const ATargetPosition: TIslandPosition): TCloudCandidateSignal;
+var
+  LCloud: TMuseCloud;
+  LCondHyp: TCloudHypothesis;
+  LCondMatch: Boolean;
+  LCondPos: TIslandPosition;
+  LGap: Integer;
+  LHyp: TCloudHypothesis;
+  LLink: TCloudLink;
+  LProb: Double;
+  LRefPos: TIslandPosition;
+  LShrink: Double;
+  LSignal: Double;
+  LTrials: Double;
+  LWeight: Integer;
+  LBetter: Boolean;
+begin
+  Result := Default(TCloudCandidateSignal);
+  if (Length(AClouds.Clouds) = 0) or (Length(AClouds.Hypotheses) = 0) then
+  begin
+    Exit;
+  end;
+  { Path 1: continuing an incomplete active sequence cloud at the cursor. }
+  if AValue <> '' then
+  begin
+    for LHyp in AClouds.Hypotheses do
+    begin
+      if LHyp.Complete or not (LHyp.Cause in [ccPrompt, ccOutput]) or
+        (LHyp.EndOffset <> AStreamLength) or (LHyp.MatchedBytes <= 0) then
+      begin
+        Continue;
+      end;
+      LGap := FindActiveCloudIndex(AClouds.Clouds, LHyp.CloudId);
+      if LGap < 0 then
+      begin
+        Continue;
+      end;
+      LCloud := AClouds.Clouds[LGap];
+      if (Length(LCloud.Sequence) >= LHyp.MatchedBytes + Length(AValue)) and
+        (Copy(LCloud.Sequence, LHyp.MatchedBytes + 1, Length(AValue)) = AValue) then
+      begin
+        LSignal := Max(0.05, Min(1.0, LHyp.Score)) *
+          (Double(LHyp.MatchedBytes) / Max(1, Length(LCloud.Sequence)));
+        if AUseSpatialBias and ATargetPosition.Placed and LCloud.Position.Placed then
+        begin
+          LSignal := LSignal * (1 + 0.05 /
+            (1 + Sqr(IslandDistance(LCloud.Position, ATargetPosition) / 500000.0)));
+        end;
+        if not Result.Matched or (not Result.Hard and (LSignal > Result.Score)) then
+        begin
+          Result.Matched := True;
+          Result.Score := LSignal;
+          Result.Weight := Max(1, Min(1000000, Round(LSignal * 1000000)));
+          Result.FromCloudId := LCloud.Id;
+          Result.ConditionCloudId := 0;
+          Result.TargetCloudId := LCloud.Id;
+          Result.Hard := False;
+        end;
+      end;
+    end;
+  end;
+  { Path 2: contextual and transition cloud links conditioned on active clouds. }
+  for LHyp in AClouds.Hypotheses do
+  begin
+    if not LHyp.Complete then
+    begin
+      Continue;
+    end;
+    LGap := FindActiveCloudIndex(AClouds.Clouds, LHyp.CloudId);
+    if LGap < 0 then
+    begin
+      Continue;
+    end;
+    LCloud := AClouds.Clouds[LGap];
+    for LLink in LCloud.Links do
+    begin
+      if (LLink.Support <= 0) or (LLink.Conflict < 0) or
+        CloudLinkMasked(LCloud.Id, LLink, AMask) or
+        not CloudMatchesCandidate(AClouds.Clouds, LLink, ATargetIsland, AValue) then
+      begin
+        Continue;
+      end;
+      LCondMatch := False;
+      LCondPos := Default(TIslandPosition);
+      if LLink.ConditionCloud = 0 then
+      begin
+        if (LHyp.Cause in [ccPrompt, ccOutput]) and
+          (LHyp.EndOffset = AStreamLength) then
+        begin
+          LCondMatch := True;
+        end
+        else if (LLink.Scope = clsPrompt) and
+          (LHyp.Cause in [ccPrompt, ccOutput]) and
+          (LHyp.EndOffset <= AStreamLength) then
+        begin
+          LGap := AStreamLength - LHyp.EndOffset;
+          LCondMatch := (LGap >= 0) and
+            ((LLink.MaxDistance = 0) or
+            (LGap <= Max(64, LLink.MaxDistance * 2)));
+        end
+        else if (LLink.Scope = clsHistory) and (LHyp.Cause = ccHistory) then
+        begin
+          LCondMatch := True;
+        end;
+      end
+      else if (LHyp.Cause in [ccPrompt, ccOutput]) and
+        (LHyp.EndOffset = AStreamLength) then
+      begin
+        for LCondHyp in AClouds.Hypotheses do
+        begin
+          if (LCondHyp.CloudId <> LLink.ConditionCloud) or
+            not LCondHyp.Complete then
+          begin
+            Continue;
+          end;
+          if LLink.Scope = clsPrompt then
+          begin
+            if (LCondHyp.Cause in [ccPrompt, ccOutput]) and
+              (LCondHyp.EndOffset <= LHyp.EndOffset - LHyp.MatchedBytes) then
+            begin
+              LGap := (LHyp.EndOffset - LHyp.MatchedBytes) - LCondHyp.EndOffset;
+              if (LGap >= 0) and ((LLink.MaxDistance = 0) or
+                (LGap <= Max(64, LLink.MaxDistance * 2))) then
+              begin
+                LCondMatch := True;
+                LCondPos := LCondHyp.Position;
+                Break;
+              end;
+            end;
+          end
+          else if LCondHyp.Cause = ccHistory then
+          begin
+            LCondMatch := True;
+            LCondPos := LCondHyp.Position;
+            Break;
+          end;
+        end;
+      end;
+      if not LCondMatch then
+      begin
+        Continue;
+      end;
+      LTrials := Max(Double(LLink.Trials), Double(LLink.Support) + LLink.Conflict);
+      LProb := LLink.Support / Max(1.0, Double(LLink.Support) + LLink.Conflict);
+      LShrink := LTrials / (LTrials + 1.0);
+      LSignal := LProb * Max(0.001, LLink.Weight / 1000000.0) * LShrink;
+      if LLink.ConditionCloud <> 0 then
+      begin
+        LSignal := LSignal * 1.15;
+      end;
+      if AUseSpatialBias and ATargetPosition.Placed then
+      begin
+        LRefPos := LCondPos;
+        if not LRefPos.Placed then
+        begin
+          LRefPos := LCloud.Position;
+        end;
+        if LRefPos.Placed then
+        begin
+          LSignal := LSignal * (1 + 0.05 /
+            (1 + Sqr(IslandDistance(LRefPos, ATargetPosition) / 500000.0)));
+        end;
+      end;
+      LWeight := Max(1, Min(1000000, Round(Max(LLink.Weight, LSignal * 1000000))));
+      LBetter := not Result.Matched or
+        (LLink.Hard and not Result.Hard) or
+        ((LLink.Hard = Result.Hard) and (LSignal > Result.Score));
+      if LBetter then
+      begin
+        Result.Matched := True;
+        Result.Score := LSignal;
+        Result.Weight := LWeight;
+        Result.FromCloudId := LCloud.Id;
+        Result.ConditionCloudId := LLink.ConditionCloud;
+        Result.TargetCloudId := LLink.TargetCloud;
+        Result.Hard := LLink.Hard;
+      end;
+    end;
+  end;
+end;
+
+procedure ApplyCloudScores(const AIslands: TMuseIslands;
+  const AClouds: TCloudActivation; const AStreamLength: Integer;
+  const AMask: TCloudMask; const AUseSpatialBias: Boolean;
+  var AItems: TPredictions);
+var
+  LSignals: array of TCloudCandidateSignal;
+  LStart: Integer;
+  LEnd: Integer;
+  LIndex: Integer;
+  LTargetIdx: Integer;
+  LTargetPos: TIslandPosition;
+  LHasSignal: Boolean;
+  LMaxSignal: Double;
+  LMass: Double;
+  LWeighted: Double;
+  LFactor: Double;
+begin
+  if (Length(AItems) = 0) or (Length(AClouds.Clouds) = 0) or
+    (Length(AClouds.Hypotheses) = 0) then
+  begin
+    Exit;
+  end;
+  SetLength(LSignals, Length(AItems));
+  LStart := 0;
+  while LStart < Length(AItems) do
+  begin
+    LEnd := LStart;
+    while (LEnd < Length(AItems)) and
+      (AItems[LEnd].Link.Cue = AItems[LStart].Link.Cue) and
+      (AItems[LEnd].Link.Given = AItems[LStart].Link.Given) do
+    begin
+      Inc(LEnd);
+    end;
+    LHasSignal := False;
+    LMaxSignal := 0;
+    for LIndex := LStart to LEnd - 1 do
+    begin
+      LTargetPos := Default(TIslandPosition);
+      for LTargetIdx := 0 to High(AIslands) do
+      begin
+        if AIslands[LTargetIdx].Id = AItems[LIndex].Link.Target then
+        begin
+          LTargetPos := AIslands[LTargetIdx].Position;
+          Break;
+        end;
+      end;
+      LSignals[LIndex] := EvaluateCloudCandidate(AClouds,
+        AItems[LIndex].Link.Target, AItems[LIndex].Link.Value, AStreamLength,
+        AMask, AUseSpatialBias, LTargetPos);
+      if LSignals[LIndex].Matched then
+      begin
+        LHasSignal := True;
+        LMaxSignal := Max(LMaxSignal, LSignals[LIndex].Score);
+      end;
+    end;
+    if LHasSignal then
+    begin
+      LMass := 0;
+      LWeighted := 0;
+      for LIndex := LStart to LEnd - 1 do
+      begin
+        LFactor := 1.0;
+        if LSignals[LIndex].Matched then
+        begin
+          LFactor := 1.0 + 4.0 * LSignals[LIndex].Score;
+        end;
+        LMass := LMass + AItems[LIndex].Probability;
+        LWeighted := LWeighted + AItems[LIndex].Probability * LFactor;
+      end;
+      if LWeighted > 0 then
+      begin
+        for LIndex := LStart to LEnd - 1 do
+        begin
+          LFactor := 1.0;
+          if LSignals[LIndex].Matched then
+          begin
+            LFactor := 1.0 + 4.0 * LSignals[LIndex].Score;
+          end;
+          AItems[LIndex].Probability := Min(1.0,
+            AItems[LIndex].Probability * LFactor * LMass / LWeighted);
+          AItems[LIndex].Preference :=
+            AItems[LIndex].Preference * (1.0 + 0.5 * LMaxSignal);
+        end;
+      end;
+    end;
+    LStart := LEnd;
+  end;
+  OrderPredictions(AItems, 0, High(AItems));
 end;
 
 function PredictWithBackoff(const AIslands: TMuseIslands; const APrompt: RawByteString;
@@ -315,6 +740,9 @@ var
   LConcentration: Double;
   LTrials: Double;
   LOther: Double;
+  LOtherCount: Integer;
+  LSeenLengths: array[2..64] of Boolean;
+  LLen: Integer;
   LProbability: Double;
 begin
   Result := nil;
@@ -351,28 +779,44 @@ begin
     LEnd := LStart;
     LConcentration := 0;
     LOther := 0;
+    LOtherCount := 0;
+    FillChar(LSeenLengths, SizeOf(LSeenLengths), 0);
     while (LEnd < LCount) and (Result[LEnd].Link.Cue = LLink.Cue) and
       (Result[LEnd].Link.Given = LLink.Given) do
     begin
-      if Length(Result[LEnd].Link.Value) <= 1 then
+      LLen := Length(Result[LEnd].Link.Value);
+      if LLen <= 1 then
       begin
         LConcentration := LConcentration + Sqr(Result[LEnd].Probability);
       end
       else
       begin
         LOther := LOther + Sqr(Result[LEnd].Probability);
+        if (LLen <= High(LSeenLengths)) and not LSeenLengths[LLen] then
+        begin
+          LSeenLengths[LLen] := True;
+          Inc(LOtherCount);
+        end
+        else if LLen > High(LSeenLengths) then
+        begin
+          Inc(LOtherCount);
+        end;
       end;
       Inc(LEnd);
     end;
     if LConcentration = 0 then
     begin
-      LConcentration := Min(1.0, LOther);
+      LConcentration := Min(1.0, LOther / Max(1, LOtherCount));
+    end
+    else if LOtherCount > 0 then
+    begin
+      LConcentration := Min(LConcentration, LOther / LOtherCount);
     end;
     { Small-sample shrinkage is a preference for the more reliable tier.
       It never changes the support, conflict or stop counts of a link. }
     LTrials := Double(LLink.Support) + LLink.Conflict;
     LWeight := MatchWeight(LLink, APrompt, AContext) * LConcentration *
-      (LTrials / (LTrials + 0.025)) *
+      (LTrials / (LTrials + 0.25)) *
       (1 + 0.02 * (Length(LLink.Cue) + Length(LLink.Given)));
     for LIndex := LStart to LEnd - 1 do
     begin

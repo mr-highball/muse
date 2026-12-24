@@ -22,9 +22,12 @@ Model and revision IDs contain 1--128 lowercase ASCII characters from
 local storage, revision lifecycle code and remote peers. Learned
 island IDs remain revision-local positive integers. Object names are lowercase
 SHA-256 digests of their complete canonical bytes. Argo uses FPC's `fpsha256`
-implementation. A manifest records format version 2, model and revision IDs,
-island and link totals, maximum span length, and the digest and byte length of
-the ID and span index roots.
+implementation. A manifest records format version 2 (island-only) or version 3 (islands plus
+clouds), model and revision IDs, island and link totals, maximum span length,
+and the digest and byte length of the ID and span index roots. Version 3
+manifests append cloud and cloud-link totals, maximum cloud sequence byte
+length, and optional verified references for the cloud ID root and span-to-cloud
+root (empty iff `CloudCount = 0`).
 
 Filesystem boundaries pass absolute paths through `NativePath`. Windows uses
 the `\\?\` or `\\?\UNC\` extended-length form, so valid 128-character model
@@ -41,6 +44,29 @@ fields and the link's maximum cue distance. Numeric fields use fixed
 little-endian encoding. Strings and raw fields
 use a 32-bit byte length followed by exact bytes.
 
+When a revision includes clouds (`Length(Model.Clouds) > 0`), Argo writes
+format version 3 using four additional verified object formats stored in the
+same content-addressed `objects/<sha256>.argo` pool:
+
+- Cloud records (`ARGOCLD1`, version 3), packed up to 64 clouds per
+  `aokCloudPack` artifact (wire kind `'cloud'`, flushed before 64 MiB),
+  recording sequential cloud ID (`1..CloudCount`), level (`>= 1`), kind
+  (`ckSequence`, `ckContext`, `ckHybrid`), raw sequence bytes, support, signed
+  `DescriptionGain`, optional placed 3D coordinates (±1,000,000), member spans
+  with owning island IDs and weights (`0..1,000,000`), and directed cloud links
+  (`ConditionCloud`, `TargetCloud`, `TargetIsland`, `TargetSpan`, scope,
+  evidence counts, distance bounds, weight and hard/soft flag).
+- Cloud ID index (`ARGOCIR1` root / `ARGOCIL1` leaf, version 3), mapping each
+  cloud ID to its verified cloud pack and byte slice.
+- Span-to-cloud index (`ARGOSCR1` root / `ARGOSCL1` leaf, version 3), mapping
+  each sorted non-empty member span to its strictly ascending deduplicated list
+  of owning cloud IDs. `FindCloudsBySpan` queries this index directly without
+  opening any island artifact.
+
+Writing an island-only model (`Length(Model.Clouds) = 0`) still produces a
+bit-identical version 2 manifest and objects. `TArgoStore` reads both version 2
+and version 3 manifests (`OpenStatus = rsIncompatible` for other versions).
+
 A placed island appends exactly three signed 32-bit coordinates (`X`, `Y`,
 `Z`) after its links. Each coordinate is limited to ±1,000,000. An unplaced
 island appends no position bytes, preserving the compact v2 representation;
@@ -52,7 +78,10 @@ decoders accept only an absent suffix or the complete 12-byte suffix.
 write: positive unique island IDs, unique spans, existing link targets, link
 target ownership for every nonempty emitted value (empty terminal values
 represent end-of-reply links), required cues and nonnegative, consistent
-evidence counters. It writes content-addressed objects first, then publishes
+evidence counters. For cloud-bearing models (`WriteModel(..., AModel, ...)`),
+it also validates sequential cloud IDs (`1..CloudCount`), member island and
+span ownership, cloud-link target cloud/island/span validity and bounds before
+writing. It writes content-addressed objects first, then publishes
 the revision manifest with a non-overwriting atomic placement (`RenameFile` on
 Windows and `fpLink` + `fpUnlink` on POSIX). An existing revision is never
 replaced. Failure before publication leaves the previous revisions readable. It
@@ -63,12 +92,15 @@ safely.
 reader lifetime before loading the manifest. The transport constructor uses
 `IArgoRevisionPinTransport` when the peer supplies it.
 `OpenStatus` distinguishes missing, unavailable, damaged and incompatible data.
-`FindSpan`, `ReadIsland` and `ListIslandIDs` return the same status vocabulary
+`FindSpan`, `ReadIsland`, `ListIslandIDs`, `FindCloudsBySpan`, `ReadCloud` and
+`ListCloudIds` return the same status vocabulary
 and provide overloads with operation-local `out AError: String` details so
-concurrent readers on one store do not rely only on shared `LastError`. Manifest
-island counts are bounded against `CMaximumIslandItems` at open, and
-`ListIslandIDs` grows output incrementally from validated leaf entries. Paths
-and offsets do not cross the public reader boundary.
+concurrent readers on one store do not rely only on shared `LastError`.
+`HasClouds`, `CloudCount`, `CloudLinkCount` and `MaxCloudBytes` expose cloud
+manifest metadata (`False` / `0` on version 2 revisions). Manifest island and
+cloud counts are bounded against `CMaximumIslandItems` at open, and
+`ListIslandIDs` / `ListCloudIds` grow output incrementally from validated leaf
+entries. Paths and offsets do not cross the public reader boundary.
 
 The alternate constructor accepts `IArgoArtifactTransport`. The transport reads
 an exact revision, object kind, object ID and byte range with an expected total
@@ -79,8 +111,9 @@ and reachable object references needed by a remote allowlist.
 
 ## Cache, costs and validation
 
-Each reader has a bounded least-recently-used object cache and a separate
-decoded island cache with the same entry limit. A cached index page retains
+Each reader has a bounded least-recently-used object cache, a separate decoded
+island cache, and a separate decoded cloud cache with the same entry limit. A
+cached index page retains
 its decoded keys. Lookup uses binary search for both root ranges and leaf
 entries. Capacity zero disables reuse. Cache and statistics mutations share a
 short reader lock; blocking local or remote transport reads occur outside that
@@ -88,17 +121,22 @@ lock. `ClearCache` drops cached bytes
 without changing the pinned revision. `ResetStats` clears counters.
 
 `TArgoReadStats` reports manifest, page and artifact reads, transport bytes,
-decoded pages, decoded islands, cache hits, evictions and elapsed transport milliseconds. Cache
-hits do not add transport bytes. Damaged or incomplete content never enters the
-cache.
+decoded pages, decoded islands, cache hits, evictions and elapsed transport
+milliseconds, plus dedicated cloud counters (`CloudPageReads`,
+`CloudPackReads`, `CloudBytesRead`, `DecodedClouds`, `CloudCacheHits`) so
+cloud lookups never pollute island read accounting. Cache hits do not add
+transport bytes. Damaged or incomplete content never enters the cache.
 
-`FullValidation` explicitly walks both indexes and every island artifact, checks
-root-to-leaf range agreement, span ownership, link targets (including that each
-target island owns any nonempty emitted link value) and manifest totals,
-and verifies every referenced size and digest. Wrong-kind pages are rejected
-before cache admission. A damaged pack slice evicts that pack only, preserving
-unrelated warm entries. Normal reads remain demand-driven. Staging and publication
-should require full validation rather than making every request scan a model.
+`FullValidation` explicitly walks island and cloud indexes and every island and
+cloud artifact, checks root-to-leaf range agreement, span ownership, island
+link targets (including that each target island owns any nonempty emitted link
+value), bidirectional cloud-to-island member and link ownership, exact
+bidirectional parity between `ARGOSCL1` span-cloud leaves and cloud members,
+and manifest totals, and verifies every referenced size and digest. Wrong-kind
+pages are rejected before cache admission. A damaged island or cloud pack slice
+evicts that pack only, preserving unrelated warm entries. Normal reads remain
+demand-driven. Staging and publication should require full validation rather
+than making every request scan a model.
 
 ## Retention
 

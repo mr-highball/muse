@@ -14,6 +14,7 @@ uses
   cthreads,
   {$ENDIF}
   Classes,
+  Math,
   SysUtils,
   muse.checks,
   muse.learning,
@@ -669,13 +670,160 @@ begin
       'High-degree hub absorbed unrelated destinations');
     LData := LearnExamples(['ABCDEFGHIJKL', 'ABCDEFGHIJKL', 'KL'], LLimits);
     LRepeat := LearnExamples(['KL', 'ABCDEFGHIJKL', 'ABCDEFGHIJKL'], LLimits);
-    Check((LData.LargestIsland <= 4) and
-      (Length(LData.Islands) = Length(LRepeat.Islands)), 'Unbounded multi-byte chain');
+    if LWidth <= 2 then
+    begin
+      Check(LData.LargestIsland <= 4, 'Unbounded short-width chain');
+    end
+    else
+    begin
+      Check(LData.LargestIsland <= Min(128, Max(8, Ceil(Sqrt(Length(LData.Evidence))))),
+        'Multi-byte chain exceeded community bound');
+    end;
+    Check(Length(LData.Islands) = Length(LRepeat.Islands),
+      'Reordered evidence changed island count');
     for LIndex := 0 to High(LData.Islands) do
     begin
       Check((LData.Islands[LIndex].Spans[0] = LRepeat.Islands[LIndex].Spans[0]) and
         (IslandDistance(LData.Islands[LIndex].Position, LRepeat.Islands[LIndex].Position) = 0),
         'Reordered evidence changed the layout');
+    end;
+  end;
+end;
+
+procedure CheckMultiByteCeilingAndRelabeling;
+var
+  LLimits: TLearningLimits;
+  LData: TLearningResult;
+  LMapped: TLearningResult;
+  LIsland: TMuseIsland;
+  LSpan: RawByteString;
+  LPureMulti: Boolean;
+  LFoundLargeMulti: Boolean;
+  LExamples: array of RawByteString;
+  LRelabeled: array of RawByteString;
+  I: Integer;
+  J: Integer;
+  LP1: TIslandPosition;
+  LP2: TIslandPosition;
+  LP3: TIslandPosition;
+
+  function RelabelBytes(const AInput: RawByteString;
+    const AMask: Byte): RawByteString;
+  var
+    K: Integer;
+  begin
+    SetLength(Result, Length(AInput));
+    for K := 1 to Length(AInput) do
+    begin
+      Result[K] := AnsiChar(Byte(AInput[K]) xor AMask);
+    end;
+  end;
+
+  function IslandPosOf(const AResult: TLearningResult;
+    const ASpan: RawByteString): TIslandPosition;
+  var
+    LIdx: Integer;
+  begin
+    Check(FindIsland(AResult.Islands, ASpan, LIdx), 'Span missing: ' + ASpan);
+    Result := AResult.Islands[LIdx].Position;
+  end;
+
+  function IslandIdOf(const AResult: TLearningResult;
+    const ASpan: RawByteString): Cardinal;
+  var
+    LIdx: Integer;
+  begin
+    Check(FindIsland(AResult.Islands, ASpan, LIdx), 'Span missing: ' + ASpan);
+    Result := AResult.Islands[LIdx].Id;
+  end;
+
+begin
+  { 1. Dense recurring multi-byte phrase escapes the old <=4 pure-multi ceiling
+       while remaining bounded by LLimit. }
+  LLimits := DefaultLearningLimits;
+  LLimits.MaxSpan := 8;
+  LLimits.MaxDistance := 8;
+  SetLength(LExamples, 8);
+  for I := 0 to High(LExamples) do
+  begin
+    LExamples[I] := 'encyclopedia';
+  end;
+  LData := LearnExamples(LExamples, LLimits);
+  LFoundLargeMulti := False;
+  for LIsland in LData.Islands do
+  begin
+    if Length(LIsland.Spans) > 4 then
+    begin
+      LPureMulti := True;
+      for LSpan in LIsland.Spans do
+      begin
+        if Length(LSpan) < 2 then
+        begin
+          LPureMulti := False;
+          Break;
+        end;
+      end;
+      if LPureMulti then
+      begin
+        LFoundLargeMulti := True;
+        Break;
+      end;
+    end;
+  end;
+  Check(LFoundLargeMulti, 'Pure multi-byte phrase stayed trapped at <= 4 spans');
+  Check(LData.LargestIsland <= Min(128, Max(8, Ceil(Sqrt(Length(LData.Evidence))))),
+    'Multi-byte consolidation exceeded community limit');
+
+  { 2. Single-bridge 1D chain stays bounded at <= 4 spans. }
+  LLimits.MaxSpan := 1;
+  LLimits.MaxDistance := 4;
+  LData := LearnExamples(['ABCDEFGHIJKL', 'ABCDEFGHIJKL', 'ABCDEFGHIJKL',
+    'ABCDEFGHIJKL'], LLimits);
+  Check(LData.LargestIsland <= 4, '1D single-bridge chain exceeded 4 spans');
+
+  { 3. Balanced 50/50 twins keep identical 3D distance to anchor. }
+  LData := LearnExamples(['APX', 'APY', 'APX', 'APY'], LLimits);
+  LP1 := IslandPosOf(LData, 'A');
+  LP2 := IslandPosOf(LData, 'X');
+  LP3 := IslandPosOf(LData, 'Y');
+  Check(IslandDistance(LP1, LP2) = IslandDistance(LP1, LP3),
+    'Balanced 50/50 twins got unequal 3D distances from byte-hash bias');
+
+  { 4. One-to-one byte relabeling preserves island clusters and distances. }
+  SetLength(LExamples, 10);
+  for I := 0 to 6 do
+  begin
+    LExamples[I] := 'UABV';
+  end;
+  for I := 7 to 9 do
+  begin
+    LExamples[I] := 'UAC';
+  end;
+  SetLength(LRelabeled, Length(LExamples));
+  for I := 0 to High(LExamples) do
+  begin
+    LRelabeled[I] := RelabelBytes(LExamples[I], $5A);
+  end;
+  LData := LearnExamples(LExamples, LLimits);
+  LMapped := LearnExamples(LRelabeled, LLimits);
+  Check((Length(LData.Islands) = Length(LMapped.Islands)) and
+    (LData.LargestIsland = LMapped.LargestIsland) and
+    (LData.ConsolidationRounds = LMapped.ConsolidationRounds),
+    'Byte relabeling changed 1-byte island consolidation');
+  for I := 0 to High(LData.Evidence) do
+  begin
+    for J := I + 1 to High(LData.Evidence) do
+    begin
+      Check((IslandIdOf(LData, LData.Evidence[I].Span) =
+        IslandIdOf(LData, LData.Evidence[J].Span)) =
+        (IslandIdOf(LMapped, RelabelBytes(LData.Evidence[I].Span, $5A)) =
+        IslandIdOf(LMapped, RelabelBytes(LData.Evidence[J].Span, $5A))),
+        'Byte relabeling changed island membership partition');
+      Check(IslandDistance(IslandPosOf(LData, LData.Evidence[I].Span),
+        IslandPosOf(LData, LData.Evidence[J].Span)) =
+        IslandDistance(IslandPosOf(LMapped, RelabelBytes(LData.Evidence[I].Span, $5A)),
+        IslandPosOf(LMapped, RelabelBytes(LData.Evidence[J].Span, $5A))),
+        'Byte relabeling changed pairwise 3D island distances');
     end;
   end;
 end;
@@ -796,6 +944,7 @@ begin
   CheckLimits;
   CheckConsolidation;
   CheckSpatialLearning;
+  CheckMultiByteCeilingAndRelabeling;
   CheckSpatialArithmetic;
   if ParamCount = 1 then
   begin

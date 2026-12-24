@@ -340,17 +340,42 @@ begin
   end;
 end;
 
+function SameSamples(const ALeft, ARight: TMuseByteSamples): Boolean;
+var
+  LIndex: Integer;
+begin
+  if Length(ALeft) <> Length(ARight) then
+  begin
+    Exit(False);
+  end;
+  for LIndex := 0 to High(ALeft) do
+  begin
+    if Length(ALeft[LIndex]) <> Length(ARight[LIndex]) then
+    begin
+      Exit(False);
+    end;
+    if (Length(ALeft[LIndex]) > 0) and
+        not CompareMem(@ALeft[LIndex][0], @ARight[LIndex][0],
+        Length(ALeft[LIndex])) then
+    begin
+      Exit(False);
+    end;
+  end;
+  Result := True;
+end;
+
 procedure CheckStratifiedShuffle;
 var
   LChanged: Integer;
-  LIndex: Integer;
-  LOriginal: TMuseByteSamples;
-  LSeed: Cardinal;
-  LShuffled: TMuseByteSamples;
-  LShort: TMuseByteSamples;
-  LNul: TMuseByteSamples;
-  LPrevious: TMuseByteSamples;
   LDistinct: Integer;
+  LIndex: Integer;
+  LNul: TMuseByteSamples;
+  LOriginal: TMuseByteSamples;
+  LPrevious: TMuseByteSamples;
+  LSeed: Cardinal;
+  LShort: TMuseByteSamples;
+  LShuffled: TMuseByteSamples;
+  LTwoNul: TMuseByteSamples;
 begin
   SetLength(LOriginal, 20);
   for LIndex := 0 to High(LOriginal) do
@@ -412,14 +437,57 @@ begin
         (LShuffled[LIndex][1] = Ord('a')),
         'NUL-context shuffle changed local history');
     end;
-    if (Length(LPrevious) = 0) or
-      not CompareMem(@LPrevious[0][0], @LShuffled[0][0], 3) then
+    if (Length(LPrevious) = 0) or not SameSamples(LPrevious, LShuffled) then
     begin
       Inc(LDistinct);
     end;
     LPrevious := LShuffled;
   end;
   Check(LDistinct > 1, 'Multiple shuffle seeds produced one permutation');
+
+  SetLength(LTwoNul, 8);
+  LTwoNul[0] := BytesOf(#0#0'A');
+  LTwoNul[1] := BytesOf(#0#0'B');
+  LTwoNul[2] := BytesOf(#0#0'A');
+  LTwoNul[3] := BytesOf(#0#0'B');
+  LTwoNul[4] := BytesOf(#0#1'X');
+  LTwoNul[5] := BytesOf(#0#1'Y');
+  LTwoNul[6] := BytesOf(#0#1'X');
+  LTwoNul[7] := BytesOf(#0#1'Y');
+  LPrevious := nil;
+  LDistinct := 0;
+  for LSeed := 1 to 10 do
+  begin
+    LShuffled := ShuffleSampleOutcomes(LTwoNul, 3, LSeed);
+    CheckSameBytes(ByteHistogram(LTwoNul), ByteHistogram(LShuffled),
+      'Two-stratum NUL shuffle changed byte counts');
+    for LIndex := 0 to High(LShuffled) do
+    begin
+      Check(LShuffled[LIndex][0] = 0,
+        'Two-stratum NUL shuffle changed leading NUL byte');
+      if LIndex < 4 then
+      begin
+        Check((LShuffled[LIndex][1] = 0) and
+          ((LShuffled[LIndex][2] = Ord('A')) or
+          (LShuffled[LIndex][2] = Ord('B'))),
+          'Two-stratum NUL shuffle leaked across 00 00 and 00 01 strata');
+      end
+      else
+      begin
+        Check((LShuffled[LIndex][1] = 1) and
+          ((LShuffled[LIndex][2] = Ord('X')) or
+          (LShuffled[LIndex][2] = Ord('Y'))),
+          'Two-stratum NUL shuffle leaked across 00 01 and 00 00 strata');
+      end;
+    end;
+    if (Length(LPrevious) = 0) or not SameSamples(LPrevious, LShuffled) then
+    begin
+      Inc(LDistinct);
+    end;
+    LPrevious := LShuffled;
+  end;
+  Check(LDistinct > 1,
+    'Two-stratum NUL shuffle seeds produced one permutation');
 end;
 
 procedure RunSelfTest;

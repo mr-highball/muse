@@ -208,6 +208,44 @@ begin
     (Predict(LModel, 'B..P', nil)[0].Link.Given = '') and
     (Predict(LModel, 'P', ['B'])[0].Link.Given = ''),
     'Fixed-lag condition matched a shifted or cross-frame occurrence');
+
+  { Symmetric equidistant 50/50 placed control stays exact 0.50/0.50. }
+  SetLength(LModel[2].Links, 2);
+  LModel[2].Links[0].Support := 1;
+  LModel[2].Links[0].Conflict := 1;
+  LModel[2].Links[0].Stops := 1;
+  LModel[2].Links[1].Support := 1;
+  LModel[2].Links[1].Conflict := 1;
+  LModel[2].Links[1].Stops := 1;
+  LModel[0].Position.Z := 500000;
+  LModel[3].Position.Z := 0;
+  LModel[4].Position.Z := 1000000;
+  LRanking := RankCandidates(LModel, 'AP', nil, ['X', 'Y']);
+  Check((LRanking.LogScores[0] = LRanking.LogScores[1]) and
+    (LRanking.Scores[0] = LRanking.Scores[1]) and
+    (Abs(LRanking.Scores[0] - 0.5) < 1e-9) and
+    (Abs(LRanking.Scores[1] - 0.5) < 1e-9),
+    'Equidistant placed 50/50 control acquired asymmetric bias');
+
+  { Strict 52:48 learned majority must never be inverted by opposite extreme
+    positions, regardless of which candidate sits at distance 0. }
+  LModel[2].Links[0].Support := 52;
+  LModel[2].Links[0].Conflict := 48;
+  LModel[2].Links[0].Stops := 52;
+  LModel[2].Links[1].Support := 48;
+  LModel[2].Links[1].Conflict := 52;
+  LModel[2].Links[1].Stops := 48;
+  LModel[0].Position.Z := 0;
+  LModel[3].Position.Z := 1000000;
+  LModel[4].Position.Z := 0;
+  LRanking := RankCandidates(LModel, 'AP', nil, ['X', 'Y']);
+  Check((LRanking.Winner = 0) and (LRanking.Scores[0] > LRanking.Scores[1]),
+    'Position bias inverted a 52:48 majority');
+  LModel[3].Position.Z := 0;
+  LModel[4].Position.Z := 1000000;
+  LRanking := RankCandidates(LModel, 'AP', nil, ['X', 'Y']);
+  Check((LRanking.Winner = 0) and (LRanking.Scores[0] > LRanking.Scores[1]),
+    'Swapped positions inverted a 52:48 majority');
 end;
 
 procedure CheckConditions;
@@ -282,6 +320,38 @@ begin
     ['X', 'Y', 'Z']);
   Check((LRanking.Winner = 1) and (LRanking.Scores[1] > LRanking.Scores[0]),
     'One-shot condition overrode a high-support exact cue');
+
+  { Calibrated shrinkage P2-L4(a) and P2-L4(b): 850:150 8B prompt cue and
+    750:250 16B context cue must both beat 1-shot coincidences. }
+  SetLength(LChoices, 1001);
+  for LIndex := 0 to 849 do
+  begin
+    LChoices[LIndex] := '12345678Y';
+  end;
+  for LIndex := 850 to 999 do
+  begin
+    LChoices[LIndex] := '12345678Z';
+  end;
+  LChoices[1000] := 'z~8X';
+  LModel := Train(LChoices, 8, 8);
+  LRanking := RankCandidates(LModel, 'z12345678', nil, ['X', 'Y', 'Z']);
+  Check((LRanking.Winner = 1) and (LRanking.Scores[1] > LRanking.Scores[0]),
+    'One-shot prompt coincidence beat 850:150 8-byte cue');
+
+  for LIndex := 0 to 749 do
+  begin
+    LChoices[LIndex] := '0123456789abcdefY';
+  end;
+  for LIndex := 750 to 999 do
+  begin
+    LChoices[LIndex] := '0123456789abcdefZ';
+  end;
+  LChoices[1000] := 'z~fX';
+  LModel := Train(LChoices, 16, 16);
+  LRanking := RankCandidates(LModel, '0123456789abcdef', ['z'],
+    ['X', 'Y', 'Z']);
+  Check((LRanking.Winner = 1) and (LRanking.Scores[1] > LRanking.Scores[0]),
+    'One-shot context coincidence beat 750:250 16-byte cue');
   LModel := Train(['APCD', 'BPCE'], 2, 4);
   LRanking := RankCandidates(LModel, 'AP', nil, ['CD', 'CE']);
   Check((LRanking.Scores[0] > 0) and (LRanking.Scores[1] = 0),

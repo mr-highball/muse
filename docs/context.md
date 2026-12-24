@@ -71,15 +71,24 @@ read status and budget in diagnostics, away from transcript bytes.
 
 ## Persistence and validation
 
-Snapshot version 3 is length-delimited and binary-safe, including NUL and high
+Snapshot version 4 is length-delimited and binary-safe, including NUL and high
 bytes. The encoder grows its buffer geometrically and the decoder copies byte
-ranges in blocks. Limits are 4,096 frames, 65,536 graph nodes/domain entries and
-16 MiB encoded bytes.
+ranges in blocks. Limits are 4,096 frames, 65,536 graph nodes/domain entries,
+64 cloud dependencies per node, 256 active clouds per graph and 16 MiB encoded
+bytes.
 
-Version 3 adds the search-limit diagnostic and a persisted neutral-rebind
-marker. A snapshot is accepted only when its complete encoding, including the
-68-byte `ctx-*` reference, fits the byte limit. Decode, store, continuation and
-rebinding share the same graph, frame, identity and option validation.
+Version 4 extends version 3 by persisting per-node cloud bindings (`CloudId`,
+`PriorCloudId`, `CloudDependencies`), graph cloud metadata (`ActiveClouds`,
+`CloudReads`, `CloudLimited`), and `CloudLookup`/`CloudMask` options.
+`DecodeContextSnapshot`, `TContextStore.Add`, `ContinueContext` and
+`RebindContext` continue to accept version 3 snapshots (validating v3 `ctx-*`
+digests using the v3 encoding and defaulting cloud fields to empty/disabled).
+On cross-revision `ContinueContext` or `RebindContext`, revision-local cloud
+and island bindings are stripped and reconstructed solely from immutable
+authored frame bytes; neutral rebinds carry empty `Nodes` and `ActiveClouds`.
+A snapshot is accepted only when its complete encoding, including the 68-byte
+`ctx-*` reference, fits the byte limit. Decode, store, continuation and
+rebinding share the same graph, frame, cloud, identity and option validation.
 
 The `ctx-*` reference is SHA-256 over a canonical encoding with the reference
 field empty. Decode and `TContextStore.Add` recompute it. They also reject:
@@ -90,10 +99,10 @@ field empty. Decode and `TContextStore.Add` recompute it. They also reject:
 - graph/snapshot identity disagreement, invalid enums, trailing bytes, and
   malformed frame order.
 
-Earlier snapshot versions are intentionally not interpreted as version 3
+Earlier snapshot versions below version 3 are intentionally not interpreted
 because they lack fields required to prove the current invariants. A service
-upgrading old data should replay its original authored turns against a pinned
-revision and publish a new version 3 snapshot.
+upgrading pre-v3 data should replay its original authored turns against a pinned
+revision and publish a new version 4 snapshot.
 
 Snapshots and store reads are deep copies, so sibling branches cannot mutate a
 parent or one another. The in-memory store is neither an account boundary nor

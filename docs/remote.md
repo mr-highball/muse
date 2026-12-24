@@ -100,8 +100,13 @@ The peer reads a six-field UTF-8 file into an exact-key index.
 revision-v3|island-bridge|island|bridge.island|20|<sha256>
 ```
 
-The fields are revision ID, object ID, kind, root-relative path, exact size and
-SHA-256. Paths remain private to the peer. Generate the allowlist and its
+The fields are revision ID, object ID, kind (`manifest`, `index`, `island` or
+`cloud`), root-relative path, exact size and SHA-256. Paths remain private to
+the peer. Version 3 cloud-bearing revisions export their cloud index pages as
+`index` and cloud packs (`ARGOCLD1`) as `cloud`, using the same SHA-256
+verification, caching, pinning, multi-revision reload and collection rules as
+island packs. Version 2 and version 3 revisions can be exported and served
+simultaneously from one peer allowlist. Generate the allowlist and its
 manifest trust anchor only from a fully validated immutable revision:
 
 ```powershell
@@ -155,9 +160,11 @@ The test starts real loopback peer processes and covers exact retrieval,
 authorization failure, missing and wrong revision IDs, trusted-manifest
 mismatch, a corrupted server file, cancellation, read timeout and disconnect.
 It also checks management protocol enforcement, post-authorization audit
-privacy, pin-safe failed reload recovery, duplicate export rejection, and
-simultaneous v1/v2 readers served by one multi-revision allowlist. It rejects a
-direct non-loopback HTTPS endpoint. The final case opens a
+privacy, pin-safe failed reload recovery, duplicate export rejection,
+simultaneous v1/v2 and v2/v3 cloud-bearing readers served by one multi-revision
+allowlist, remote verified `FindCloudsBySpan`/`ReadCloud` (with zero island
+opens and zero network requests on warm repeat) and corrupted cloud pack
+rejection. It rejects a direct non-loopback HTTPS endpoint. The final case opens a
 real `TArgoStore` over the remote transport, performs a two-island generation,
 compares output and decision graph with a local store and fully validates the
 remote revision.

@@ -165,8 +165,14 @@ begin
   begin
     Result := 'island';
   end
+  else if LMagic = 'ARGOCLD1' then
+  begin
+    Result := 'cloud';
+  end
   else if (Copy(LMagic, 1, 6) = 'ARGOID') or
-      (Copy(LMagic, 1, 6) = 'ARGOSP') then
+      (Copy(LMagic, 1, 6) = 'ARGOSP') or
+      (Copy(LMagic, 1, 6) = 'ARGOCI') or
+      (Copy(LMagic, 1, 6) = 'ARGOSC') then
   begin
     Result := 'index';
   end
@@ -1625,6 +1631,303 @@ begin
     'Corrupt pin record did not fail closed');
 end;
 
+procedure CheckCloudPeerV3(const APeerPath, ARuntime, ATokenFile: String);
+var
+  LAllowlist: String;
+  LAllowLines: TStringList;
+  LAnchorV2: TArgoRemoteTrustAnchor;
+  LAnchorV2Path: String;
+  LAnchorV3: TArgoRemoteTrustAnchor;
+  LAnchorV3Path: String;
+  LBeforeMetrics: TArgoRemoteMetrics;
+  LBeforeStats: TArgoReadStats;
+  LClient: TArgoRemoteClient;
+  LCloud: TMuseCloud;
+  LCloudIds: TCloudIds;
+  LCorruptPeer: TProcess;
+  LCorruptReader: TArgoStore;
+  LCorruptResult: TArgoRemoteResult;
+  LCorruptTransport: IArgoArtifactTransport;
+  LError: String;
+  LHasCloudKind: Boolean;
+  LIndex: Integer;
+  LIsland: TMuseIsland;
+  LModelV2: TMuseModel;
+  LModelV3: TMuseModel;
+  LPackBytes: TBytes;
+  LPackID: String;
+  LPackPath: String;
+  LPackSize: Int64;
+  LPeer: TProcess;
+  LPinRecords: TArgoPinInfos;
+  LRefs: TArgoArtifactReferences;
+  LRemoteV2: TArgoStore;
+  LRemoteV3: TArgoStore;
+  LRemoved: Integer;
+  LRoot: String;
+  LStats: TArgoReadStats;
+  LTransportV2: IArgoArtifactTransport;
+  LTransportV3: IArgoArtifactTransport;
+  LTransportV3Obj: TArgoRemoteArtifactTransport;
+begin
+  LRoot := IncludeTrailingPathDelimiter(ARuntime) + 'cloud-peer-' +
+    IntToStr(GetTickCount64);
+  LAllowlist := LRoot + '-allowlist.txt';
+  LAnchorV2Path := LRoot + '-v2.anchor';
+  LAnchorV3Path := LRoot + '-v3.anchor';
+
+  LModelV2 := Default(TMuseModel);
+  SetLength(LModelV2.Islands, 2);
+  LModelV2.Islands[0].Id := 1;
+  SetLength(LModelV2.Islands[0].Spans, 1);
+  LModelV2.Islands[0].Spans[0] := 'cr';
+  LModelV2.Islands[1].Id := 2;
+  SetLength(LModelV2.Islands[1].Spans, 1);
+  LModelV2.Islands[1].Spans[0] := 'wings';
+
+  LModelV3 := LModelV2;
+  SetLength(LModelV3.Clouds, 2);
+  LModelV3.Clouds[0].Id := 1;
+  LModelV3.Clouds[0].Level := 1;
+  LModelV3.Clouds[0].Kind := ckSequence;
+  LModelV3.Clouds[0].Sequence := 'crane';
+  LModelV3.Clouds[0].Position.Placed := True;
+  LModelV3.Clouds[0].Position.X := 11;
+  LModelV3.Clouds[0].Position.Y := -22;
+  LModelV3.Clouds[0].Position.Z := 33;
+  LModelV3.Clouds[0].Support := 8;
+  LModelV3.Clouds[0].DescriptionGain := 120;
+  SetLength(LModelV3.Clouds[0].Members, 1);
+  LModelV3.Clouds[0].Members[0].Span := 'cr';
+  LModelV3.Clouds[0].Members[0].IslandId := 1;
+  LModelV3.Clouds[0].Members[0].Ordinal := 0;
+  LModelV3.Clouds[0].Members[0].Support := 8;
+  LModelV3.Clouds[0].Members[0].Trials := 10;
+  LModelV3.Clouds[0].Members[0].Weight := 900000;
+  SetLength(LModelV3.Clouds[0].Links, 1);
+  LModelV3.Clouds[0].Links[0].ConditionCloud := 2;
+  LModelV3.Clouds[0].Links[0].TargetCloud := 2;
+  LModelV3.Clouds[0].Links[0].TargetIsland := 2;
+  LModelV3.Clouds[0].Links[0].TargetSpan := 'wings';
+  LModelV3.Clouds[0].Links[0].Scope := clsPrompt;
+  LModelV3.Clouds[0].Links[0].Support := 7;
+  LModelV3.Clouds[0].Links[0].Conflict := 1;
+  LModelV3.Clouds[0].Links[0].Trials := 8;
+  LModelV3.Clouds[0].Links[0].MinDistance := 1;
+  LModelV3.Clouds[0].Links[0].MaxDistance := 12;
+  LModelV3.Clouds[0].Links[0].Weight := 875000;
+  LModelV3.Clouds[0].Links[0].Hard := True;
+
+  LModelV3.Clouds[1].Id := 2;
+  LModelV3.Clouds[1].Level := 1;
+  LModelV3.Clouds[1].Kind := ckContext;
+  LModelV3.Clouds[1].Sequence := '';
+  LModelV3.Clouds[1].Support := 6;
+  LModelV3.Clouds[1].DescriptionGain := 40;
+  SetLength(LModelV3.Clouds[1].Members, 2);
+  LModelV3.Clouds[1].Members[0].Span := 'cr';
+  LModelV3.Clouds[1].Members[0].IslandId := 1;
+  LModelV3.Clouds[1].Members[0].Ordinal := -1;
+  LModelV3.Clouds[1].Members[0].Support := 6;
+  LModelV3.Clouds[1].Members[0].Trials := 8;
+  LModelV3.Clouds[1].Members[0].Weight := 750000;
+  LModelV3.Clouds[1].Members[1].Span := 'wings';
+  LModelV3.Clouds[1].Members[1].IslandId := 2;
+  LModelV3.Clouds[1].Members[1].Ordinal := -1;
+  LModelV3.Clouds[1].Members[1].Support := 6;
+  LModelV3.Clouds[1].Members[1].Trials := 8;
+  LModelV3.Clouds[1].Members[1].Weight := 750000;
+
+  Check(TArgoWriter.WriteModel(LRoot, 'cloud-peer', 'rev-v2', LModelV2,
+    LError), LError);
+  Check(TArgoWriter.WriteModel(LRoot, 'cloud-peer', 'rev-v3', LModelV3,
+    LError), LError);
+  Check(ExportArgoPeerRevisions(LRoot, ['rev-v2', 'rev-v3'], 'rev-v2',
+    LAllowlist, LAnchorV2Path, LAnchorV2, LError), LError);
+  Check(ExportArgoPeerRevisions(LRoot, ['rev-v2', 'rev-v3'], 'rev-v3',
+    LAllowlist, LAnchorV3Path, LAnchorV3, LError), LError);
+
+  LHasCloudKind := False;
+  LAllowLines := TStringList.Create;
+  try
+    LAllowLines.LoadFromFile(LAllowlist);
+    for LIndex := 0 to LAllowLines.Count - 1 do
+    begin
+      if Pos('|cloud|', LAllowLines[LIndex]) > 0 then
+      begin
+        LHasCloudKind := True;
+        Break;
+      end;
+    end;
+  finally
+    LAllowLines.Free;
+  end;
+  Check(LHasCloudKind, 'Exported v3 peer allowlist omitted cloud kind');
+
+  LPeer := StartPeer(APeerPath, LRoot, LAllowlist, ATokenFile, TestPort(8), 0);
+  try
+    LTransportV2 := TArgoRemoteArtifactTransport.Create(
+      Client(TestPort(8), CToken), LAnchorV2.RevisionID,
+      LAnchorV2.ManifestSize, LAnchorV2.ManifestDigest, True);
+    LTransportV3Obj := TArgoRemoteArtifactTransport.Create(
+      Client(TestPort(8), CToken), LAnchorV3.RevisionID,
+      LAnchorV3.ManifestSize, LAnchorV3.ManifestDigest, True);
+    LTransportV3 := LTransportV3Obj;
+    LRemoteV2 := TArgoStore.Create('rev-v2', LTransportV2, 8);
+    LRemoteV3 := TArgoStore.Create('rev-v3', LTransportV3, 16);
+    try
+      Check((LRemoteV2.OpenStatus = rsReady) and (not LRemoteV2.HasClouds) and
+        (LRemoteV2.CloudCount = 0) and
+        (LRemoteV2.FindCloudsBySpan('cr', LCloudIds, LError) = rsMissing) and
+        (LRemoteV2.ReadIsland(1, LIsland, LError) = rsReady) and
+        (LRemoteV2.FullValidation(LError) = rsReady),
+        'Remote v2 store failed alongside v3: ' + LError);
+
+      Check((LRemoteV3.OpenStatus = rsReady) and
+        (LRemoteV3.FormatVersion = ArgoCloudFormatVersion) and
+        LRemoteV3.HasClouds and (LRemoteV3.CloudCount = 2),
+        'Remote v3 store failed to open clouds: ' + LRemoteV3.LastError);
+      LRemoteV3.ResetStats;
+      Check((LRemoteV3.FindCloudsBySpan('cr', LCloudIds, LError) = rsReady) and
+        (Length(LCloudIds) = 2) and (LCloudIds[0] = 1) and
+        (LCloudIds[1] = 2), 'Remote FindCloudsBySpan failed: ' + LError);
+      LStats := LRemoteV3.Stats;
+      Check((LStats.PageReads = 0) and (LStats.ArtifactReads = 0) and
+        (LStats.DecodedIslands = 0) and (LStats.CloudPageReads = 2),
+        'Remote FindCloudsBySpan opened islands or missed cloud stats');
+      Check((LRemoteV3.ReadCloud(1, LCloud, LError) = rsReady) and
+        (LCloud.Sequence = 'crane') and LCloud.Position.Placed and
+        (LCloud.Position.X = 11) and (LCloud.Links[0].ConditionCloud = 2) and
+        LCloud.Links[0].Hard,
+        'Remote ReadCloud did not preserve cloud payload: ' + LError);
+      Check((LRemoteV3.Stats.ArtifactReads = 0) and
+        (LRemoteV3.Stats.DecodedIslands = 0) and
+        (LRemoteV3.Stats.CloudPackReads = 1) and
+        (LRemoteV3.Stats.DecodedClouds = 1),
+        'Remote ReadCloud opened islands or miscounted packs');
+      Check((LRemoteV3.ListCloudIds(LCloudIds, LError) = rsReady) and
+        (Length(LCloudIds) = 2), 'Remote ListCloudIds failed: ' + LError);
+
+      { Warm repeat must incur zero network attempts and zero network bytes. }
+      LBeforeMetrics := LTransportV3Obj.Metrics;
+      LBeforeStats := LRemoteV3.Stats;
+      Check((LRemoteV3.FindCloudsBySpan('cr', LCloudIds, LError) = rsReady) and
+        (LRemoteV3.ReadCloud(1, LCloud, LError) = rsReady), LError);
+      Check((LTransportV3Obj.Metrics.Attempts = LBeforeMetrics.Attempts) and
+        (LTransportV3Obj.Metrics.NetworkBytes = LBeforeMetrics.NetworkBytes) and
+        (LRemoteV3.Stats.CloudCacheHits > LBeforeStats.CloudCacheHits),
+        'Warm remote cloud read hit the network');
+      Check(LRemoteV3.FullValidation(LError) = rsReady,
+        'Remote v3 FullValidation failed: ' + LError);
+
+      { Reload dropping pinned rev-v2 must fail with 409 (arsWrongRevision). }
+      Check(ExportArgoPeerRevisions(LRoot, ['rev-v3'], 'rev-v3', LAllowlist,
+        LAnchorV3Path, LAnchorV3, LError), LError);
+      LClient := Client(TestPort(8), CToken);
+      try
+        Check(LClient.ReloadPeer(LError) = arsWrongRevision,
+          'Reload dropped actively pinned v2 revision');
+      finally
+        LClient.Free;
+      end;
+
+      { Release v2 reader -> reload, remove v2, collect while v3 stays pinned. }
+      LRemoteV2.Free;
+      LRemoteV2 := nil;
+      LTransportV2 := nil;
+      LClient := Client(TestPort(8), CToken);
+      try
+        Check(LClient.ReloadPeer(LError) = arsAvailable,
+          'Reload failed after v2 release: ' + LError);
+      finally
+        LClient.Free;
+      end;
+      Check(TArgoWriter.RemoveRevision(LRoot, 'rev-v2', LError), LError);
+      Check(TArgoWriter.CollectUnreferencedArtifacts(LRoot, ['rev-v3'],
+        LRemoved, LError), LError);
+      LRemoteV3.ClearCache;
+      Check((LRemoteV3.ReadCloud(2, LCloud, LError) = rsReady) and
+        (LCloud.Kind = ckContext),
+        'Pinned v3 remote cloud failed after v2 retirement: ' + LError);
+    finally
+      LRemoteV2.Free;
+      LRemoteV3.Free;
+      LTransportV2 := nil;
+      LTransportV3 := nil;
+    end;
+    Check(TArgoWriter.ListPinRecords(LRoot, LPinRecords, LError) and
+      (Length(LPinRecords) = 0), 'Cloud peer test leaked a pin record');
+
+    { Corrupted cloud payload in transit must fail as arsDamaged with 0 bytes. }
+    Check(TArgoWriter.ListRevisionObjects(LRoot, 'rev-v3', LRefs, LError) =
+      rsReady, LError);
+    LPackPath := '';
+    LPackID := '';
+    LPackSize := 0;
+    for LIndex := 0 to High(LRefs) do
+    begin
+      if LRefs[LIndex].Kind = aokCloudPack then
+      begin
+        LPackID := LRefs[LIndex].ObjectID;
+        LPackSize := LRefs[LIndex].Size;
+        LPackPath := IncludeTrailingPathDelimiter(LRoot) + 'objects' +
+          DirectorySeparator + LPackID + '.argo';
+        Break;
+      end;
+    end;
+    Check(LPackPath <> '', 'Could not locate v3 cloud pack for corruption');
+    LCorruptPeer := StartPeer(APeerPath, LRoot, LAllowlist, ATokenFile,
+      TestPort(9), 0, 'corrupt-body');
+    try
+      LClient := Client(TestPort(9), CToken);
+      try
+        LCorruptResult := LClient.FetchObject('rev-v3', LPackID, 'cloud',
+          LPackSize, LPackID);
+        Check((LCorruptResult.Status = arsDamaged) and
+          (Length(LCorruptResult.Bytes) = 0),
+          'In-transit corrupted cloud pack was not rejected as arsDamaged');
+      finally
+        LClient.Free;
+      end;
+    finally
+      LCorruptPeer.Terminate(0);
+      LCorruptPeer.WaitOnExit;
+      LCorruptPeer.Free;
+    end;
+
+    { On-disk corrupted cloud pack on peer must fail closed and never cache. }
+    LPackBytes := LoadBytes(LPackPath);
+    LPackBytes[Length(LPackBytes) - 1] :=
+      LPackBytes[Length(LPackBytes) - 1] xor $FF;
+    SaveBytes(LPackPath, LPackBytes);
+
+    LCorruptTransport := TArgoRemoteArtifactTransport.Create(
+      Client(TestPort(8), CToken), LAnchorV3.RevisionID,
+      LAnchorV3.ManifestSize, LAnchorV3.ManifestDigest, True);
+    LCorruptReader := TArgoStore.Create('rev-v3', LCorruptTransport, 8);
+    try
+      Check(LCorruptReader.OpenStatus = rsReady, LCorruptReader.LastError);
+      Check(LCorruptReader.ReadCloud(1, LCloud, LError) = rsUnavailable,
+        'Tampered on-disk peer cloud pack was not refused by peer');
+      LBeforeStats := LCorruptReader.Stats;
+      Check((LBeforeStats.CloudPackReads = 0) and
+        (LBeforeStats.DecodedClouds = 0),
+        'Refused remote cloud pack counted as decoded or admitted');
+      Check((LCorruptReader.ReadCloud(1, LCloud, LError) = rsUnavailable) and
+        (LCorruptReader.Stats.CloudPackReads = 0) and
+        (LCorruptReader.Stats.DecodedClouds = 0),
+        'Refused remote cloud pack was cached across calls');
+    finally
+      LCorruptReader.Free;
+      LCorruptTransport := nil;
+    end;
+  finally
+    LPeer.Terminate(0);
+    LPeer.WaitOnExit;
+    LPeer.Free;
+  end;
+end;
+
 var
   LRuntime: String;
   LObjectPath: String;
@@ -1684,6 +1987,7 @@ begin
   CheckIdempotentPinReplayAndRestart(LPeerPath, LRuntime, LTokenFile);
   CheckReloadNonBlockingAndTransportErrors(LPeerPath, LRuntime, LTokenFile);
   CheckStorageLeaseAndCorruptPins(LRuntime);
+  CheckCloudPeerV3(LPeerPath, LRuntime, LTokenFile);
   WriteLn('remote-bytes=', Length(LBytes), ' sha256=', LDigest);
   WriteLn('remote-parity=output+decision-graph');
   WriteLn('PASS Muse remote Argo');

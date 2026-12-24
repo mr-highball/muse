@@ -204,7 +204,7 @@ begin
     'manifest.argo', fmOpenReadWrite or fmShareDenyWrite);
   try
     LFile.Position := 8;
-    LBytes[0] := ArgoFormatVersion + 1;
+    LBytes[0] := ArgoCloudFormatVersion + 1;
     LBytes[1] := 0;
     LBytes[2] := 0;
     LBytes[3] := 0;
@@ -1334,6 +1334,732 @@ begin
   end;
 end;
 
+function ReadWholeFileBytes(const APath: String): TBytes;
+var
+  LFile: TFileStream;
+begin
+  Result := nil;
+  LFile := TFileStream.Create(NativePath(APath),
+    fmOpenRead or fmShareDenyWrite);
+  try
+    SetLength(Result, LFile.Size);
+    if LFile.Size > 0 then
+    begin
+      LFile.ReadBuffer(Result[0], LFile.Size);
+    end;
+  finally
+    LFile.Free;
+  end;
+end;
+
+procedure WriteWholeFileBytes(const APath: String; const ABytes: TBytes);
+var
+  LFile: TFileStream;
+begin
+  LFile := TFileStream.Create(NativePath(APath), fmCreate);
+  try
+    if Length(ABytes) > 0 then
+    begin
+      LFile.WriteBuffer(ABytes[0], Length(ABytes));
+    end;
+  finally
+    LFile.Free;
+  end;
+end;
+
+function ObjectMagicOf(const ARoot, AObjectID: String): RawByteString;
+var
+  LBytes: TBytes;
+begin
+  LBytes := ReadWholeFileBytes(IncludeTrailingPathDelimiter(ARoot) +
+    'objects' + DirectorySeparator + AObjectID + '.argo');
+  if Length(LBytes) < 8 then
+  begin
+    Exit('');
+  end;
+  SetLength(Result, 8);
+  Move(LBytes[0], Result[1], 8);
+end;
+
+function FindObjectByMagic(const ARoot: String;
+  const AReferences: TArgoArtifactReferences; const AKind: TArgoObjectKind;
+  const AMagic: RawByteString; out ARef: TArgoArtifactReference): Boolean;
+var
+  LItem: TArgoArtifactReference;
+begin
+  ARef := Default(TArgoArtifactReference);
+  for LItem in AReferences do
+  begin
+    if (LItem.Kind = AKind) and
+        (ObjectMagicOf(ARoot, LItem.ObjectID) = AMagic) then
+    begin
+      ARef := LItem;
+      Exit(True);
+    end;
+  end;
+  Result := False;
+end;
+
+function ReplaceBytePattern(var ABytes: TBytes;
+  const AOld, ANew: array of Byte): Boolean;
+var
+  LIndex: Integer;
+begin
+  Result := False;
+  if (Length(AOld) = 0) or (Length(AOld) <> Length(ANew)) then
+  begin
+    Exit;
+  end;
+  for LIndex := 0 to Length(ABytes) - Length(AOld) do
+  begin
+    if CompareByte(ABytes[LIndex], AOld[0], Length(AOld)) = 0 then
+    begin
+      Move(ANew[0], ABytes[LIndex], Length(ANew));
+      Exit(True);
+    end;
+  end;
+end;
+
+function ReplaceAllBytePatterns(var ABytes: TBytes;
+  const AOld, ANew: array of Byte): Boolean;
+var
+  LIndex: Integer;
+begin
+  Result := False;
+  if (Length(AOld) = 0) or (Length(AOld) <> Length(ANew)) then
+  begin
+    Exit;
+  end;
+  LIndex := 0;
+  while LIndex <= Length(ABytes) - Length(AOld) do
+  begin
+    if CompareByte(ABytes[LIndex], AOld[0], Length(AOld)) = 0 then
+    begin
+      Move(ANew[0], ABytes[LIndex], Length(ANew));
+      Result := True;
+      Inc(LIndex, Length(ANew));
+    end
+    else
+    begin
+      Inc(LIndex);
+    end;
+  end;
+end;
+
+function RehashChildRef(const ARoot, AParentID, AOldChildID,
+  ANewChildID: String; const AOldSize, ANewSize: Int64): String;
+var
+  LNew: array[0..71] of Byte;
+  LOld: array[0..71] of Byte;
+  LParent: TBytes;
+begin
+  LParent := ReadWholeFileBytes(IncludeTrailingPathDelimiter(ARoot) +
+    'objects' + DirectorySeparator + AParentID + '.argo');
+  Move(AOldChildID[1], LOld[0], 64);
+  Move(ANewChildID[1], LNew[0], 64);
+  Move(AOldSize, LOld[64], 8);
+  Move(ANewSize, LNew[64], 8);
+  Check(ReplaceAllBytePatterns(LParent, LOld, LNew),
+    'Parent object did not reference expected child');
+  Result := ArgoSha256(LParent);
+  WriteWholeFileBytes(IncludeTrailingPathDelimiter(ARoot) + 'objects' +
+    DirectorySeparator + Result + '.argo', LParent);
+end;
+
+function MakeCloudFixtureModel: TMuseModel;
+begin
+  Result := Default(TMuseModel);
+  SetLength(Result.Islands, 4);
+  Result.Islands[0].Id := 1;
+  SetLength(Result.Islands[0].Spans, 1);
+  Result.Islands[0].Spans[0] := 'cr';
+  Result.Islands[1].Id := 2;
+  SetLength(Result.Islands[1].Spans, 1);
+  Result.Islands[1].Spans[0] := 'an';
+  Result.Islands[2].Id := 3;
+  SetLength(Result.Islands[2].Spans, 1);
+  Result.Islands[2].Spans[0] := 'e';
+  Result.Islands[3].Id := 4;
+  SetLength(Result.Islands[3].Spans, 2);
+  Result.Islands[3].Spans[0] := 'marsh';
+  Result.Islands[3].Spans[1] := 'wings';
+
+  SetLength(Result.Clouds, 3);
+  Result.Clouds[0].Id := 1;
+  Result.Clouds[0].Level := 1;
+  Result.Clouds[0].Kind := ckSequence;
+  Result.Clouds[0].Sequence := 'crane';
+  Result.Clouds[0].Position.Placed := True;
+  Result.Clouds[0].Position.X := -10;
+  Result.Clouds[0].Position.Y := 20;
+  Result.Clouds[0].Position.Z := -30;
+  Result.Clouds[0].Support := 12;
+  Result.Clouds[0].DescriptionGain := 345;
+  SetLength(Result.Clouds[0].Members, 3);
+  Result.Clouds[0].Members[0].Span := 'cr';
+  Result.Clouds[0].Members[0].IslandId := 1;
+  Result.Clouds[0].Members[0].Ordinal := 0;
+  Result.Clouds[0].Members[0].Support := 12;
+  Result.Clouds[0].Members[0].Trials := 14;
+  Result.Clouds[0].Members[0].Weight := 900000;
+  Result.Clouds[0].Members[1].Span := 'an';
+  Result.Clouds[0].Members[1].IslandId := 2;
+  Result.Clouds[0].Members[1].Ordinal := 1;
+  Result.Clouds[0].Members[1].Support := 12;
+  Result.Clouds[0].Members[1].Trials := 14;
+  Result.Clouds[0].Members[1].Weight := 850000;
+  Result.Clouds[0].Members[2].Span := 'e';
+  Result.Clouds[0].Members[2].IslandId := 3;
+  Result.Clouds[0].Members[2].Ordinal := 2;
+  Result.Clouds[0].Members[2].Support := 12;
+  Result.Clouds[0].Members[2].Trials := 14;
+  Result.Clouds[0].Members[2].Weight := 800000;
+  SetLength(Result.Clouds[0].Links, 2);
+  Result.Clouds[0].Links[0].ConditionCloud := 2;
+  Result.Clouds[0].Links[0].TargetCloud := 3;
+  Result.Clouds[0].Links[0].TargetIsland := 4;
+  Result.Clouds[0].Links[0].TargetSpan := 'wings';
+  Result.Clouds[0].Links[0].Scope := clsPrompt;
+  Result.Clouds[0].Links[0].Support := 10;
+  Result.Clouds[0].Links[0].Conflict := 1;
+  Result.Clouds[0].Links[0].Trials := 11;
+  Result.Clouds[0].Links[0].MinDistance := 1;
+  Result.Clouds[0].Links[0].MaxDistance := 8;
+  Result.Clouds[0].Links[0].Weight := 850000;
+  Result.Clouds[0].Links[0].Hard := True;
+  Result.Clouds[0].Links[1].ConditionCloud := 0;
+  Result.Clouds[0].Links[1].TargetCloud := 0;
+  Result.Clouds[0].Links[1].TargetIsland := 4;
+  Result.Clouds[0].Links[1].TargetSpan := 'marsh';
+  Result.Clouds[0].Links[1].Scope := clsHistory;
+  Result.Clouds[0].Links[1].Support := 4;
+  Result.Clouds[0].Links[1].Conflict := 2;
+  Result.Clouds[0].Links[1].Trials := 6;
+  Result.Clouds[0].Links[1].MinDistance := 0;
+  Result.Clouds[0].Links[1].MaxDistance := 16;
+  Result.Clouds[0].Links[1].Weight := 500000;
+  Result.Clouds[0].Links[1].Hard := False;
+
+  Result.Clouds[1].Id := 2;
+  Result.Clouds[1].Level := 1;
+  Result.Clouds[1].Kind := ckContext;
+  Result.Clouds[1].Sequence := '';
+  Result.Clouds[1].Position.Placed := False;
+  Result.Clouds[1].Support := 7;
+  Result.Clouds[1].DescriptionGain := -5;
+  SetLength(Result.Clouds[1].Members, 2);
+  Result.Clouds[1].Members[0].Span := 'cr';
+  Result.Clouds[1].Members[0].IslandId := 1;
+  Result.Clouds[1].Members[0].Ordinal := -1;
+  Result.Clouds[1].Members[0].Support := 7;
+  Result.Clouds[1].Members[0].Trials := 9;
+  Result.Clouds[1].Members[0].Weight := 700000;
+  Result.Clouds[1].Members[1].Span := 'marsh';
+  Result.Clouds[1].Members[1].IslandId := 4;
+  Result.Clouds[1].Members[1].Ordinal := -1;
+  Result.Clouds[1].Members[1].Support := 7;
+  Result.Clouds[1].Members[1].Trials := 9;
+  Result.Clouds[1].Members[1].Weight := 650000;
+  SetLength(Result.Clouds[1].Links, 1);
+  Result.Clouds[1].Links[0].ConditionCloud := 0;
+  Result.Clouds[1].Links[0].TargetCloud := 1;
+  Result.Clouds[1].Links[0].TargetIsland := 0;
+  Result.Clouds[1].Links[0].TargetSpan := '';
+  Result.Clouds[1].Links[0].Scope := clsPrompt;
+  Result.Clouds[1].Links[0].Support := 5;
+  Result.Clouds[1].Links[0].Conflict := 0;
+  Result.Clouds[1].Links[0].Trials := 5;
+  Result.Clouds[1].Links[0].MinDistance := 0;
+  Result.Clouds[1].Links[0].MaxDistance := 4;
+  Result.Clouds[1].Links[0].Weight := 1000000;
+  Result.Clouds[1].Links[0].Hard := False;
+
+  Result.Clouds[2].Id := 3;
+  Result.Clouds[2].Level := 2;
+  Result.Clouds[2].Kind := ckHybrid;
+  Result.Clouds[2].Sequence := 'wings';
+  Result.Clouds[2].Position.Placed := False;
+  Result.Clouds[2].Support := 9;
+  Result.Clouds[2].DescriptionGain := 42;
+  SetLength(Result.Clouds[2].Members, 2);
+  Result.Clouds[2].Members[0].Span := 'wings';
+  Result.Clouds[2].Members[0].IslandId := 4;
+  Result.Clouds[2].Members[0].Ordinal := 0;
+  Result.Clouds[2].Members[0].Support := 9;
+  Result.Clouds[2].Members[0].Trials := 10;
+  Result.Clouds[2].Members[0].Weight := 900000;
+  Result.Clouds[2].Members[1].Span := 'wings';
+  Result.Clouds[2].Members[1].IslandId := 4;
+  Result.Clouds[2].Members[1].Ordinal := 1;
+  Result.Clouds[2].Members[1].Support := 3;
+  Result.Clouds[2].Members[1].Trials := 10;
+  Result.Clouds[2].Members[1].Weight := 300000;
+end;
+
+procedure CheckCloudsV3(const AScratchRoot: String);
+const
+  COldMember: array[0..13] of Byte = (2, 0, 0, 0, Ord('c'), Ord('r'),
+    1, 0, 0, 0, 0, 0, 0, 0);
+  CNewMember: array[0..13] of Byte = (2, 0, 0, 0, Ord('c'), Ord('r'),
+    2, 0, 0, 0, 0, 0, 0, 0);
+  COldCond: array[0..20] of Byte = (2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0,
+    5, 0, 0, 0, Ord('w'), Ord('i'), Ord('n'), Ord('g'), Ord('s'));
+  CNewCond: array[0..20] of Byte = (99, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0,
+    5, 0, 0, 0, Ord('w'), Ord('i'), Ord('n'), Ord('g'), Ord('s'));
+  COldSpanCloud: array[0..16] of Byte = (5, 0, 0, 0, Ord('w'), Ord('i'),
+    Ord('n'), Ord('g'), Ord('s'), 1, 0, 0, 0, 3, 0, 0, 0);
+  CNewSpanCloud: array[0..16] of Byte = (5, 0, 0, 0, Ord('w'), Ord('i'),
+    Ord('n'), Ord('g'), Ord('s'), 1, 0, 0, 0, 2, 0, 0, 0);
+var
+  LBadModel: TMuseModel;
+  LBefore: TArgoReadStats;
+  LBytes: TBytes;
+  LCloud: TMuseCloud;
+  LCloud2: TMuseCloud;
+  LCloud3: TMuseCloud;
+  LCloudIds: TCloudIds;
+  LCloudLeafRef: TArgoArtifactReference;
+  LCloudPackRef: TArgoArtifactReference;
+  LCloudRootRef: TArgoArtifactReference;
+  LError: String;
+  LIndex: Integer;
+  LManifestA: TBytes;
+  LManifestB: TBytes;
+  LManifestPath: String;
+  LModel: TMuseModel;
+  LNewLeafID: String;
+  LNewPackID: String;
+  LNewRootID: String;
+  LPackLenOld: array[0..3] of Byte;
+  LPackLenNew: array[0..3] of Byte;
+  LReader: TArgoStore;
+  LRefs: TArgoArtifactReferences;
+  LRemoved: Integer;
+  LRoot: String;
+  LRootA: String;
+  LRootB: String;
+  LScaleModel: TMuseModel;
+  LSpanLeafRef: TArgoArtifactReference;
+  LSpanRootRef: TArgoArtifactReference;
+  LStats: TArgoReadStats;
+  LTotalPacks: Integer;
+  LItem: TArgoArtifactReference;
+  LLastLen: Cardinal;
+begin
+  LRoot := IncludeTrailingPathDelimiter(AScratchRoot) + 'clouds-v3';
+  LRootA := IncludeTrailingPathDelimiter(LRoot) + 'v2-a';
+  LRootB := IncludeTrailingPathDelimiter(LRoot) + 'v2-b';
+
+  { 1. Island-only WriteModel(..., TMuseModel) is bit-identical to v2. }
+  LModel := Default(TMuseModel);
+  LModel.Islands := MakeIslands(4);
+  Check(TArgoWriter.WriteModel(LRootA, 'compat', 'v2', LModel.Islands, LError),
+    LError);
+  Check(TArgoWriter.WriteModel(LRootB, 'compat', 'v2', LModel, LError), LError);
+  LManifestA := ReadWholeFileBytes(IncludeTrailingPathDelimiter(LRootA) +
+    'revisions' + DirectorySeparator + 'v2' + DirectorySeparator +
+    'manifest.argo');
+  LManifestB := ReadWholeFileBytes(IncludeTrailingPathDelimiter(LRootB) +
+    'revisions' + DirectorySeparator + 'v2' + DirectorySeparator +
+    'manifest.argo');
+  Check(ArgoSha256(LManifestA) = ArgoSha256(LManifestB),
+    'Empty-cloud TMuseModel write did not stay bit-identical to v2');
+  LReader := TArgoStore.Create(LRootA, 'v2', 4);
+  try
+    Check((LReader.OpenStatus = rsReady) and
+      (LReader.FormatVersion = ArgoFormatVersion) and
+      (not LReader.HasClouds) and (LReader.CloudCount = 0) and
+      (LReader.CloudLinkCount = 0) and (LReader.MaxCloudBytes = 0),
+      'v2 backward-read cloud metadata was wrong');
+    Check((LReader.FindCloudsBySpan('span-001', LCloudIds, LError) =
+      rsMissing) and (Length(LCloudIds) = 0),
+      'v2 FindCloudsBySpan did not return rsMissing');
+    Check(LReader.ReadCloud(1, LCloud, LError) = rsMissing,
+      'v2 ReadCloud did not return rsMissing');
+    Check((LReader.ListCloudIds(LCloudIds, LError) = rsReady) and
+      (Length(LCloudIds) = 0),
+      'v2 ListCloudIds did not return empty rsReady');
+    LStats := LReader.Stats;
+    Check((LStats.CloudPageReads = 0) and (LStats.CloudPackReads = 0) and
+      (LStats.CloudBytesRead = 0) and (LStats.DecodedClouds = 0) and
+      (LStats.CloudCacheHits = 0),
+      'v2 cloud queries recorded unexpected cloud I/O stats');
+  finally
+    LReader.Free;
+  end;
+
+  { 2. Write-time bidirectional & bounds validation. }
+  LBadModel := MakeCloudFixtureModel;
+  LBadModel.Clouds[0].Id := 4;
+  Check(not TArgoWriter.WriteModel(LRoot, 'c-model', 'bad-id', LBadModel,
+    LError), 'Writer accepted non-sequential cloud ID');
+
+  LBadModel := MakeCloudFixtureModel;
+  LBadModel.Clouds[0].Members[0].IslandId := 2;
+  Check(not TArgoWriter.WriteModel(LRoot, 'c-model', 'bad-member-island',
+    LBadModel, LError), 'Writer accepted cloud member on wrong island');
+
+  LBadModel := MakeCloudFixtureModel;
+  LBadModel.Clouds[0].Links[0].ConditionCloud := 9;
+  Check(not TArgoWriter.WriteModel(LRoot, 'c-model', 'bad-cond', LBadModel,
+    LError), 'Writer accepted out-of-range ConditionCloud');
+
+  LBadModel := MakeCloudFixtureModel;
+  LBadModel.Clouds[0].Links[0].TargetCloud := 9;
+  Check(not TArgoWriter.WriteModel(LRoot, 'c-model', 'bad-target-cloud',
+    LBadModel, LError), 'Writer accepted out-of-range TargetCloud');
+
+  LBadModel := MakeCloudFixtureModel;
+  LBadModel.Clouds[0].Links[0].TargetCloud := 0;
+  LBadModel.Clouds[0].Links[0].TargetIsland := 0;
+  Check(not TArgoWriter.WriteModel(LRoot, 'c-model', 'bad-empty-target',
+    LBadModel, LError), 'Writer accepted cloud link with zero targets');
+
+  LBadModel := MakeCloudFixtureModel;
+  LBadModel.Clouds[0].Links[0].TargetSpan := 'cr';
+  Check(not TArgoWriter.WriteModel(LRoot, 'c-model', 'bad-target-span',
+    LBadModel, LError), 'Writer accepted unowned cloud link TargetSpan');
+
+  LBadModel := MakeCloudFixtureModel;
+  LBadModel.Clouds[0].Members[0].Weight := 1000001;
+  Check(not TArgoWriter.WriteModel(LRoot, 'c-model', 'bad-weight', LBadModel,
+    LError), 'Writer accepted cloud member weight above 1e6');
+
+  LBadModel := MakeCloudFixtureModel;
+  LBadModel.Clouds[0].Links[0].MinDistance := 9;
+  LBadModel.Clouds[0].Links[0].MaxDistance := 8;
+  Check(not TArgoWriter.WriteModel(LRoot, 'c-model', 'bad-dist', LBadModel,
+    LError), 'Writer accepted MaxDistance < MinDistance');
+
+  { 3. Valid v3 round-trip, zero-island-open FindCloudsBySpan & separate stats. }
+  LModel := MakeCloudFixtureModel;
+  Check(TArgoWriter.WriteModel(LRoot, 'c-model', 'v3-good', LModel, LError),
+    LError);
+  LReader := TArgoStore.Create(LRoot, 'v3-good', 8);
+  try
+    Check((LReader.OpenStatus = rsReady) and
+      (LReader.FormatVersion = ArgoCloudFormatVersion) and
+      LReader.HasClouds and (LReader.CloudCount = 3) and
+      (LReader.CloudLinkCount = 3) and (LReader.MaxCloudBytes = 5),
+      'v3 manifest cloud metadata mismatch');
+    LReader.ResetStats;
+    Check(LReader.FindCloudsBySpan('cr', LCloudIds, LError) = rsReady, LError);
+    Check((Length(LCloudIds) = 2) and (LCloudIds[0] = 1) and
+      (LCloudIds[1] = 2), 'FindCloudsBySpan("cr") returned wrong cloud IDs');
+    LStats := LReader.Stats;
+    Check((LStats.PageReads = 0) and (LStats.ArtifactReads = 0) and
+      (LStats.BytesRead = 0) and (LStats.DecodedIslands = 0) and
+      (LStats.DecodedPages = 0) and (LStats.CacheHits = 0),
+      'FindCloudsBySpan opened island artifacts or polluted island stats');
+    Check((LStats.CloudPageReads = 2) and (LStats.CloudPackReads = 0) and
+      (LStats.CloudBytesRead > 0) and (LStats.DecodedClouds = 0) and
+      (LStats.CloudCacheHits = 0),
+      'Cold FindCloudsBySpan cloud stats mismatch');
+    Check(LReader.FindCloudsBySpan('cr', LCloudIds, LError) = rsReady, LError);
+    Check((LReader.Stats.CloudPageReads = LStats.CloudPageReads) and
+      (LReader.Stats.CloudBytesRead = LStats.CloudBytesRead) and
+      (LReader.Stats.CloudCacheHits = 2) and (LReader.Stats.CacheHits = 0),
+      'Warm FindCloudsBySpan did not hit cloud cache cleanly');
+    Check((LReader.FindCloudsBySpan('wings', LCloudIds, LError) = rsReady) and
+      (Length(LCloudIds) = 1) and (LCloudIds[0] = 3),
+      'Duplicate member span did not deduplicate CloudIDs');
+    Check(LReader.ReadCloud(1, LCloud, LError) = rsReady, LError);
+    Check(LReader.ReadCloud(2, LCloud2, LError) = rsReady, LError);
+    Check(LReader.ReadCloud(3, LCloud3, LError) = rsReady, LError);
+    Check((LCloud.Id = 1) and (LCloud.Level = 1) and
+      (LCloud.Kind = ckSequence) and (LCloud.Sequence = 'crane') and
+      LCloud.Position.Placed and (LCloud.Position.X = -10) and
+      (LCloud.Position.Y = 20) and (LCloud.Position.Z = -30) and
+      (LCloud.Support = 12) and (LCloud.DescriptionGain = 345) and
+      (Length(LCloud.Members) = 3) and (Length(LCloud.Links) = 2) and
+      (LCloud.Links[0].ConditionCloud = 2) and
+      (LCloud.Links[0].TargetCloud = 3) and
+      (LCloud.Links[0].TargetIsland = 4) and
+      (LCloud.Links[0].TargetSpan = 'wings') and
+      (LCloud.Links[0].Scope = clsPrompt) and LCloud.Links[0].Hard and
+      (LCloud.Links[1].Scope = clsHistory) and (not LCloud.Links[1].Hard),
+      'Cloud 1 did not round-trip intact');
+    Check((LCloud2.Id = 2) and (LCloud2.Kind = ckContext) and
+      (LCloud2.Sequence = '') and (not LCloud2.Position.Placed) and
+      (LCloud2.DescriptionGain = -5) and (LCloud2.Members[0].Ordinal = -1),
+      'Cloud 2 negative gain/context fields did not round-trip intact');
+    Check((LCloud3.Id = 3) and (LCloud3.Level = 2) and
+      (LCloud3.Kind = ckHybrid) and (LCloud3.Sequence = 'wings'),
+      'Cloud 3 did not round-trip intact');
+    LStats := LReader.Stats;
+    Check((LStats.PageReads = 0) and (LStats.ArtifactReads = 0) and
+      (LStats.BytesRead = 0) and (LStats.DecodedIslands = 0) and
+      (LStats.CloudPackReads = 1) and (LStats.DecodedClouds = 3),
+      'ReadCloud polluted island stats or read wrong cloud pack count');
+    Check(LReader.ReadCloud(1, LCloud, LError) = rsReady, LError);
+    Check((LReader.Stats.CloudCacheHits = LStats.CloudCacheHits + 1) and
+      (LReader.Stats.DecodedClouds = LStats.DecodedClouds) and
+      (LReader.Stats.CloudBytesRead = LStats.CloudBytesRead),
+      'Warm ReadCloud re-decoded or performed I/O');
+    Check((LReader.ListCloudIds(LCloudIds, LError) = rsReady) and
+      (Length(LCloudIds) = 3) and (LCloudIds[0] = 1) and
+      (LCloudIds[1] = 2) and (LCloudIds[2] = 3),
+      'ListCloudIds returned wrong sequence');
+    Check(LReader.FullValidation(LError) = rsReady,
+      'Valid v3 cloud model failed FullValidation: ' + LError);
+  finally
+    LReader.Free;
+  end;
+
+  { 4a. Corrupt ARGOCLD1 pack rejected by FullValidation & evicted from cache. }
+  Check(TArgoWriter.WriteModel(LRoot, 'c-model', 'v3-corrupt-pack',
+    LModel, LError), LError);
+  Check(TArgoWriter.ListRevisionObjects(LRoot, 'v3-corrupt-pack', LRefs,
+    LError) = rsReady, LError);
+  Check(FindObjectByMagic(LRoot, LRefs, aokIndexPage, 'ARGOCIR1',
+    LCloudRootRef), 'Missing ARGOCIR1');
+  Check(FindObjectByMagic(LRoot, LRefs, aokIndexPage, 'ARGOCIL1',
+    LCloudLeafRef), 'Missing ARGOCIL1');
+  Check(FindObjectByMagic(LRoot, LRefs, aokCloudPack, 'ARGOCLD1',
+    LCloudPackRef), 'Missing ARGOCLD1');
+  LBytes := ReadWholeFileBytes(IncludeTrailingPathDelimiter(LRoot) +
+    'objects' + DirectorySeparator + LCloudPackRef.ObjectID + '.argo');
+  SetLength(LBytes, Length(LBytes) + 1);
+  LBytes[High(LBytes)] := $AA;
+  LNewPackID := ArgoSha256(LBytes);
+  WriteWholeFileBytes(IncludeTrailingPathDelimiter(LRoot) + 'objects' +
+    DirectorySeparator + LNewPackID + '.argo', LBytes);
+  LNewLeafID := RehashChildRef(LRoot, LCloudLeafRef.ObjectID,
+    LCloudPackRef.ObjectID, LNewPackID, LCloudPackRef.Size, Length(LBytes));
+  { Also grow entry 3 length in ARGOCIL1 by 1 so trailing byte is inside slice. }
+  LBytes := ReadWholeFileBytes(IncludeTrailingPathDelimiter(LRoot) +
+    'objects' + DirectorySeparator + LNewLeafID + '.argo');
+  LLastLen := Cardinal(LBytes[Length(LBytes) - 4]) or
+    (Cardinal(LBytes[Length(LBytes) - 3]) shl 8) or
+    (Cardinal(LBytes[Length(LBytes) - 2]) shl 16) or
+    (Cardinal(LBytes[Length(LBytes) - 1]) shl 24);
+  LPackLenOld[0] := Byte(LLastLen);
+  LPackLenOld[1] := Byte(LLastLen shr 8);
+  LPackLenOld[2] := Byte(LLastLen shr 16);
+  LPackLenOld[3] := Byte(LLastLen shr 24);
+  Inc(LLastLen);
+  LPackLenNew[0] := Byte(LLastLen);
+  LPackLenNew[1] := Byte(LLastLen shr 8);
+  LPackLenNew[2] := Byte(LLastLen shr 16);
+  LPackLenNew[3] := Byte(LLastLen shr 24);
+  Move(LPackLenNew[0], LBytes[Length(LBytes) - 4], 4);
+  Check((LPackLenOld[0] <> LPackLenNew[0]) or
+    (LPackLenOld[1] <> LPackLenNew[1]), 'Length increment check');
+  LNewLeafID := ArgoSha256(LBytes);
+  WriteWholeFileBytes(IncludeTrailingPathDelimiter(LRoot) + 'objects' +
+    DirectorySeparator + LNewLeafID + '.argo', LBytes);
+  LNewRootID := RehashChildRef(LRoot, LCloudRootRef.ObjectID,
+    LCloudLeafRef.ObjectID, LNewLeafID, LCloudLeafRef.Size, Length(LBytes));
+  LManifestPath := IncludeTrailingPathDelimiter(LRoot) + 'revisions' +
+    DirectorySeparator + 'v3-corrupt-pack' + DirectorySeparator +
+    'manifest.argo';
+  RehashObjectRef(LManifestPath, LCloudRootRef.ObjectID, LNewRootID,
+    LCloudRootRef.Size, LCloudRootRef.Size);
+  LReader := TArgoStore.Create(LRoot, 'v3-corrupt-pack', 8);
+  try
+    Check(LReader.FullValidation(LError) = rsDamaged,
+      'Corrupt trailing byte in ARGOCLD1 pack passed FullValidation');
+    LBefore := LReader.Stats;
+    Check((LReader.ReadCloud(3, LCloud, LError) = rsDamaged) and
+      (LError <> ''), 'Corrupt cloud pack did not fail ReadCloud');
+    Check(LReader.Stats.CloudPackReads = LBefore.CloudPackReads + 1,
+      'FullValidation left corrupt cloud pack cached');
+  finally
+    LReader.Free;
+  end;
+
+  { 4b. Tampered Member.IslandId mismatch caught by FullValidation. }
+  Check(TArgoWriter.WriteModel(LRoot, 'c-model', 'v3-bad-member',
+    LModel, LError), LError);
+  Check(TArgoWriter.ListRevisionObjects(LRoot, 'v3-bad-member', LRefs,
+    LError) = rsReady, LError);
+  Check(FindObjectByMagic(LRoot, LRefs, aokIndexPage, 'ARGOCIR1',
+    LCloudRootRef), 'Missing ARGOCIR1');
+  Check(FindObjectByMagic(LRoot, LRefs, aokIndexPage, 'ARGOCIL1',
+    LCloudLeafRef), 'Missing ARGOCIL1');
+  Check(FindObjectByMagic(LRoot, LRefs, aokCloudPack, 'ARGOCLD1',
+    LCloudPackRef), 'Missing ARGOCLD1');
+  LBytes := ReadWholeFileBytes(IncludeTrailingPathDelimiter(LRoot) +
+    'objects' + DirectorySeparator + LCloudPackRef.ObjectID + '.argo');
+  Check(ReplaceBytePattern(LBytes, COldMember, CNewMember),
+    'Could not patch member island ID in ARGOCLD1');
+  LNewPackID := ArgoSha256(LBytes);
+  WriteWholeFileBytes(IncludeTrailingPathDelimiter(LRoot) + 'objects' +
+    DirectorySeparator + LNewPackID + '.argo', LBytes);
+  LNewLeafID := RehashChildRef(LRoot, LCloudLeafRef.ObjectID,
+    LCloudPackRef.ObjectID, LNewPackID, LCloudPackRef.Size, LCloudPackRef.Size);
+  LNewRootID := RehashChildRef(LRoot, LCloudRootRef.ObjectID,
+    LCloudLeafRef.ObjectID, LNewLeafID, LCloudLeafRef.Size, LCloudLeafRef.Size);
+  LManifestPath := IncludeTrailingPathDelimiter(LRoot) + 'revisions' +
+    DirectorySeparator + 'v3-bad-member' + DirectorySeparator +
+    'manifest.argo';
+  RehashObjectRef(LManifestPath, LCloudRootRef.ObjectID, LNewRootID,
+    LCloudRootRef.Size, LCloudRootRef.Size);
+  LReader := TArgoStore.Create(LRoot, 'v3-bad-member', 4);
+  try
+    Check((LReader.FullValidation(LError) = rsDamaged) and
+      (Pos('island', LowerCase(LError)) > 0),
+      'Tampered cloud member IslandId passed FullValidation');
+  finally
+    LReader.Free;
+  end;
+
+  { 4c. Tampered ARGOSCL1 span-cloud leaf caught by bidirectional validation. }
+  Check(TArgoWriter.WriteModel(LRoot, 'c-model', 'v3-bad-spancloud',
+    LModel, LError), LError);
+  Check(TArgoWriter.ListRevisionObjects(LRoot, 'v3-bad-spancloud', LRefs,
+    LError) = rsReady, LError);
+  Check(FindObjectByMagic(LRoot, LRefs, aokIndexPage, 'ARGOSCR1',
+    LSpanRootRef), 'Missing ARGOSCR1');
+  Check(FindObjectByMagic(LRoot, LRefs, aokIndexPage, 'ARGOSCL1',
+    LSpanLeafRef), 'Missing ARGOSCL1');
+  LBytes := ReadWholeFileBytes(IncludeTrailingPathDelimiter(LRoot) +
+    'objects' + DirectorySeparator + LSpanLeafRef.ObjectID + '.argo');
+  Check(ReplaceBytePattern(LBytes, COldSpanCloud, CNewSpanCloud),
+    'Could not patch ARGOSCL1 cloud ID');
+  LNewLeafID := ArgoSha256(LBytes);
+  WriteWholeFileBytes(IncludeTrailingPathDelimiter(LRoot) + 'objects' +
+    DirectorySeparator + LNewLeafID + '.argo', LBytes);
+  LNewRootID := RehashChildRef(LRoot, LSpanRootRef.ObjectID,
+    LSpanLeafRef.ObjectID, LNewLeafID, LSpanLeafRef.Size, LSpanLeafRef.Size);
+  LManifestPath := IncludeTrailingPathDelimiter(LRoot) + 'revisions' +
+    DirectorySeparator + 'v3-bad-spancloud' + DirectorySeparator +
+    'manifest.argo';
+  RehashObjectRef(LManifestPath, LSpanRootRef.ObjectID, LNewRootID,
+    LSpanRootRef.Size, LSpanRootRef.Size);
+  LReader := TArgoStore.Create(LRoot, 'v3-bad-spancloud', 4);
+  try
+    Check((LReader.FullValidation(LError) = rsDamaged) and
+      (Pos('span cloud', LowerCase(LError)) > 0),
+      'Tampered ARGOSCL1 span-cloud entry passed FullValidation');
+  finally
+    LReader.Free;
+  end;
+
+  { 4d. Tampered ConditionCloud > CloudCount caught by FullValidation. }
+  Check(TArgoWriter.WriteModel(LRoot, 'c-model', 'v3-bad-cond',
+    LModel, LError), LError);
+  Check(TArgoWriter.ListRevisionObjects(LRoot, 'v3-bad-cond', LRefs,
+    LError) = rsReady, LError);
+  Check(FindObjectByMagic(LRoot, LRefs, aokIndexPage, 'ARGOCIR1',
+    LCloudRootRef), 'Missing ARGOCIR1');
+  Check(FindObjectByMagic(LRoot, LRefs, aokIndexPage, 'ARGOCIL1',
+    LCloudLeafRef), 'Missing ARGOCIL1');
+  Check(FindObjectByMagic(LRoot, LRefs, aokCloudPack, 'ARGOCLD1',
+    LCloudPackRef), 'Missing ARGOCLD1');
+  LBytes := ReadWholeFileBytes(IncludeTrailingPathDelimiter(LRoot) +
+    'objects' + DirectorySeparator + LCloudPackRef.ObjectID + '.argo');
+  Check(ReplaceBytePattern(LBytes, COldCond, CNewCond),
+    'Could not patch ConditionCloud in ARGOCLD1');
+  LNewPackID := ArgoSha256(LBytes);
+  WriteWholeFileBytes(IncludeTrailingPathDelimiter(LRoot) + 'objects' +
+    DirectorySeparator + LNewPackID + '.argo', LBytes);
+  LNewLeafID := RehashChildRef(LRoot, LCloudLeafRef.ObjectID,
+    LCloudPackRef.ObjectID, LNewPackID, LCloudPackRef.Size, LCloudPackRef.Size);
+  LNewRootID := RehashChildRef(LRoot, LCloudRootRef.ObjectID,
+    LCloudLeafRef.ObjectID, LNewLeafID, LCloudLeafRef.Size, LCloudLeafRef.Size);
+  LManifestPath := IncludeTrailingPathDelimiter(LRoot) + 'revisions' +
+    DirectorySeparator + 'v3-bad-cond' + DirectorySeparator + 'manifest.argo';
+  RehashObjectRef(LManifestPath, LCloudRootRef.ObjectID, LNewRootID,
+    LCloudRootRef.Size, LCloudRootRef.Size);
+  LReader := TArgoStore.Create(LRoot, 'v3-bad-cond', 4);
+  try
+    Check(LReader.FullValidation(LError) = rsDamaged,
+      'Tampered out-of-range ConditionCloud passed FullValidation');
+  finally
+    LReader.Free;
+  end;
+
+  { 5. GC preserves retained v3 cloud objects and collects orphaned packs. }
+  LRoot := IncludeTrailingPathDelimiter(AScratchRoot) + 'clouds-gc';
+  Check(TArgoWriter.WriteModel(LRoot, 'gc-model', 'gc-keep', LModel, LError),
+    LError);
+  LModel.Clouds[0].Sequence := 'crane-unique-drop';
+  Check(TArgoWriter.WriteModel(LRoot, 'gc-model', 'gc-drop', LModel, LError),
+    LError);
+  Check(TArgoWriter.ListRevisionObjects(LRoot, 'gc-drop', LRefs, LError) =
+    rsReady, LError);
+  LTotalPacks := 0;
+  for LItem in LRefs do
+  begin
+    if LItem.Kind = aokCloudPack then
+    begin
+      Inc(LTotalPacks);
+    end;
+  end;
+  Check(LTotalPacks = 1, 'ListRevisionObjects did not list aokCloudPack');
+  Check(TArgoWriter.RemoveRevision(LRoot, 'gc-drop', LError), LError);
+  Check(TArgoWriter.CollectUnreferencedArtifacts(LRoot, ['gc-keep'],
+    LRemoved, LError) and (LRemoved >= 3),
+    'GC did not collect orphaned v3 cloud pack and indexes: ' + LError);
+  LReader := TArgoStore.Create(LRoot, 'gc-keep', 4);
+  try
+    Check(LReader.FullValidation(LError) = rsReady,
+      'GC harmed retained v3 revision: ' + LError);
+    Check((LReader.ReadCloud(1, LCloud, LError) = rsReady) and
+      (LCloud.Sequence = 'crane'), 'Retained v3 cloud unreadable after GC');
+  finally
+    LReader.Free;
+  end;
+
+  { 6. Bounded cloud activation cost with 520 unrelated clouds (9 leaves). }
+  LRoot := IncludeTrailingPathDelimiter(AScratchRoot) + 'clouds-scale';
+  LScaleModel := Default(TMuseModel);
+  SetLength(LScaleModel.Islands, 520);
+  SetLength(LScaleModel.Clouds, 520);
+  for LIndex := 0 to 519 do
+  begin
+    LScaleModel.Islands[LIndex].Id := LIndex + 1;
+    SetLength(LScaleModel.Islands[LIndex].Spans, 1);
+    LScaleModel.Islands[LIndex].Spans[0] :=
+      RawByteString(Format('sp-%.4d', [LIndex + 1]));
+    LScaleModel.Clouds[LIndex].Id := LIndex + 1;
+    LScaleModel.Clouds[LIndex].Level := 1;
+    LScaleModel.Clouds[LIndex].Kind := ckSequence;
+    LScaleModel.Clouds[LIndex].Sequence :=
+      RawByteString(Format('cloud-seq-%.4d', [LIndex + 1]));
+    LScaleModel.Clouds[LIndex].Support := 2;
+    LScaleModel.Clouds[LIndex].DescriptionGain := 1;
+    SetLength(LScaleModel.Clouds[LIndex].Members, 1);
+    LScaleModel.Clouds[LIndex].Members[0].Span :=
+      LScaleModel.Islands[LIndex].Spans[0];
+    LScaleModel.Clouds[LIndex].Members[0].IslandId := LIndex + 1;
+    LScaleModel.Clouds[LIndex].Members[0].Ordinal := 0;
+    LScaleModel.Clouds[LIndex].Members[0].Support := 2;
+    LScaleModel.Clouds[LIndex].Members[0].Trials := 2;
+    LScaleModel.Clouds[LIndex].Members[0].Weight := 1000000;
+  end;
+  Check(TArgoWriter.WriteModel(LRoot, 'scale-model', 'scale-v3', LScaleModel,
+    LError), LError);
+  LReader := TArgoStore.Create(LRoot, 'scale-v3', 8);
+  try
+    Check(LReader.OpenStatus = rsReady, LReader.LastError);
+    LReader.ResetStats;
+    Check((LReader.FindCloudsBySpan('sp-0520', LCloudIds, LError) = rsReady) and
+      (Length(LCloudIds) = 1) and (LCloudIds[0] = 520),
+      'Bounded 520-cloud span lookup failed: ' + LError);
+    Check((LReader.ReadCloud(520, LCloud, LError) = rsReady) and
+      (LCloud.Sequence = 'cloud-seq-0520'),
+      'Bounded 520-cloud ReadCloud failed: ' + LError);
+    LStats := LReader.Stats;
+    Check((LStats.CloudPageReads = 4) and (LStats.CloudPackReads = 1) and
+      (LStats.DecodedClouds = 1) and (LStats.PageReads = 0) and
+      (LStats.ArtifactReads = 0) and (LStats.DecodedIslands = 0) and
+      (LStats.BytesRead = 0),
+      '520-cloud activation was not strictly bounded (opened extra pages/islands)');
+    Check((LReader.FindCloudsBySpan('sp-0520', LCloudIds, LError) = rsReady) and
+      (LReader.ReadCloud(520, LCloud, LError) = rsReady), LError);
+    Check((LReader.Stats.CloudPageReads = LStats.CloudPageReads) and
+      (LReader.Stats.CloudPackReads = LStats.CloudPackReads) and
+      (LReader.Stats.CloudBytesRead = LStats.CloudBytesRead) and
+      (LReader.Stats.DecodedClouds = LStats.DecodedClouds) and
+      (LReader.Stats.CloudCacheHits >= 3),
+      'Warm 520-cloud repeat performed extra cloud I/O');
+  finally
+    LReader.Free;
+  end;
+end;
+
 procedure CheckIdentifiers;
 begin
   Check(IsArgoIdentifier('model_1-alpha'), 'Canonical identifier was rejected');
@@ -1379,5 +2105,6 @@ begin
   CheckPinHardeningAndRecovery(LScratchRoot);
   CheckManifestCapAndCorruptPackCache(LScratchRoot);
   CheckMultiThreadStoreCache(LScratchRoot);
+  CheckCloudsV3(LScratchRoot);
   WriteLn('PASS Argo local storage');
 end.

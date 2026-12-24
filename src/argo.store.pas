@@ -19,10 +19,11 @@ uses
 
 const
   ArgoFormatVersion = 2;
+  ArgoCloudFormatVersion = 3;
   ArgoIndexPageEntries = 64;
 
 type
-  TArgoObjectKind = (aokManifest, aokIndexPage, aokIsland);
+  TArgoObjectKind = (aokManifest, aokIndexPage, aokIsland, aokCloudPack);
 
   IArgoArtifactTransport = interface
     ['{A40751B2-51CD-48AF-AF63-48C6C46E697A}']
@@ -73,12 +74,19 @@ type
     CacheHits: QWord;
     Evictions: QWord;
     ElapsedMilliseconds: QWord;
+    CloudPageReads: QWord;
+    CloudPackReads: QWord;
+    CloudBytesRead: QWord;
+    DecodedClouds: QWord;
+    CloudCacheHits: QWord;
   end;
 
   TArgoWriter = class
   public
     class function WriteModel(const ARoot, AModelID, ARevisionID: String;
-      const AIslands: TMuseIslands; out AError: String): Boolean; static;
+      const AIslands: TMuseIslands; out AError: String): Boolean; overload; static;
+    class function WriteModel(const ARoot, AModelID, ARevisionID: String;
+      const AModel: TMuseModel; out AError: String): Boolean; overload; static;
     class function RevisionExists(const ARoot, ARevisionID: String): Boolean; static;
     class function RemoveRevision(const ARoot, ARevisionID: String;
       out AError: String): Boolean; static;
@@ -140,16 +148,26 @@ type
         Reference: TObjectRef;
       end;
       TSpanPages = array of TSpanPage;
+      TSpanCloudEntry = record
+        Span: RawByteString;
+        CloudIDs: TCloudIds;
+      end;
+      TSpanCloudEntries = array of TSpanCloudEntry;
       TIndexPage = record
         Magic: RawByteString;
         IdEntries: TIdEntries;
         IdPages: TIdPages;
         SpanEntries: TSpanEntries;
         SpanPages: TSpanPages;
+        SpanCloudEntries: TSpanCloudEntries;
       end;
       PIndexPage = ^TIndexPage;
       TDecoded = record
         Island: TMuseIsland;
+        LastUse: QWord;
+      end;
+      TDecodedCloud = record
+        Cloud: TMuseCloud;
         LastUse: QWord;
       end;
       TCacheEntry = record
@@ -163,19 +181,28 @@ type
     FCache: array of TCacheEntry;
     FCacheCapacity: Integer;
     FClock: QWord;
+    FCloudCount: Cardinal;
+    FCloudIdRootID: String;
+    FCloudIdRootSize: Int64;
+    FCloudLinkCount: QWord;
     FDecoded: array of TDecoded;
+    FDecodedClouds: array of TDecodedCloud;
     FError: String;
+    FFormatVersion: Cardinal;
     FIdRootID: String;
     FIdRootSize: Int64;
     FIslandCount: Cardinal;
     FLinkCount: QWord;
     FLock: TCriticalSection;
+    FMaxCloudBytes: Cardinal;
     FMaxSpan: Integer;
     FModelID: String;
     FOpenStatus: TReadStatus;
     FPinToken: String;
     FPinTransport: IArgoRevisionPinTransport;
     FRevisionID: String;
+    FSpanCloudRootID: String;
+    FSpanCloudRootSize: Int64;
     FSpanRootID: String;
     FSpanRootSize: Int64;
     FStats: TArgoReadStats;
@@ -193,10 +220,17 @@ type
       const AMagic: RawByteString; out APage: TIndexPage;
       out AError: String): TReadStatus;
     procedure CacheIsland(const AIsland: TMuseIsland);
+    procedure CacheCloud(const ACloud: TMuseCloud);
     function FindSpanUnlocked(const ASpan: RawByteString;
       out AId: Cardinal; out AError: String): TReadStatus;
     function ReadIslandUnlocked(const AId: Cardinal;
       out AIsland: TMuseIsland; out AError: String): TReadStatus;
+    function FindCloudsBySpanUnlocked(const ASpan: RawByteString;
+      out ACloudIds: TCloudIds; out AError: String): TReadStatus;
+    function ReadCloudUnlocked(const AId: Cardinal;
+      out ACloud: TMuseCloud; out AError: String): TReadStatus;
+    function ListCloudIdsUnlocked(out AIds: TCloudIds;
+      out AError: String): TReadStatus;
     function FullValidationUnlocked(out AError: String): TReadStatus;
   public
     constructor Create(const ARoot, ARevisionID: String;
@@ -216,12 +250,28 @@ type
       out AIsland: TMuseIsland): TReadStatus; overload; override;
     function ReadIsland(const AId: Cardinal; out AIsland: TMuseIsland;
       out AError: String): TReadStatus; overload;
+    function HasClouds: Boolean; override;
+    function CloudCount: Cardinal; override;
+    function CloudLinkCount: QWord;
+    function MaxCloudBytes: Cardinal;
+    function FindCloudsBySpan(const ASpan: RawByteString;
+      out ACloudIds: TCloudIds): TReadStatus; overload; override;
+    function FindCloudsBySpan(const ASpan: RawByteString;
+      out ACloudIds: TCloudIds; out AError: String): TReadStatus; overload;
+    function ReadCloud(const AId: Cardinal;
+      out ACloud: TMuseCloud): TReadStatus; overload; override;
+    function ReadCloud(const AId: Cardinal; out ACloud: TMuseCloud;
+      out AError: String): TReadStatus; overload;
+    function ListCloudIds(out AIds: TCloudIds): TReadStatus; overload; override;
+    function ListCloudIds(out AIds: TCloudIds;
+      out AError: String): TReadStatus; overload;
     function FullValidation(out AError: String): TReadStatus;
     procedure ClearCache;
     procedure ResetStats;
     function Stats: TArgoReadStats;
     function LastError: String;
     function OpenStatus: TReadStatus;
+    function FormatVersion: Cardinal;
     function IslandCount: Cardinal;
     function LinkCount: QWord;
     function ListIslandIDs(out AIDs: TArgoIslandIDs): TReadStatus; overload;
@@ -247,10 +297,16 @@ const
   CSpanRootMagic: RawByteString = 'ARGOSPR1';
   CSpanLeafMagic: RawByteString = 'ARGOSPL1';
   CIslandMagic: RawByteString = 'ARGOISL1';
+  CCloudMagic: RawByteString = 'ARGOCLD1';
+  CCloudIdRootMagic: RawByteString = 'ARGOCIR1';
+  CCloudIdLeafMagic: RawByteString = 'ARGOCIL1';
+  CSpanCloudRootMagic: RawByteString = 'ARGOSCR1';
+  CSpanCloudLeafMagic: RawByteString = 'ARGOSCL1';
   CMaximumObjectBytes = 64 * 1024 * 1024;
   CMaximumStringBytes = 16 * 1024 * 1024;
   CMaximumIslandItems = 1024 * 1024;
   CMaximumIslandCoordinate = 1000000;
+  CMaximumCloudWeight = 1000000;
   CMaximumRootPages = 1024 * 1024;
   CMaximumPinRecordBytes = 512;
   CPinOpenRetryCount = 8;
@@ -270,6 +326,13 @@ type
   TSpanEntries = TArgoStore.TSpanEntries;
   TSpanPage = TArgoStore.TSpanPage;
   TSpanPages = TArgoStore.TSpanPages;
+  TSpanCloudEntry = TArgoStore.TSpanCloudEntry;
+  TSpanCloudEntries = TArgoStore.TSpanCloudEntries;
+  TSpanCloudPair = record
+    Span: RawByteString;
+    CloudID: Cardinal;
+  end;
+  TSpanCloudPairs = array of TSpanCloudPair;
   TByteArrays = array of TBytes;
 
   TLocalTransport = class(TInterfacedObject, IArgoArtifactTransport,
@@ -687,6 +750,17 @@ begin
   end;
 end;
 
+function IsCloudIndexMagic(const AMagic: RawByteString): Boolean;
+begin
+  Result := (AMagic = CCloudIdRootMagic) or (AMagic = CCloudIdLeafMagic) or
+    (AMagic = CSpanCloudRootMagic) or (AMagic = CSpanCloudLeafMagic);
+end;
+
+procedure PutU8(const AStream: TStream; const AValue: Byte);
+begin
+  AStream.WriteBuffer(AValue, 1);
+end;
+
 procedure PutU32(const AStream: TStream; const AValue: Cardinal);
 var
   LBytes: array[0..3] of Byte;
@@ -739,6 +813,12 @@ begin
   PutU64(AStream, AValue.Size);
 end;
 
+procedure PutOptionalRef(const AStream: TStream; const AValue: TObjectRef);
+begin
+  PutString(AStream, AValue.ObjectID);
+  PutU64(AStream, QWord(AValue.Size));
+end;
+
 procedure Need(const AStream: TStream; const ACount: Int64);
 begin
   if (ACount < 0) or (AStream.Position > AStream.Size) or
@@ -746,6 +826,12 @@ begin
   begin
     raise EReadError.Create('Truncated Argo object');
   end;
+end;
+
+function GetU8(const AStream: TStream): Byte;
+begin
+  Need(AStream, 1);
+  AStream.ReadBuffer(Result, 1);
 end;
 
 function GetU32(const AStream: TStream): Cardinal;
@@ -834,6 +920,31 @@ begin
   end;
 end;
 
+function GetOptionalRef(const AStream: TStream;
+  const ARequired: Boolean): TObjectRef;
+var
+  LSize: QWord;
+begin
+  Result.ObjectID := GetString(AStream);
+  LSize := GetU64(AStream);
+  if ARequired then
+  begin
+    if (not IsDigest(Result.ObjectID)) or (LSize > CMaximumObjectBytes) then
+    begin
+      raise EReadError.Create('Invalid Argo object reference');
+    end;
+    Result.Size := Int64(LSize);
+  end
+  else
+  begin
+    if (Result.ObjectID <> '') or (LSize <> 0) then
+    begin
+      raise EReadError.Create('Unexpected Argo optional object reference');
+    end;
+    Result.Size := 0;
+  end;
+end;
+
 procedure AtEnd(const AStream: TStream);
 begin
   if AStream.Position <> AStream.Size then
@@ -899,6 +1010,225 @@ begin
   Result := AIsland;
   Result.Spans := Copy(AIsland.Spans);
   Result.Links := Copy(AIsland.Links);
+end;
+
+function CopyCloud(const ACloud: TMuseCloud): TMuseCloud;
+begin
+  Result := ACloud;
+  Result.Members := Copy(ACloud.Members);
+  Result.Links := Copy(ACloud.Links);
+end;
+
+function EncodeCloud(const ACloud: TMuseCloud): TBytes;
+var
+  LIndex: Integer;
+  LLink: TCloudLink;
+  LMember: TCloudMember;
+  LStream: TMemoryStream;
+begin
+  if (ACloud.Id = 0) or (ACloud.Level < 1) or
+      (Ord(ACloud.Kind) > Ord(High(TCloudKind))) or
+      (ACloud.Support < 0) then
+  begin
+    raise ERangeError.Create('Invalid Argo cloud header');
+  end;
+  LStream := TMemoryStream.Create;
+  try
+    PutMagic(LStream, CCloudMagic);
+    PutU32(LStream, ArgoCloudFormatVersion);
+    PutU32(LStream, ACloud.Id);
+    PutU8(LStream, ACloud.Level);
+    PutU8(LStream, Byte(Ord(ACloud.Kind)));
+    PutRaw(LStream, ACloud.Sequence);
+    PutU64(LStream, QWord(ACloud.Support));
+    PutU64(LStream, QWord(ACloud.DescriptionGain));
+    PutU8(LStream, Byte(Ord(ACloud.Position.Placed)));
+    if ACloud.Position.Placed then
+    begin
+      if (Abs(Int64(ACloud.Position.X)) > CMaximumIslandCoordinate) or
+          (Abs(Int64(ACloud.Position.Y)) > CMaximumIslandCoordinate) or
+          (Abs(Int64(ACloud.Position.Z)) > CMaximumIslandCoordinate) then
+      begin
+        raise ERangeError.Create('Argo cloud position is outside its bound');
+      end;
+      PutU32(LStream, Cardinal(ACloud.Position.X));
+      PutU32(LStream, Cardinal(ACloud.Position.Y));
+      PutU32(LStream, Cardinal(ACloud.Position.Z));
+    end;
+    PutU32(LStream, Length(ACloud.Members));
+    for LIndex := 0 to High(ACloud.Members) do
+    begin
+      LMember := ACloud.Members[LIndex];
+      if (LMember.Span = '') or (LMember.IslandId = 0) or
+          (LMember.Ordinal < -1) or (LMember.Support < 0) or
+          (LMember.Trials < 0) or (LMember.Weight < 0) or
+          (LMember.Weight > CMaximumCloudWeight) then
+      begin
+        raise ERangeError.Create('Invalid Argo cloud member values');
+      end;
+      PutRaw(LStream, LMember.Span);
+      PutU32(LStream, LMember.IslandId);
+      PutU32(LStream, Cardinal(LMember.Ordinal));
+      PutU64(LStream, QWord(LMember.Support));
+      PutU64(LStream, QWord(LMember.Trials));
+      PutU32(LStream, Cardinal(LMember.Weight));
+    end;
+    PutU32(LStream, Length(ACloud.Links));
+    for LIndex := 0 to High(ACloud.Links) do
+    begin
+      LLink := ACloud.Links[LIndex];
+      if ((LLink.TargetCloud = 0) and (LLink.TargetIsland = 0)) or
+          (Ord(LLink.Scope) > Ord(High(TCloudLinkScope))) or
+          (LLink.Support < 0) or (LLink.Conflict < 0) or
+          (LLink.Trials < 0) or (LLink.MinDistance < 0) or
+          (LLink.MaxDistance < LLink.MinDistance) or
+          (LLink.Weight < 0) or (LLink.Weight > CMaximumCloudWeight) then
+      begin
+        raise ERangeError.Create('Invalid Argo cloud link values');
+      end;
+      PutU32(LStream, LLink.ConditionCloud);
+      PutU32(LStream, LLink.TargetCloud);
+      PutU32(LStream, LLink.TargetIsland);
+      PutRaw(LStream, LLink.TargetSpan);
+      PutU8(LStream, Byte(Ord(LLink.Scope)));
+      PutU64(LStream, QWord(LLink.Support));
+      PutU64(LStream, QWord(LLink.Conflict));
+      PutU64(LStream, QWord(LLink.Trials));
+      PutU32(LStream, Cardinal(LLink.MinDistance));
+      PutU32(LStream, Cardinal(LLink.MaxDistance));
+      PutU32(LStream, Cardinal(LLink.Weight));
+      PutU8(LStream, Byte(Ord(LLink.Hard)));
+    end;
+    Result := ToBytes(LStream);
+  finally
+    LStream.Free;
+  end;
+end;
+
+function DecodeCloud(const ABytes: TBytes; out ACloud: TMuseCloud;
+  out AError: String): Boolean;
+var
+  LFlag: Byte;
+  LIndex: Integer;
+  LStream: TMemoryStream;
+begin
+  ACloud := Default(TMuseCloud);
+  AError := '';
+  LStream := FromBytes(ABytes);
+  try
+    try
+      GetMagic(LStream, CCloudMagic);
+      if GetU32(LStream) <> ArgoCloudFormatVersion then
+      begin
+        raise EReadError.Create('Unsupported Argo cloud version');
+      end;
+      ACloud.Id := GetU32(LStream);
+      ACloud.Level := GetU8(LStream);
+      LFlag := GetU8(LStream);
+      if (ACloud.Id = 0) or (ACloud.Level < 1) or
+          (LFlag > Ord(High(TCloudKind))) then
+      begin
+        raise EReadError.Create('Invalid Argo cloud header');
+      end;
+      ACloud.Kind := TCloudKind(LFlag);
+      ACloud.Sequence := GetRaw(LStream);
+      ACloud.Support := Int64(GetU64(LStream));
+      ACloud.DescriptionGain := Int64(GetU64(LStream));
+      if ACloud.Support < 0 then
+      begin
+        raise EReadError.Create('Invalid Argo cloud support');
+      end;
+      LFlag := GetU8(LStream);
+      if LFlag > 1 then
+      begin
+        raise EReadError.Create('Invalid Argo cloud position flag');
+      end;
+      if LFlag = 1 then
+      begin
+        ACloud.Position.X := Integer(GetU32(LStream));
+        ACloud.Position.Y := Integer(GetU32(LStream));
+        ACloud.Position.Z := Integer(GetU32(LStream));
+        ACloud.Position.Placed := True;
+        if (Abs(Int64(ACloud.Position.X)) > CMaximumIslandCoordinate) or
+            (Abs(Int64(ACloud.Position.Y)) > CMaximumIslandCoordinate) or
+            (Abs(Int64(ACloud.Position.Z)) > CMaximumIslandCoordinate) then
+        begin
+          raise EReadError.Create('Argo cloud position is outside its bound');
+        end;
+      end;
+      SetLength(ACloud.Members, GetBoundedCount(LStream,
+        CMaximumIslandItems, 33, 'Argo cloud member'));
+      for LIndex := 0 to High(ACloud.Members) do
+      begin
+        ACloud.Members[LIndex].Span := GetRaw(LStream);
+        ACloud.Members[LIndex].IslandId := GetU32(LStream);
+        ACloud.Members[LIndex].Ordinal := Integer(GetU32(LStream));
+        ACloud.Members[LIndex].Support := Int64(GetU64(LStream));
+        ACloud.Members[LIndex].Trials := Int64(GetU64(LStream));
+        ACloud.Members[LIndex].Weight := Integer(GetU32(LStream));
+        if (ACloud.Members[LIndex].Span = '') or
+            (ACloud.Members[LIndex].IslandId = 0) or
+            (ACloud.Members[LIndex].Ordinal < -1) or
+            (ACloud.Members[LIndex].Support < 0) or
+            (ACloud.Members[LIndex].Trials < 0) or
+            (ACloud.Members[LIndex].Weight < 0) or
+            (ACloud.Members[LIndex].Weight > CMaximumCloudWeight) then
+        begin
+          raise EReadError.Create('Invalid Argo cloud member values');
+        end;
+      end;
+      SetLength(ACloud.Links, GetBoundedCount(LStream,
+        CMaximumIslandItems, 54, 'Argo cloud link'));
+      for LIndex := 0 to High(ACloud.Links) do
+      begin
+        ACloud.Links[LIndex].ConditionCloud := GetU32(LStream);
+        ACloud.Links[LIndex].TargetCloud := GetU32(LStream);
+        ACloud.Links[LIndex].TargetIsland := GetU32(LStream);
+        ACloud.Links[LIndex].TargetSpan := GetRaw(LStream);
+        LFlag := GetU8(LStream);
+        if LFlag > Ord(High(TCloudLinkScope)) then
+        begin
+          raise EReadError.Create('Invalid Argo cloud link scope');
+        end;
+        ACloud.Links[LIndex].Scope := TCloudLinkScope(LFlag);
+        ACloud.Links[LIndex].Support := Int64(GetU64(LStream));
+        ACloud.Links[LIndex].Conflict := Int64(GetU64(LStream));
+        ACloud.Links[LIndex].Trials := Int64(GetU64(LStream));
+        ACloud.Links[LIndex].MinDistance := Integer(GetU32(LStream));
+        ACloud.Links[LIndex].MaxDistance := Integer(GetU32(LStream));
+        ACloud.Links[LIndex].Weight := Integer(GetU32(LStream));
+        LFlag := GetU8(LStream);
+        if LFlag > 1 then
+        begin
+          raise EReadError.Create('Invalid Argo cloud link hard flag');
+        end;
+        ACloud.Links[LIndex].Hard := LFlag = 1;
+        if ((ACloud.Links[LIndex].TargetCloud = 0) and
+            (ACloud.Links[LIndex].TargetIsland = 0)) or
+            (ACloud.Links[LIndex].Support < 0) or
+            (ACloud.Links[LIndex].Conflict < 0) or
+            (ACloud.Links[LIndex].Trials < 0) or
+            (ACloud.Links[LIndex].MinDistance < 0) or
+            (ACloud.Links[LIndex].MaxDistance <
+            ACloud.Links[LIndex].MinDistance) or
+            (ACloud.Links[LIndex].Weight < 0) or
+            (ACloud.Links[LIndex].Weight > CMaximumCloudWeight) then
+        begin
+          raise EReadError.Create('Invalid Argo cloud link values');
+        end;
+      end;
+      AtEnd(LStream);
+      Result := True;
+    except
+      on LException: Exception do
+      begin
+        AError := LException.Message;
+        Result := False;
+      end;
+    end;
+  finally
+    LStream.Free;
+  end;
 end;
 
 function EncodeIsland(const AIsland: TMuseIsland): TBytes;
@@ -1033,7 +1363,8 @@ begin
   end;
 end;
 
-function EncodeIdLeaf(const AEntries: TIdEntries; const AStart,
+function EncodeIdLeafEx(const AMagic: RawByteString;
+  const AVersion: Cardinal; const AEntries: TIdEntries; const AStart,
   ACount: Integer): TBytes;
 var
   LIndex: Integer;
@@ -1041,8 +1372,8 @@ var
 begin
   LStream := TMemoryStream.Create;
   try
-    PutMagic(LStream, CIdLeafMagic);
-    PutU32(LStream, ArgoFormatVersion);
+    PutMagic(LStream, AMagic);
+    PutU32(LStream, AVersion);
     PutU32(LStream, ACount);
     for LIndex := AStart to AStart + ACount - 1 do
     begin
@@ -1057,7 +1388,22 @@ begin
   end;
 end;
 
-function DecodeIdLeaf(const ABytes: TBytes; out AEntries: TIdEntries;
+function EncodeIdLeaf(const AEntries: TIdEntries; const AStart,
+  ACount: Integer): TBytes;
+begin
+  Result := EncodeIdLeafEx(CIdLeafMagic, ArgoFormatVersion, AEntries,
+    AStart, ACount);
+end;
+
+function EncodeCloudIdLeaf(const AEntries: TIdEntries; const AStart,
+  ACount: Integer): TBytes;
+begin
+  Result := EncodeIdLeafEx(CCloudIdLeafMagic, ArgoCloudFormatVersion,
+    AEntries, AStart, ACount);
+end;
+
+function DecodeIdLeafEx(const ABytes: TBytes; const AMagic: RawByteString;
+  const AVersion: Cardinal; const ALabel: String; out AEntries: TIdEntries;
   out AError: String): Boolean;
 var
   LIndex: Integer;
@@ -1068,13 +1414,13 @@ begin
   LStream := FromBytes(ABytes);
   try
     try
-      GetMagic(LStream, CIdLeafMagic);
-      if GetU32(LStream) <> ArgoFormatVersion then
+      GetMagic(LStream, AMagic);
+      if GetU32(LStream) <> AVersion then
       begin
-        raise EReadError.Create('Unsupported Argo ID page version');
+        raise EReadError.Create('Unsupported ' + ALabel + ' version');
       end;
       SetLength(AEntries, GetBoundedCount(LStream,
-        ArgoIndexPageEntries, 92, 'Argo ID page'));
+        ArgoIndexPageEntries, 92, ALabel));
       for LIndex := 0 to High(AEntries) do
       begin
         AEntries[LIndex].Id := GetU32(LStream);
@@ -1088,7 +1434,7 @@ begin
             (AEntries[LIndex].Length > QWord(AEntries[LIndex].Artifact.Size) -
             AEntries[LIndex].Offset) then
         begin
-          raise EReadError.Create('Invalid Argo ID page order');
+          raise EReadError.Create('Invalid ' + ALabel + ' order');
         end;
       end;
       AtEnd(LStream);
@@ -1105,15 +1451,30 @@ begin
   end;
 end;
 
-function EncodeIdRoot(const APages: TIdPages): TBytes;
+function DecodeIdLeaf(const ABytes: TBytes; out AEntries: TIdEntries;
+  out AError: String): Boolean;
+begin
+  Result := DecodeIdLeafEx(ABytes, CIdLeafMagic, ArgoFormatVersion,
+    'Argo ID page', AEntries, AError);
+end;
+
+function DecodeCloudIdLeaf(const ABytes: TBytes; out AEntries: TIdEntries;
+  out AError: String): Boolean;
+begin
+  Result := DecodeIdLeafEx(ABytes, CCloudIdLeafMagic, ArgoCloudFormatVersion,
+    'Argo cloud ID page', AEntries, AError);
+end;
+
+function EncodeIdRootEx(const AMagic: RawByteString;
+  const AVersion: Cardinal; const APages: TIdPages): TBytes;
 var
   LIndex: Integer;
   LStream: TMemoryStream;
 begin
   LStream := TMemoryStream.Create;
   try
-    PutMagic(LStream, CIdRootMagic);
-    PutU32(LStream, ArgoFormatVersion);
+    PutMagic(LStream, AMagic);
+    PutU32(LStream, AVersion);
     PutU32(LStream, Length(APages));
     for LIndex := 0 to High(APages) do
     begin
@@ -1127,7 +1488,18 @@ begin
   end;
 end;
 
-function DecodeIdRoot(const ABytes: TBytes; out APages: TIdPages;
+function EncodeIdRoot(const APages: TIdPages): TBytes;
+begin
+  Result := EncodeIdRootEx(CIdRootMagic, ArgoFormatVersion, APages);
+end;
+
+function EncodeCloudIdRoot(const APages: TIdPages): TBytes;
+begin
+  Result := EncodeIdRootEx(CCloudIdRootMagic, ArgoCloudFormatVersion, APages);
+end;
+
+function DecodeIdRootEx(const ABytes: TBytes; const AMagic: RawByteString;
+  const AVersion: Cardinal; const ALabel: String; out APages: TIdPages;
   out AError: String): Boolean;
 var
   LIndex: Integer;
@@ -1138,13 +1510,13 @@ begin
   LStream := FromBytes(ABytes);
   try
     try
-      GetMagic(LStream, CIdRootMagic);
-      if GetU32(LStream) <> ArgoFormatVersion then
+      GetMagic(LStream, AMagic);
+      if GetU32(LStream) <> AVersion then
       begin
-        raise EReadError.Create('Unsupported Argo ID root version');
+        raise EReadError.Create('Unsupported ' + ALabel + ' version');
       end;
       SetLength(APages, GetBoundedCount(LStream,
-        CMaximumRootPages, 84, 'Argo ID root'));
+        CMaximumRootPages, 84, ALabel));
       for LIndex := 0 to High(APages) do
       begin
         APages[LIndex].FirstID := GetU32(LStream);
@@ -1155,7 +1527,7 @@ begin
             ((LIndex > 0) and
             (APages[LIndex - 1].LastID >= APages[LIndex].FirstID)) then
         begin
-          raise EReadError.Create('Invalid Argo ID root order');
+          raise EReadError.Create('Invalid ' + ALabel + ' order');
         end;
       end;
       AtEnd(LStream);
@@ -1170,6 +1542,20 @@ begin
   finally
     LStream.Free;
   end;
+end;
+
+function DecodeIdRoot(const ABytes: TBytes; out APages: TIdPages;
+  out AError: String): Boolean;
+begin
+  Result := DecodeIdRootEx(ABytes, CIdRootMagic, ArgoFormatVersion,
+    'Argo ID root', APages, AError);
+end;
+
+function DecodeCloudIdRoot(const ABytes: TBytes; out APages: TIdPages;
+  out AError: String): Boolean;
+begin
+  Result := DecodeIdRootEx(ABytes, CCloudIdRootMagic, ArgoCloudFormatVersion,
+    'Argo cloud ID root', APages, AError);
 end;
 
 function EncodeSpanLeaf(const AEntries: TSpanEntries; const AStart,
@@ -1237,15 +1623,16 @@ begin
   end;
 end;
 
-function EncodeSpanRoot(const APages: TSpanPages): TBytes;
+function EncodeSpanRootEx(const AMagic: RawByteString;
+  const AVersion: Cardinal; const APages: TSpanPages): TBytes;
 var
   LIndex: Integer;
   LStream: TMemoryStream;
 begin
   LStream := TMemoryStream.Create;
   try
-    PutMagic(LStream, CSpanRootMagic);
-    PutU32(LStream, ArgoFormatVersion);
+    PutMagic(LStream, AMagic);
+    PutU32(LStream, AVersion);
     PutU32(LStream, Length(APages));
     for LIndex := 0 to High(APages) do
     begin
@@ -1259,7 +1646,20 @@ begin
   end;
 end;
 
-function DecodeSpanRoot(const ABytes: TBytes; out APages: TSpanPages;
+function EncodeSpanRoot(const APages: TSpanPages): TBytes;
+begin
+  Result := EncodeSpanRootEx(CSpanRootMagic, ArgoFormatVersion, APages);
+end;
+
+function EncodeSpanCloudRoot(const APages: TSpanPages): TBytes;
+begin
+  Result := EncodeSpanRootEx(CSpanCloudRootMagic, ArgoCloudFormatVersion,
+    APages);
+end;
+
+function DecodeSpanRootEx(const ABytes: TBytes; const AMagic: RawByteString;
+  const AVersion: Cardinal; const ALabel: String;
+  const ARequireNonEmpty: Boolean; out APages: TSpanPages;
   out AError: String): Boolean;
 var
   LIndex: Integer;
@@ -1270,24 +1670,129 @@ begin
   LStream := FromBytes(ABytes);
   try
     try
-      GetMagic(LStream, CSpanRootMagic);
-      if GetU32(LStream) <> ArgoFormatVersion then
+      GetMagic(LStream, AMagic);
+      if GetU32(LStream) <> AVersion then
       begin
-        raise EReadError.Create('Unsupported Argo span root version');
+        raise EReadError.Create('Unsupported ' + ALabel + ' version');
       end;
       SetLength(APages, GetBoundedCount(LStream,
-        CMaximumRootPages, 84, 'Argo span root'));
+        CMaximumRootPages, 84, ALabel));
       for LIndex := 0 to High(APages) do
       begin
         APages[LIndex].FirstSpan := GetRaw(LStream);
         APages[LIndex].LastSpan := GetRaw(LStream);
         APages[LIndex].Reference := GetRef(LStream);
-        if (CompareRaw(APages[LIndex].FirstSpan,
+        if (ARequireNonEmpty and ((APages[LIndex].FirstSpan = '') or
+            (APages[LIndex].LastSpan = ''))) or
+            (CompareRaw(APages[LIndex].FirstSpan,
             APages[LIndex].LastSpan) > 0) or ((LIndex > 0) and
             (CompareRaw(APages[LIndex - 1].LastSpan,
             APages[LIndex].FirstSpan) >= 0)) then
         begin
-          raise EReadError.Create('Invalid Argo span root order');
+          raise EReadError.Create('Invalid ' + ALabel + ' order');
+        end;
+      end;
+      AtEnd(LStream);
+      Result := True;
+    except
+      on LException: Exception do
+      begin
+        AError := LException.Message;
+        Result := False;
+      end;
+    end;
+  finally
+    LStream.Free;
+  end;
+end;
+
+function DecodeSpanRoot(const ABytes: TBytes; out APages: TSpanPages;
+  out AError: String): Boolean;
+begin
+  Result := DecodeSpanRootEx(ABytes, CSpanRootMagic, ArgoFormatVersion,
+    'Argo span root', False, APages, AError);
+end;
+
+function DecodeSpanCloudRoot(const ABytes: TBytes; out APages: TSpanPages;
+  out AError: String): Boolean;
+begin
+  Result := DecodeSpanRootEx(ABytes, CSpanCloudRootMagic,
+    ArgoCloudFormatVersion, 'Argo span cloud root', True, APages, AError);
+end;
+
+function EncodeSpanCloudLeaf(const AEntries: TSpanCloudEntries; const AStart,
+  ACount: Integer): TBytes;
+var
+  LCloudIndex: Integer;
+  LIndex: Integer;
+  LStream: TMemoryStream;
+begin
+  LStream := TMemoryStream.Create;
+  try
+    PutMagic(LStream, CSpanCloudLeafMagic);
+    PutU32(LStream, ArgoCloudFormatVersion);
+    PutU32(LStream, ACount);
+    for LIndex := AStart to AStart + ACount - 1 do
+    begin
+      PutRaw(LStream, AEntries[LIndex].Span);
+      PutU32(LStream, Length(AEntries[LIndex].CloudIDs));
+      for LCloudIndex := 0 to High(AEntries[LIndex].CloudIDs) do
+      begin
+        PutU32(LStream, AEntries[LIndex].CloudIDs[LCloudIndex]);
+      end;
+    end;
+    Result := ToBytes(LStream);
+  finally
+    LStream.Free;
+  end;
+end;
+
+function DecodeSpanCloudLeaf(const ABytes: TBytes;
+  out AEntries: TSpanCloudEntries; out AError: String): Boolean;
+var
+  LCloudIndex: Integer;
+  LIdCount: Cardinal;
+  LIndex: Integer;
+  LStream: TMemoryStream;
+begin
+  AEntries := nil;
+  AError := '';
+  LStream := FromBytes(ABytes);
+  try
+    try
+      GetMagic(LStream, CSpanCloudLeafMagic);
+      if GetU32(LStream) <> ArgoCloudFormatVersion then
+      begin
+        raise EReadError.Create('Unsupported Argo span cloud page version');
+      end;
+      SetLength(AEntries, GetBoundedCount(LStream,
+        ArgoIndexPageEntries, 13, 'Argo span cloud page'));
+      for LIndex := 0 to High(AEntries) do
+      begin
+        AEntries[LIndex].Span := GetRaw(LStream);
+        if (AEntries[LIndex].Span = '') or ((LIndex > 0) and
+            (CompareRaw(AEntries[LIndex - 1].Span,
+            AEntries[LIndex].Span) >= 0)) then
+        begin
+          raise EReadError.Create('Invalid Argo span cloud page order');
+        end;
+        LIdCount := GetBoundedCount(LStream, CMaximumIslandItems, 4,
+          'Argo span cloud IDs');
+        if LIdCount = 0 then
+        begin
+          raise EReadError.Create('Empty Argo span cloud entry');
+        end;
+        SetLength(AEntries[LIndex].CloudIDs, LIdCount);
+        for LCloudIndex := 0 to High(AEntries[LIndex].CloudIDs) do
+        begin
+          AEntries[LIndex].CloudIDs[LCloudIndex] := GetU32(LStream);
+          if (AEntries[LIndex].CloudIDs[LCloudIndex] = 0) or
+              ((LCloudIndex > 0) and
+              (AEntries[LIndex].CloudIDs[LCloudIndex - 1] >=
+              AEntries[LIndex].CloudIDs[LCloudIndex])) then
+          begin
+            raise EReadError.Create('Invalid Argo span cloud ID order');
+          end;
         end;
       end;
       AtEnd(LStream);
@@ -1305,7 +1810,8 @@ begin
 end;
 
 function ValidateDecodedObject(const AKind: TArgoObjectKind;
-  const ABytes: TBytes; out APage: TArgoStore.TIndexPage; out AError: String): Boolean;
+  const ABytes: TBytes; out APage: TArgoStore.TIndexPage;
+  out AError: String): Boolean;
 begin
   APage := Default(TArgoStore.TIndexPage);
   if AKind <> aokIndexPage then
@@ -1335,6 +1841,22 @@ begin
   begin
     Exit(DecodeSpanLeaf(ABytes, APage.SpanEntries, AError));
   end;
+  if APage.Magic = CCloudIdRootMagic then
+  begin
+    Exit(DecodeCloudIdRoot(ABytes, APage.IdPages, AError));
+  end;
+  if APage.Magic = CCloudIdLeafMagic then
+  begin
+    Exit(DecodeCloudIdLeaf(ABytes, APage.IdEntries, AError));
+  end;
+  if APage.Magic = CSpanCloudRootMagic then
+  begin
+    Exit(DecodeSpanCloudRoot(ABytes, APage.SpanPages, AError));
+  end;
+  if APage.Magic = CSpanCloudLeafMagic then
+  begin
+    Exit(DecodeSpanCloudLeaf(ABytes, APage.SpanCloudEntries, AError));
+  end;
   AError := 'Unexpected Argo object type';
   Result := False;
 end;
@@ -1356,6 +1878,37 @@ begin
     PutU32(LStream, AMaxSpan);
     PutRef(LStream, AIdRoot);
     PutRef(LStream, ASpanRoot);
+    Result := ToBytes(LStream);
+  finally
+    LStream.Free;
+  end;
+end;
+
+function EncodeManifestV3(const AModel, ARevision: String;
+  const AIslandCount: Cardinal; const ALinkCount: QWord;
+  const AMaxSpan: Cardinal; const AIdRoot, ASpanRoot: TObjectRef;
+  const ACloudCount: Cardinal; const ACloudLinkCount: QWord;
+  const AMaxCloudBytes: Cardinal;
+  const ACloudIdRoot, ASpanCloudRoot: TObjectRef): TBytes;
+var
+  LStream: TMemoryStream;
+begin
+  LStream := TMemoryStream.Create;
+  try
+    PutMagic(LStream, CManifestMagic);
+    PutU32(LStream, ArgoCloudFormatVersion);
+    PutString(LStream, AModel);
+    PutString(LStream, ARevision);
+    PutU32(LStream, AIslandCount);
+    PutU64(LStream, ALinkCount);
+    PutU32(LStream, AMaxSpan);
+    PutRef(LStream, AIdRoot);
+    PutRef(LStream, ASpanRoot);
+    PutU32(LStream, ACloudCount);
+    PutU64(LStream, ACloudLinkCount);
+    PutU32(LStream, AMaxCloudBytes);
+    PutOptionalRef(LStream, ACloudIdRoot);
+    PutOptionalRef(LStream, ASpanCloudRoot);
     Result := ToBytes(LStream);
   finally
     LStream.Free;
@@ -1458,6 +2011,188 @@ begin
   begin
     QuickSortSpans(AValues, 0, High(AValues));
   end;
+end;
+
+procedure QuickSortClouds(var AValues: TMuseClouds;
+  const ALeft, ARight: Integer);
+var
+  LIndex: Integer;
+  LOther: Integer;
+  LPivot: Cardinal;
+  LValue: TMuseCloud;
+begin
+  LIndex := ALeft;
+  LOther := ARight;
+  LPivot := AValues[(ALeft + ARight) div 2].Id;
+  repeat
+  begin
+    while AValues[LIndex].Id < LPivot do
+    begin
+      Inc(LIndex);
+    end;
+    while AValues[LOther].Id > LPivot do
+    begin
+      Dec(LOther);
+    end;
+    if LIndex <= LOther then
+    begin
+      LValue := AValues[LIndex];
+      AValues[LIndex] := AValues[LOther];
+      AValues[LOther] := LValue;
+      Inc(LIndex);
+      Dec(LOther);
+    end;
+  end;
+  until LIndex > LOther;
+  if ALeft < LOther then
+  begin
+    QuickSortClouds(AValues, ALeft, LOther);
+  end;
+  if LIndex < ARight then
+  begin
+    QuickSortClouds(AValues, LIndex, ARight);
+  end;
+end;
+
+procedure SortClouds(var AValues: TMuseClouds);
+begin
+  if Length(AValues) > 1 then
+  begin
+    QuickSortClouds(AValues, 0, High(AValues));
+  end;
+end;
+
+function CompareSpanCloudPair(const ALeft, ARight: TSpanCloudPair): Integer;
+begin
+  Result := CompareRaw(ALeft.Span, ARight.Span);
+  if Result = 0 then
+  begin
+    if ALeft.CloudID < ARight.CloudID then
+    begin
+      Exit(-1);
+    end;
+    if ALeft.CloudID > ARight.CloudID then
+    begin
+      Exit(1);
+    end;
+  end;
+end;
+
+procedure QuickSortSpanCloudPairs(var AValues: TSpanCloudPairs;
+  const ALeft, ARight: Integer);
+var
+  LIndex: Integer;
+  LOther: Integer;
+  LPivot: TSpanCloudPair;
+  LValue: TSpanCloudPair;
+begin
+  LIndex := ALeft;
+  LOther := ARight;
+  LPivot := AValues[(ALeft + ARight) div 2];
+  repeat
+  begin
+    while CompareSpanCloudPair(AValues[LIndex], LPivot) < 0 do
+    begin
+      Inc(LIndex);
+    end;
+    while CompareSpanCloudPair(AValues[LOther], LPivot) > 0 do
+    begin
+      Dec(LOther);
+    end;
+    if LIndex <= LOther then
+    begin
+      LValue := AValues[LIndex];
+      AValues[LIndex] := AValues[LOther];
+      AValues[LOther] := LValue;
+      Inc(LIndex);
+      Dec(LOther);
+    end;
+  end;
+  until LIndex > LOther;
+  if ALeft < LOther then
+  begin
+    QuickSortSpanCloudPairs(AValues, ALeft, LOther);
+  end;
+  if LIndex < ARight then
+  begin
+    QuickSortSpanCloudPairs(AValues, LIndex, ARight);
+  end;
+end;
+
+function BuildSpanCloudEntries(const AClouds: TMuseClouds): TSpanCloudEntries;
+var
+  LCloud: TMuseCloud;
+  LCount: Integer;
+  LEntryCount: Integer;
+  LGroupEnd: Integer;
+  LIdCount: Integer;
+  LIndex: Integer;
+  LMember: TCloudMember;
+  LPairs: TSpanCloudPairs;
+  LScan: Integer;
+  LTotal: Int64;
+begin
+  Result := nil;
+  LTotal := 0;
+  for LCloud in AClouds do
+  begin
+    Inc(LTotal, Length(LCloud.Members));
+  end;
+  if LTotal = 0 then
+  begin
+    Exit;
+  end;
+  if LTotal > Int64(16) * CMaximumIslandItems then
+  begin
+    raise EArgumentException.Create('Argo model has too many cloud members');
+  end;
+  SetLength(LPairs, LTotal);
+  LCount := 0;
+  for LCloud in AClouds do
+  begin
+    for LMember in LCloud.Members do
+    begin
+      LPairs[LCount].Span := LMember.Span;
+      LPairs[LCount].CloudID := LCloud.Id;
+      Inc(LCount);
+    end;
+  end;
+  if Length(LPairs) > 1 then
+  begin
+    QuickSortSpanCloudPairs(LPairs, 0, High(LPairs));
+  end;
+  LEntryCount := 0;
+  LIndex := 0;
+  while LIndex < Length(LPairs) do
+  begin
+    LGroupEnd := LIndex + 1;
+    while (LGroupEnd < Length(LPairs)) and
+        (CompareRaw(LPairs[LGroupEnd].Span, LPairs[LIndex].Span) = 0) do
+    begin
+      Inc(LGroupEnd);
+    end;
+    if LEntryCount = Length(Result) then
+    begin
+      SetLength(Result, LEntryCount * 2 + 16);
+    end;
+    Result[LEntryCount].Span := LPairs[LIndex].Span;
+    SetLength(Result[LEntryCount].CloudIDs, LGroupEnd - LIndex);
+    LIdCount := 0;
+    for LScan := LIndex to LGroupEnd - 1 do
+    begin
+      if (LIdCount = 0) or
+          (Result[LEntryCount].CloudIDs[LIdCount - 1] <>
+          LPairs[LScan].CloudID) then
+      begin
+        Result[LEntryCount].CloudIDs[LIdCount] := LPairs[LScan].CloudID;
+        Inc(LIdCount);
+      end;
+    end;
+    SetLength(Result[LEntryCount].CloudIDs, LIdCount);
+    Inc(LEntryCount);
+    LIndex := LGroupEnd;
+  end;
+  SetLength(Result, LEntryCount);
 end;
 
 function HasIsland(const AValues: TMuseIslands; const AID: Cardinal): Boolean;
@@ -1634,7 +2369,27 @@ class function TArgoWriter.WriteModel(const ARoot, AModelID,
   ARevisionID: String; const AIslands: TMuseIslands;
   out AError: String): Boolean;
 var
+  LModel: TMuseModel;
+begin
+  LModel.Islands := AIslands;
+  LModel.Clouds := nil;
+  Result := WriteModel(ARoot, AModelID, ARevisionID, LModel, AError);
+end;
+
+class function TArgoWriter.WriteModel(const ARoot, AModelID,
+  ARevisionID: String; const AModel: TMuseModel;
+  out AError: String): Boolean;
+var
   LBytes: TBytes;
+  LCloud: TMuseCloud;
+  LCloudBytes: TByteArrays;
+  LCloudIdEntries: TIdEntries;
+  LCloudIdPages: TIdPages;
+  LCloudLink: TCloudLink;
+  LCloudLinkCount: QWord;
+  LCloudMember: TCloudMember;
+  LCloudRoot: TObjectRef;
+  LClouds: TMuseClouds;
   LCount: Integer;
   LIdEntries: TIdEntries;
   LIdPages: TIdPages;
@@ -1646,6 +2401,7 @@ var
   LLinkCount: QWord;
   LManifest: TBytes;
   LManifestStream: TFileStream;
+  LMaxCloudBytes: Cardinal;
   LMaxSpan: Cardinal;
   LPage: Integer;
   LPack: TMemoryStream;
@@ -1653,6 +2409,9 @@ var
   LPackReference: TObjectRef;
   LRoot: TObjectRef;
   LSpan: RawByteString;
+  LSpanCloudEntries: TSpanCloudEntries;
+  LSpanCloudPages: TSpanPages;
+  LSpanCloudRoot: TObjectRef;
   LSpanEntries: TSpanEntries;
   LSpanIndex: Integer;
   LSpanPages: TSpanPages;
@@ -1669,6 +2428,7 @@ begin
   begin
     Exit;
   end;
+  LTemporary := '';
   try
   try
     if (not IsArgoIdentifier(AModelID)) or
@@ -1681,7 +2441,7 @@ begin
     begin
       raise EWriteError.Create('Argo revision already exists');
     end;
-    LIslands := Copy(AIslands);
+    LIslands := Copy(AModel.Islands);
     SortIslands(LIslands);
     LSpanIndex := 0;
     for LIndex := 0 to High(LIslands) do
@@ -1740,6 +2500,97 @@ begin
           'A span may belong to only one island');
       end;
     end;
+
+    LClouds := Copy(AModel.Clouds);
+    SortClouds(LClouds);
+    if Length(LClouds) > CMaximumIslandItems then
+    begin
+      raise EArgumentException.Create('Argo model has too many clouds');
+    end;
+    LCloudLinkCount := 0;
+    LMaxCloudBytes := 0;
+    for LIndex := 0 to High(LClouds) do
+    begin
+      LCloud := LClouds[LIndex];
+      if LCloud.Id <> Cardinal(LIndex + 1) then
+      begin
+        raise EArgumentException.Create(
+          'Cloud IDs must be sequential starting at 1');
+      end;
+      if (LCloud.Level < 1) or (Ord(LCloud.Kind) > Ord(High(TCloudKind))) or
+          (Length(LCloud.Sequence) > CMaximumStringBytes) or
+          (LCloud.Support < 0) then
+      begin
+        raise EArgumentException.Create('Invalid Argo cloud header');
+      end;
+      if LCloud.Position.Placed and
+          ((Abs(Int64(LCloud.Position.X)) > CMaximumIslandCoordinate) or
+          (Abs(Int64(LCloud.Position.Y)) > CMaximumIslandCoordinate) or
+          (Abs(Int64(LCloud.Position.Z)) > CMaximumIslandCoordinate)) then
+      begin
+        raise EArgumentException.Create(
+          'Argo cloud position is outside its bound');
+      end;
+      if (Length(LCloud.Members) > CMaximumIslandItems) or
+          (Length(LCloud.Links) > CMaximumIslandItems) then
+      begin
+        raise EArgumentException.Create('Argo cloud exceeds item limit');
+      end;
+      for LCloudMember in LCloud.Members do
+      begin
+        if (LCloudMember.Span = '') or (LCloudMember.IslandId = 0) or
+            (LCloudMember.Ordinal < -1) or (LCloudMember.Support < 0) or
+            (LCloudMember.Trials < 0) or (LCloudMember.Weight < 0) or
+            (LCloudMember.Weight > CMaximumCloudWeight) then
+        begin
+          raise EArgumentException.Create('Invalid Argo cloud member');
+        end;
+        if (not FindIslandIndex(LIslands, LCloudMember.IslandId,
+            LTargetIndex)) or
+            (not IslandHasSpan(LIslands[LTargetIndex], LCloudMember.Span)) then
+        begin
+          raise EArgumentException.Create(
+            'Argo cloud member span does not exist on its island');
+        end;
+      end;
+      for LCloudLink in LCloud.Links do
+      begin
+        if ((LCloudLink.TargetCloud = 0) and (LCloudLink.TargetIsland = 0)) or
+            (LCloudLink.ConditionCloud > Cardinal(Length(LClouds))) or
+            (LCloudLink.TargetCloud > Cardinal(Length(LClouds))) or
+            (Ord(LCloudLink.Scope) > Ord(High(TCloudLinkScope))) or
+            (LCloudLink.Support < 0) or (LCloudLink.Conflict < 0) or
+            (LCloudLink.Trials < 0) or (LCloudLink.MinDistance < 0) or
+            (LCloudLink.MaxDistance < LCloudLink.MinDistance) or
+            (LCloudLink.Weight < 0) or
+            (LCloudLink.Weight > CMaximumCloudWeight) then
+        begin
+          raise EArgumentException.Create('Invalid Argo cloud link');
+        end;
+        if LCloudLink.TargetIsland > 0 then
+        begin
+          if not FindIslandIndex(LIslands, LCloudLink.TargetIsland,
+              LTargetIndex) then
+          begin
+            raise EArgumentException.Create(
+              'Argo cloud link target island is missing');
+          end;
+          if (LCloudLink.TargetSpan <> '') and
+              (not IslandHasSpan(LIslands[LTargetIndex],
+              LCloudLink.TargetSpan)) then
+          begin
+            raise EArgumentException.Create(
+              'Argo cloud link target island does not own its span');
+          end;
+        end;
+      end;
+      Inc(LCloudLinkCount, Length(LCloud.Links));
+      if Cardinal(Length(LCloud.Sequence)) > LMaxCloudBytes then
+      begin
+        LMaxCloudBytes := Length(LCloud.Sequence);
+      end;
+    end;
+
     SetLength(LIdEntries, Length(LIslands));
     SetLength(LIslandBytes, Length(LIslands));
     LSpanIndex := 0;
@@ -1760,7 +2611,8 @@ begin
       LIdEntries[LIndex].Id := LIsland.Id;
     end;
 
-    SetLength(LIdPages, (Length(LIdEntries) + ArgoIndexPageEntries - 1) div ArgoIndexPageEntries);
+    SetLength(LIdPages, (Length(LIdEntries) + ArgoIndexPageEntries - 1) div
+      ArgoIndexPageEntries);
     for LPage := 0 to High(LIdPages) do
     begin
       LIndex := LPage * ArgoIndexPageEntries;
@@ -1853,8 +2705,126 @@ begin
       Exit;
     end;
 
-    LManifest := EncodeManifest(AModelID, ARevisionID, Length(LIslands),
-      LLinkCount, LMaxSpan, LRoot, LSpanRoot);
+    if Length(LClouds) = 0 then
+    begin
+      LManifest := EncodeManifest(AModelID, ARevisionID, Length(LIslands),
+        LLinkCount, LMaxSpan, LRoot, LSpanRoot);
+    end
+    else
+    begin
+      SetLength(LCloudIdEntries, Length(LClouds));
+      SetLength(LCloudBytes, Length(LClouds));
+      for LIndex := 0 to High(LClouds) do
+      begin
+        LCloudBytes[LIndex] := EncodeCloud(LClouds[LIndex]);
+        LCloudIdEntries[LIndex].Id := LClouds[LIndex].Id;
+      end;
+      SetLength(LCloudIdPages,
+        (Length(LCloudIdEntries) + ArgoIndexPageEntries - 1) div
+        ArgoIndexPageEntries);
+      for LPage := 0 to High(LCloudIdPages) do
+      begin
+        LIndex := LPage * ArgoIndexPageEntries;
+        LCount := Length(LCloudIdEntries) - LIndex;
+        if LCount > ArgoIndexPageEntries then
+        begin
+          LCount := ArgoIndexPageEntries;
+        end;
+        LPack := TMemoryStream.Create;
+        try
+          LPackStart := LIndex;
+          for LSpanIndex := LIndex to LIndex + LCount - 1 do
+          begin
+            if Length(LCloudBytes[LSpanIndex]) > CMaximumObjectBytes then
+            begin
+              raise EWriteError.Create(
+                'Encoded Argo cloud exceeds object limit');
+            end;
+            if (LPack.Size > 0) and
+                (Length(LCloudBytes[LSpanIndex]) >
+                CMaximumObjectBytes - LPack.Size) then
+            begin
+              LBytes := ToBytes(LPack);
+              if not WriteObject(ARoot, LBytes, LPackReference, AError) then
+              begin
+                Exit;
+              end;
+              while LPackStart < LSpanIndex do
+              begin
+                LCloudIdEntries[LPackStart].Artifact := LPackReference;
+                Inc(LPackStart);
+              end;
+              LPack.Clear;
+            end;
+            LCloudIdEntries[LSpanIndex].Offset := LPack.Position;
+            LCloudIdEntries[LSpanIndex].Length :=
+              Length(LCloudBytes[LSpanIndex]);
+            if Length(LCloudBytes[LSpanIndex]) > 0 then
+            begin
+              LPack.WriteBuffer(LCloudBytes[LSpanIndex][0],
+                Length(LCloudBytes[LSpanIndex]));
+            end;
+          end;
+          LBytes := ToBytes(LPack);
+          if not WriteObject(ARoot, LBytes, LPackReference, AError) then
+          begin
+            Exit;
+          end;
+          while LPackStart < LIndex + LCount do
+          begin
+            LCloudIdEntries[LPackStart].Artifact := LPackReference;
+            Inc(LPackStart);
+          end;
+        finally
+          LPack.Free;
+        end;
+        LBytes := EncodeCloudIdLeaf(LCloudIdEntries, LIndex, LCount);
+        if not WriteObject(ARoot, LBytes, LCloudIdPages[LPage].Reference,
+            AError) then
+        begin
+          Exit;
+        end;
+        LCloudIdPages[LPage].FirstID := LCloudIdEntries[LIndex].Id;
+        LCloudIdPages[LPage].LastID := LCloudIdEntries[LIndex + LCount - 1].Id;
+      end;
+      LBytes := EncodeCloudIdRoot(LCloudIdPages);
+      if not WriteObject(ARoot, LBytes, LCloudRoot, AError) then
+      begin
+        Exit;
+      end;
+
+      LSpanCloudEntries := BuildSpanCloudEntries(LClouds);
+      SetLength(LSpanCloudPages,
+        (Length(LSpanCloudEntries) + ArgoIndexPageEntries - 1) div
+        ArgoIndexPageEntries);
+      for LPage := 0 to High(LSpanCloudPages) do
+      begin
+        LIndex := LPage * ArgoIndexPageEntries;
+        LCount := Length(LSpanCloudEntries) - LIndex;
+        if LCount > ArgoIndexPageEntries then
+        begin
+          LCount := ArgoIndexPageEntries;
+        end;
+        LBytes := EncodeSpanCloudLeaf(LSpanCloudEntries, LIndex, LCount);
+        if not WriteObject(ARoot, LBytes, LSpanCloudPages[LPage].Reference,
+            AError) then
+        begin
+          Exit;
+        end;
+        LSpanCloudPages[LPage].FirstSpan := LSpanCloudEntries[LIndex].Span;
+        LSpanCloudPages[LPage].LastSpan :=
+          LSpanCloudEntries[LIndex + LCount - 1].Span;
+      end;
+      LBytes := EncodeSpanCloudRoot(LSpanCloudPages);
+      if not WriteObject(ARoot, LBytes, LSpanCloudRoot, AError) then
+      begin
+        Exit;
+      end;
+
+      LManifest := EncodeManifestV3(AModelID, ARevisionID, Length(LIslands),
+        LLinkCount, LMaxSpan, LRoot, LSpanRoot, Length(LClouds),
+        LCloudLinkCount, LMaxCloudBytes, LCloudRoot, LSpanCloudRoot);
+    end;
     ForceDirectories(ExtractFileDir(LTarget));
     CreateGUID(LGuid);
     LTemporary := LTarget + '.tmp-' + GUIDToString(LGuid);
@@ -2234,6 +3204,52 @@ begin
       AddArtifactReference(AReferences, aokIndexPage,
         LSpanPage.Reference.ObjectID, LSpanPage.Reference.Size,
         LSpanPage.Reference.ObjectID);
+    end;
+    if LReader.FCloudCount > 0 then
+    begin
+      AddArtifactReference(AReferences, aokIndexPage, LReader.FCloudIdRootID,
+        LReader.FCloudIdRootSize, LReader.FCloudIdRootID);
+      AddArtifactReference(AReferences, aokIndexPage, LReader.FSpanCloudRootID,
+        LReader.FSpanCloudRootSize, LReader.FSpanCloudRootID);
+      Result := LReader.ReadVerifiedObject(aokIndexPage,
+        LReader.FCloudIdRootID, LReader.FCloudIdRootSize, LBytes, AError);
+      if (Result <> rsReady) or
+          (not DecodeCloudIdRoot(LBytes, LPages, AError)) then
+      begin
+        Exit(rsDamaged);
+      end;
+      for LPage in LPages do
+      begin
+        AddArtifactReference(AReferences, aokIndexPage,
+          LPage.Reference.ObjectID, LPage.Reference.Size,
+          LPage.Reference.ObjectID);
+        Result := LReader.ReadVerifiedObject(aokIndexPage,
+          LPage.Reference.ObjectID, LPage.Reference.Size, LBytes, AError);
+        if (Result <> rsReady) or
+            (not DecodeCloudIdLeaf(LBytes, LEntries, AError)) then
+        begin
+          Exit(rsDamaged);
+        end;
+        for LEntry in LEntries do
+        begin
+          AddArtifactReference(AReferences, aokCloudPack,
+            LEntry.Artifact.ObjectID, LEntry.Artifact.Size,
+            LEntry.Artifact.ObjectID);
+        end;
+      end;
+      Result := LReader.ReadVerifiedObject(aokIndexPage,
+        LReader.FSpanCloudRootID, LReader.FSpanCloudRootSize, LBytes, AError);
+      if (Result <> rsReady) or
+          (not DecodeSpanCloudRoot(LBytes, LSpanPages, AError)) then
+      begin
+        Exit(rsDamaged);
+      end;
+      for LSpanPage in LSpanPages do
+      begin
+        AddArtifactReference(AReferences, aokIndexPage,
+          LSpanPage.Reference.ObjectID, LSpanPage.Reference.Size,
+          LSpanPage.Reference.ObjectID);
+      end;
     end;
     Result := rsReady;
   finally
@@ -2630,6 +3646,7 @@ var
   LStarted: QWord;
   LStream: TMemoryStream;
   LTotal: Int64;
+  LVersion: Cardinal;
 begin
   LStarted := GetTickCount64;
   Result := FTransport.ReadObjectRange(FRevisionID, 'manifest', aokManifest,
@@ -2650,11 +3667,14 @@ begin
   try
     try
       GetMagic(LStream, CManifestMagic);
-      if GetU32(LStream) <> ArgoFormatVersion then
+      LVersion := GetU32(LStream);
+      if (LVersion <> ArgoFormatVersion) and
+          (LVersion <> ArgoCloudFormatVersion) then
       begin
         FError := 'Unsupported Argo manifest version';
         Exit(rsIncompatible);
       end;
+      FFormatVersion := LVersion;
       FModelID := GetString(LStream);
       if not IsArgoIdentifier(FModelID) then
       begin
@@ -2677,6 +3697,43 @@ begin
       LReference := GetRef(LStream);
       FSpanRootID := LReference.ObjectID;
       FSpanRootSize := LReference.Size;
+      if LVersion = ArgoCloudFormatVersion then
+      begin
+        FCloudCount := GetU32(LStream);
+        if FCloudCount > CMaximumIslandItems then
+        begin
+          raise EReadError.Create('Argo manifest cloud count exceeds limit');
+        end;
+        FCloudLinkCount := GetU64(LStream);
+        FMaxCloudBytes := GetU32(LStream);
+        if FMaxCloudBytes > CMaximumStringBytes then
+        begin
+          raise EReadError.Create(
+            'Argo manifest max cloud bytes exceeds limit');
+        end;
+        if (FCloudCount = 0) and
+            ((FCloudLinkCount <> 0) or (FMaxCloudBytes <> 0)) then
+        begin
+          raise EReadError.Create(
+            'Argo manifest cloud summary disagrees with zero clouds');
+        end;
+        LReference := GetOptionalRef(LStream, FCloudCount > 0);
+        FCloudIdRootID := LReference.ObjectID;
+        FCloudIdRootSize := LReference.Size;
+        LReference := GetOptionalRef(LStream, FCloudCount > 0);
+        FSpanCloudRootID := LReference.ObjectID;
+        FSpanCloudRootSize := LReference.Size;
+      end
+      else
+      begin
+        FCloudCount := 0;
+        FCloudLinkCount := 0;
+        FMaxCloudBytes := 0;
+        FCloudIdRootID := '';
+        FCloudIdRootSize := 0;
+        FSpanCloudRootID := '';
+        FSpanCloudRootSize := 0;
+      end;
       AtEnd(LStream);
       Result := rsReady;
     except
@@ -2743,7 +3800,16 @@ begin
         begin
           APage^ := FCache[LIndex].Page;
         end;
-        Inc(FStats.CacheHits);
+        if (AKind = aokCloudPack) or
+            ((AKind = aokIndexPage) and
+            IsCloudIndexMagic(FCache[LIndex].Page.Magic)) then
+        begin
+          Inc(FStats.CloudCacheHits);
+        end
+        else
+        begin
+          Inc(FStats.CacheHits);
+        end;
         Exit(rsReady);
       end;
     end;
@@ -2794,19 +3860,36 @@ begin
   end;
   FLock.Acquire;
   try
-    Inc(FStats.BytesRead, Length(AData));
-    if AKind = aokIndexPage then
+    if AKind = aokCloudPack then
     begin
-      Inc(FStats.PageReads);
-      Inc(FStats.DecodedPages);
+      Inc(FStats.CloudBytesRead, Length(AData));
+      Inc(FStats.CloudPackReads);
+    end
+    else if (AKind = aokIndexPage) and IsCloudIndexMagic(LPage.Magic) then
+    begin
+      Inc(FStats.CloudBytesRead, Length(AData));
+      Inc(FStats.CloudPageReads);
       if Assigned(APage) then
       begin
         APage^ := LPage;
       end;
     end
-    else if AKind = aokIsland then
+    else
     begin
-      Inc(FStats.ArtifactReads);
+      Inc(FStats.BytesRead, Length(AData));
+      if AKind = aokIndexPage then
+      begin
+        Inc(FStats.PageReads);
+        Inc(FStats.DecodedPages);
+        if Assigned(APage) then
+        begin
+          APage^ := LPage;
+        end;
+      end
+      else if AKind = aokIsland then
+      begin
+        Inc(FStats.ArtifactReads);
+      end;
     end;
     if FCacheCapacity = 0 then
     begin
@@ -2916,6 +3999,67 @@ function TArgoStore.ReadIsland(const AId: Cardinal;
   out AIsland: TMuseIsland; out AError: String): TReadStatus;
 begin
   Result := ReadIslandUnlocked(AId, AIsland, AError);
+end;
+
+function TArgoStore.HasClouds: Boolean;
+begin
+  Result := FCloudCount > 0;
+end;
+
+function TArgoStore.CloudCount: Cardinal;
+begin
+  Result := FCloudCount;
+end;
+
+function TArgoStore.CloudLinkCount: QWord;
+begin
+  Result := FCloudLinkCount;
+end;
+
+function TArgoStore.MaxCloudBytes: Cardinal;
+begin
+  Result := FMaxCloudBytes;
+end;
+
+function TArgoStore.FindCloudsBySpan(const ASpan: RawByteString;
+  out ACloudIds: TCloudIds): TReadStatus;
+var
+  LError: String;
+begin
+  Result := FindCloudsBySpanUnlocked(ASpan, ACloudIds, LError);
+end;
+
+function TArgoStore.FindCloudsBySpan(const ASpan: RawByteString;
+  out ACloudIds: TCloudIds; out AError: String): TReadStatus;
+begin
+  Result := FindCloudsBySpanUnlocked(ASpan, ACloudIds, AError);
+end;
+
+function TArgoStore.ReadCloud(const AId: Cardinal;
+  out ACloud: TMuseCloud): TReadStatus;
+var
+  LError: String;
+begin
+  Result := ReadCloudUnlocked(AId, ACloud, LError);
+end;
+
+function TArgoStore.ReadCloud(const AId: Cardinal; out ACloud: TMuseCloud;
+  out AError: String): TReadStatus;
+begin
+  Result := ReadCloudUnlocked(AId, ACloud, AError);
+end;
+
+function TArgoStore.ListCloudIds(out AIds: TCloudIds): TReadStatus;
+var
+  LError: String;
+begin
+  Result := ListCloudIdsUnlocked(AIds, LError);
+end;
+
+function TArgoStore.ListCloudIds(out AIds: TCloudIds;
+  out AError: String): TReadStatus;
+begin
+  Result := ListCloudIdsUnlocked(AIds, AError);
 end;
 
 function TArgoStore.FullValidation(out AError: String): TReadStatus;
@@ -3174,35 +4318,382 @@ begin
   Result := rsMissing;
 end;
 
-function TArgoStore.FullValidationUnlocked(out AError: String): TReadStatus;
+procedure TArgoStore.CacheCloud(const ACloud: TMuseCloud);
+var
+  LIndex: Integer;
+  LSlot: Integer;
+begin
+  FLock.Acquire;
+  try
+    if FCacheCapacity = 0 then
+    begin
+      Exit;
+    end;
+    LSlot := -1;
+    for LIndex := 0 to High(FDecodedClouds) do
+    begin
+      if FDecodedClouds[LIndex].Cloud.Id = ACloud.Id then
+      begin
+        LSlot := LIndex;
+        Break;
+      end;
+    end;
+    if LSlot < 0 then
+    begin
+      if Length(FDecodedClouds) < FCacheCapacity then
+      begin
+        LSlot := Length(FDecodedClouds);
+        SetLength(FDecodedClouds, LSlot + 1);
+      end
+      else
+      begin
+        LSlot := 0;
+        for LIndex := 1 to High(FDecodedClouds) do
+        begin
+          if FDecodedClouds[LIndex].LastUse <
+              FDecodedClouds[LSlot].LastUse then
+          begin
+            LSlot := LIndex;
+          end;
+        end;
+      end;
+    end;
+    Inc(FClock);
+    FDecodedClouds[LSlot].LastUse := FClock;
+    FDecodedClouds[LSlot].Cloud := CopyCloud(ACloud);
+  finally
+    FLock.Release;
+  end;
+end;
+
+function TArgoStore.FindCloudsBySpanUnlocked(const ASpan: RawByteString;
+  out ACloudIds: TCloudIds; out AError: String): TReadStatus;
+var
+  LHigh: Integer;
+  LLeaf: TIndexPage;
+  LLow: Integer;
+  LMid: Integer;
+  LOrder: Integer;
+  LPage: TSpanPage;
+  LRoot: TIndexPage;
+begin
+  ACloudIds := nil;
+  AError := '';
+  if FOpenStatus <> rsReady then
+  begin
+    AError := LastError;
+    Exit(FOpenStatus);
+  end;
+  SetError('');
+  if (ASpan = '') or (FCloudCount = 0) then
+  begin
+    Exit(rsMissing);
+  end;
+  Result := LoadPage(FSpanCloudRootID, FSpanCloudRootSize,
+    CSpanCloudRootMagic, LRoot, AError);
+  if Result <> rsReady then
+  begin
+    Exit;
+  end;
+  LLow := 0;
+  LHigh := High(LRoot.SpanPages);
+  while LLow <= LHigh do
+  begin
+    LMid := (LLow + LHigh) div 2;
+    LPage := LRoot.SpanPages[LMid];
+    if CompareRaw(ASpan, LPage.FirstSpan) < 0 then
+    begin
+      LHigh := LMid - 1;
+    end
+    else if CompareRaw(ASpan, LPage.LastSpan) > 0 then
+    begin
+      LLow := LMid + 1;
+    end
+    else
+    begin
+      Result := LoadPage(LPage.Reference.ObjectID, LPage.Reference.Size,
+        CSpanCloudLeafMagic, LLeaf, AError);
+      if Result <> rsReady then
+      begin
+        Exit;
+      end;
+      LLow := 0;
+      LHigh := High(LLeaf.SpanCloudEntries);
+      while LLow <= LHigh do
+      begin
+        LMid := (LLow + LHigh) div 2;
+        LOrder := CompareRaw(ASpan, LLeaf.SpanCloudEntries[LMid].Span);
+        if LOrder = 0 then
+        begin
+          ACloudIds := Copy(LLeaf.SpanCloudEntries[LMid].CloudIDs);
+          Exit(rsReady);
+        end;
+        if LOrder < 0 then
+        begin
+          LHigh := LMid - 1;
+        end
+        else
+        begin
+          LLow := LMid + 1;
+        end;
+      end;
+      Exit(rsMissing);
+    end;
+  end;
+  Result := rsMissing;
+end;
+
+function TArgoStore.ReadCloudUnlocked(const AId: Cardinal;
+  out ACloud: TMuseCloud; out AError: String): TReadStatus;
 var
   LBytes: TBytes;
-  LError: String;
-  LPack: TBytes;
-  LPackID: String;
+  LEntry: TIdEntry;
+  LHigh: Integer;
+  LLeaf: TIndexPage;
+  LLow: Integer;
+  LMid: Integer;
+  LPage: TIdPage;
+  LRoot: TIndexPage;
+begin
+  ACloud := Default(TMuseCloud);
+  AError := '';
+  if FOpenStatus <> rsReady then
+  begin
+    AError := LastError;
+    Exit(FOpenStatus);
+  end;
+  SetError('');
+  if (AId = 0) or (FCloudCount = 0) then
+  begin
+    Exit(rsMissing);
+  end;
+  FLock.Acquire;
+  try
+    for LMid := 0 to High(FDecodedClouds) do
+    begin
+      if FDecodedClouds[LMid].Cloud.Id = AId then
+      begin
+        ACloud := CopyCloud(FDecodedClouds[LMid].Cloud);
+        Inc(FClock);
+        FDecodedClouds[LMid].LastUse := FClock;
+        Inc(FStats.CloudCacheHits);
+        Exit(rsReady);
+      end;
+    end;
+  finally
+    FLock.Release;
+  end;
+  Result := LoadPage(FCloudIdRootID, FCloudIdRootSize, CCloudIdRootMagic,
+    LRoot, AError);
+  if Result <> rsReady then
+  begin
+    Exit;
+  end;
+  LLow := 0;
+  LHigh := High(LRoot.IdPages);
+  while LLow <= LHigh do
+  begin
+    LMid := (LLow + LHigh) div 2;
+    LPage := LRoot.IdPages[LMid];
+    if AId < LPage.FirstID then
+    begin
+      LHigh := LMid - 1;
+    end
+    else if AId > LPage.LastID then
+    begin
+      LLow := LMid + 1;
+    end
+    else
+    begin
+      Result := LoadPage(LPage.Reference.ObjectID, LPage.Reference.Size,
+        CCloudIdLeafMagic, LLeaf, AError);
+      if Result <> rsReady then
+      begin
+        Exit;
+      end;
+      LLow := 0;
+      LHigh := High(LLeaf.IdEntries);
+      while LLow <= LHigh do
+      begin
+        LMid := (LLow + LHigh) div 2;
+        LEntry := LLeaf.IdEntries[LMid];
+        if AId < LEntry.Id then
+        begin
+          LHigh := LMid - 1;
+        end
+        else if AId > LEntry.Id then
+        begin
+          LLow := LMid + 1;
+        end
+        else
+        begin
+          Result := ReadVerifiedObject(aokCloudPack, LEntry.Artifact.ObjectID,
+            LEntry.Artifact.Size, LBytes, AError);
+          if Result <> rsReady then
+          begin
+            Exit;
+          end;
+          if (not DecodeCloud(Copy(LBytes, Integer(LEntry.Offset),
+              Integer(LEntry.Length)), ACloud, AError)) or
+              (ACloud.Id <> AId) then
+          begin
+            ACloud := Default(TMuseCloud);
+            RemoveCachedObject(aokCloudPack, LEntry.Artifact.ObjectID);
+            if AError = '' then
+            begin
+              AError := 'Argo cloud ID does not match its index';
+            end;
+            SetError(AError);
+            if Pos('Unsupported Argo ', AError) = 1 then
+            begin
+              Exit(rsIncompatible);
+            end;
+            Exit(rsDamaged);
+          end;
+          FLock.Acquire;
+          try
+            Inc(FStats.DecodedClouds);
+          finally
+            FLock.Release;
+          end;
+          CacheCloud(ACloud);
+          Exit(rsReady);
+        end;
+      end;
+      Exit(rsMissing);
+    end;
+  end;
+  Result := rsMissing;
+end;
+
+function TArgoStore.ListCloudIdsUnlocked(out AIds: TCloudIds;
+  out AError: String): TReadStatus;
+var
+  LCapacity: Integer;
+  LEntry: TIdEntry;
+  LIndex: Integer;
+  LLeaf: TIndexPage;
+  LPage: TIdPage;
+  LRoot: TIndexPage;
+begin
+  AIds := nil;
+  AError := '';
+  if FOpenStatus <> rsReady then
+  begin
+    AError := LastError;
+    Exit(FOpenStatus);
+  end;
+  SetError('');
+  if FCloudCount = 0 then
+  begin
+    Exit(rsReady);
+  end;
+  Result := LoadPage(FCloudIdRootID, FCloudIdRootSize, CCloudIdRootMagic,
+    LRoot, AError);
+  if Result <> rsReady then
+  begin
+    Exit;
+  end;
+  LCapacity := 0;
+  LIndex := 0;
+  for LPage in LRoot.IdPages do
+  begin
+    Result := LoadPage(LPage.Reference.ObjectID, LPage.Reference.Size,
+      CCloudIdLeafMagic, LLeaf, AError);
+    if Result <> rsReady then
+    begin
+      AIds := nil;
+      Exit;
+    end;
+    if (Length(LLeaf.IdEntries) = 0) or
+        (LLeaf.IdEntries[0].Id <> LPage.FirstID) or
+        (LLeaf.IdEntries[High(LLeaf.IdEntries)].Id <> LPage.LastID) then
+    begin
+      AIds := nil;
+      AError := 'Argo cloud ID root range disagrees with its leaf';
+      SetError(AError);
+      Exit(rsDamaged);
+    end;
+    if (Length(LLeaf.IdEntries) > CMaximumIslandItems) or
+        (LIndex > CMaximumIslandItems - Length(LLeaf.IdEntries)) then
+    begin
+      AIds := nil;
+      AError := 'Argo cloud index exceeds limit';
+      SetError(AError);
+      Exit(rsDamaged);
+    end;
+    if LIndex + Length(LLeaf.IdEntries) > LCapacity then
+    begin
+      LCapacity := LCapacity * 2;
+      if LCapacity < LIndex + Length(LLeaf.IdEntries) then
+      begin
+        LCapacity := LIndex + Length(LLeaf.IdEntries);
+      end;
+      if LCapacity > CMaximumIslandItems then
+      begin
+        LCapacity := CMaximumIslandItems;
+      end;
+      SetLength(AIds, LCapacity);
+    end;
+    for LEntry in LLeaf.IdEntries do
+    begin
+      AIds[LIndex] := LEntry.Id;
+      Inc(LIndex);
+    end;
+  end;
+  SetLength(AIds, LIndex);
+  if Cardinal(LIndex) <> FCloudCount then
+  begin
+    AIds := nil;
+    AError := 'Argo cloud index disagrees with its manifest count';
+    SetError(AError);
+    Exit(rsDamaged);
+  end;
+  Result := rsReady;
+end;
+
+function TArgoStore.FullValidationUnlocked(out AError: String): TReadStatus;
+var
+  LActualMaxCloudBytes: Cardinal;
+  LActualMaxSpan: Cardinal;
+  LBytes: TBytes;
+  LCloud: TMuseCloud;
+  LCloudIdIndex: Integer;
+  LCloudLink: TCloudLink;
+  LCloudLinkTotal: QWord;
+  LCloudMember: TCloudMember;
+  LCloudTotal: Cardinal;
   LEntries: TIdEntries;
   LEntry: TIdEntry;
+  LError: String;
+  LExpectedIndex: Integer;
+  LExpectedSpanClouds: TSpanCloudEntries;
+  LIndexPage: TIndexPage;
   LIsland: TMuseIsland;
-  LIslandTotal: Cardinal;
   LIslandIndex: Integer;
+  LIslandTotal: Cardinal;
   LLink: TIslandLink;
   LLinkTotal: QWord;
-  LIndexPage: TIndexPage;
+  LPack: TBytes;
+  LPackID: String;
   LPage: TIdPage;
   LPages: TIdPages;
   LSpan: RawByteString;
+  LSpanCloudEntries: TSpanCloudEntries;
+  LSpanCloudIndex: Integer;
   LSpanEntries: TSpanEntries;
   LSpanExpected: QWord;
   LSpanIndex: Integer;
   LSpanPage: TSpanPage;
   LSpanPages: TSpanPages;
   LSpanTotal: QWord;
-  LActualMaxSpan: Cardinal;
   LTargetIndex: Integer;
+  LValidatedClouds: TMuseClouds;
   LValidatedIslands: TMuseIslands;
 begin
   AError := '';
   LError := '';
+  LValidatedClouds := nil;
   LValidatedIslands := nil;
   if FOpenStatus <> rsReady then
   begin
@@ -3404,6 +4895,248 @@ begin
       Result := rsDamaged;
     end;
   end;
+  if (Result = rsReady) and (FCloudCount > 0) then
+  begin
+    LPackID := '';
+    LCloudTotal := 0;
+    LCloudLinkTotal := 0;
+    LActualMaxCloudBytes := 0;
+    Result := LoadPage(FCloudIdRootID, FCloudIdRootSize, CCloudIdRootMagic,
+      LIndexPage, LError);
+    if Result = rsReady then
+    begin
+      LPages := LIndexPage.IdPages;
+      for LPage in LPages do
+      begin
+        Result := LoadPage(LPage.Reference.ObjectID, LPage.Reference.Size,
+          CCloudIdLeafMagic, LIndexPage, LError);
+        if Result <> rsReady then
+        begin
+          Break;
+        end;
+        LEntries := LIndexPage.IdEntries;
+        if (Length(LEntries) = 0) or
+            (LEntries[0].Id <> LPage.FirstID) or
+            (LEntries[High(LEntries)].Id <> LPage.LastID) then
+        begin
+          LError := 'Argo cloud ID root range disagrees with its leaf';
+          SetError(LError);
+          Result := rsDamaged;
+          Break;
+        end;
+        for LEntry in LEntries do
+        begin
+          if LPackID <> LEntry.Artifact.ObjectID then
+          begin
+            Result := ReadVerifiedObject(aokCloudPack,
+              LEntry.Artifact.ObjectID, LEntry.Artifact.Size, LPack, LError);
+            if Result <> rsReady then
+            begin
+              Break;
+            end;
+            LPackID := LEntry.Artifact.ObjectID;
+          end;
+          if Length(LPack) <> LEntry.Artifact.Size then
+          begin
+            RemoveCachedObject(aokCloudPack, LEntry.Artifact.ObjectID);
+            Result := rsDamaged;
+            LError := 'Argo cloud pack has inconsistent size references';
+            SetError(LError);
+            Break;
+          end;
+          LBytes := Copy(LPack, Integer(LEntry.Offset),
+            Integer(LEntry.Length));
+          if not DecodeCloud(LBytes, LCloud, LError) then
+          begin
+            RemoveCachedObject(aokCloudPack, LEntry.Artifact.ObjectID);
+            SetError(LError);
+            Result := rsDamaged;
+            if Pos('Unsupported Argo ', LError) = 1 then
+            begin
+              Result := rsIncompatible;
+            end;
+            Break;
+          end;
+          if (LCloud.Id <> LEntry.Id) or
+              (LCloud.Id <> LCloudTotal + 1) then
+          begin
+            RemoveCachedObject(aokCloudPack, LEntry.Artifact.ObjectID);
+            LError := 'Argo cloud ID does not match its sequential index';
+            SetError(LError);
+            Result := rsDamaged;
+            Break;
+          end;
+          FLock.Acquire;
+          try
+            Inc(FStats.DecodedClouds);
+          finally
+            FLock.Release;
+          end;
+          if LCloudTotal = Cardinal(Length(LValidatedClouds)) then
+          begin
+            SetLength(LValidatedClouds, 2 * Length(LValidatedClouds) + 64);
+          end;
+          LValidatedClouds[LCloudTotal] := LCloud;
+          Inc(LCloudTotal);
+          Inc(LCloudLinkTotal, Length(LCloud.Links));
+          if Cardinal(Length(LCloud.Sequence)) > LActualMaxCloudBytes then
+          begin
+            LActualMaxCloudBytes := Length(LCloud.Sequence);
+          end;
+        end;
+        if Result <> rsReady then
+        begin
+          Break;
+        end;
+      end;
+    end;
+    if Result = rsReady then
+    begin
+      SetLength(LValidatedClouds, LCloudTotal);
+      if (LCloudTotal <> FCloudCount) or
+          (LCloudLinkTotal <> FCloudLinkCount) or
+          (LActualMaxCloudBytes <> FMaxCloudBytes) then
+      begin
+        LError := 'Argo manifest cloud summary does not match its artifacts';
+        SetError(LError);
+        Result := rsDamaged;
+      end;
+    end;
+    if Result = rsReady then
+    begin
+      for LCloud in LValidatedClouds do
+      begin
+        for LCloudMember in LCloud.Members do
+        begin
+          if (not FindIslandIndex(LValidatedIslands, LCloudMember.IslandId,
+              LIslandIndex)) or
+              (not IslandHasSpan(LValidatedIslands[LIslandIndex],
+              LCloudMember.Span)) then
+          begin
+            LError := 'Argo cloud member disagrees with its island artifact';
+            SetError(LError);
+            Result := rsDamaged;
+            Break;
+          end;
+        end;
+        if Result <> rsReady then
+        begin
+          Break;
+        end;
+        for LCloudLink in LCloud.Links do
+        begin
+          if (LCloudLink.ConditionCloud > FCloudCount) or
+              (LCloudLink.TargetCloud > FCloudCount) or
+              ((LCloudLink.TargetCloud = 0) and
+              (LCloudLink.TargetIsland = 0)) then
+          begin
+            LError := 'Argo cloud link target is out of range';
+            SetError(LError);
+            Result := rsDamaged;
+            Break;
+          end;
+          if LCloudLink.TargetIsland > 0 then
+          begin
+            if not FindIslandIndex(LValidatedIslands, LCloudLink.TargetIsland,
+                LTargetIndex) then
+            begin
+              LError := 'Argo cloud link target island is missing';
+              SetError(LError);
+              Result := rsDamaged;
+              Break;
+            end;
+            if (LCloudLink.TargetSpan <> '') and
+                (not IslandHasSpan(LValidatedIslands[LTargetIndex],
+                LCloudLink.TargetSpan)) then
+            begin
+              LError := 'Argo cloud link target island does not own its span';
+              SetError(LError);
+              Result := rsDamaged;
+              Break;
+            end;
+          end;
+        end;
+        if Result <> rsReady then
+        begin
+          Break;
+        end;
+      end;
+    end;
+    if Result = rsReady then
+    begin
+      LExpectedSpanClouds := BuildSpanCloudEntries(LValidatedClouds);
+      Result := LoadPage(FSpanCloudRootID, FSpanCloudRootSize,
+        CSpanCloudRootMagic, LIndexPage, LError);
+    end;
+    if Result = rsReady then
+    begin
+      LSpanPages := LIndexPage.SpanPages;
+      LExpectedIndex := 0;
+      for LSpanPage in LSpanPages do
+      begin
+        Result := LoadPage(LSpanPage.Reference.ObjectID,
+          LSpanPage.Reference.Size, CSpanCloudLeafMagic, LIndexPage, LError);
+        if Result <> rsReady then
+        begin
+          Break;
+        end;
+        LSpanCloudEntries := LIndexPage.SpanCloudEntries;
+        if (Length(LSpanCloudEntries) = 0) or
+            (CompareRaw(LSpanCloudEntries[0].Span,
+            LSpanPage.FirstSpan) <> 0) or
+            (CompareRaw(LSpanCloudEntries[High(LSpanCloudEntries)].Span,
+            LSpanPage.LastSpan) <> 0) then
+        begin
+          LError := 'Argo span cloud root range disagrees with its leaf';
+          SetError(LError);
+          Result := rsDamaged;
+          Break;
+        end;
+        for LSpanCloudIndex := 0 to High(LSpanCloudEntries) do
+        begin
+          if (LExpectedIndex >= Length(LExpectedSpanClouds)) or
+              (CompareRaw(LSpanCloudEntries[LSpanCloudIndex].Span,
+              LExpectedSpanClouds[LExpectedIndex].Span) <> 0) or
+              (Length(LSpanCloudEntries[LSpanCloudIndex].CloudIDs) <>
+              Length(LExpectedSpanClouds[LExpectedIndex].CloudIDs)) then
+          begin
+            LError := 'Argo span cloud page disagrees with cloud artifacts';
+            SetError(LError);
+            Result := rsDamaged;
+            Break;
+          end;
+          for LCloudIdIndex := 0 to
+              High(LSpanCloudEntries[LSpanCloudIndex].CloudIDs) do
+          begin
+            if LSpanCloudEntries[LSpanCloudIndex].CloudIDs[LCloudIdIndex] <>
+                LExpectedSpanClouds[LExpectedIndex].CloudIDs[LCloudIdIndex] then
+            begin
+              LError := 'Argo span cloud IDs disagree with cloud artifacts';
+              SetError(LError);
+              Result := rsDamaged;
+              Break;
+            end;
+          end;
+          if Result <> rsReady then
+          begin
+            Break;
+          end;
+          Inc(LExpectedIndex);
+        end;
+        if Result <> rsReady then
+        begin
+          Break;
+        end;
+      end;
+      if (Result = rsReady) and
+          (LExpectedIndex <> Length(LExpectedSpanClouds)) then
+      begin
+        LError := 'Argo span cloud index is incomplete';
+        SetError(LError);
+        Result := rsDamaged;
+      end;
+    end;
+  end;
   AError := LError;
 end;
 
@@ -3413,6 +5146,7 @@ begin
   try
     FCache := nil;
     FDecoded := nil;
+    FDecodedClouds := nil;
   finally
     FLock.Release;
   end;
@@ -3451,6 +5185,11 @@ end;
 function TArgoStore.OpenStatus: TReadStatus;
 begin
   Result := FOpenStatus;
+end;
+
+function TArgoStore.FormatVersion: Cardinal;
+begin
+  Result := FFormatVersion;
 end;
 
 function TArgoStore.IslandCount: Cardinal;
@@ -3646,6 +5385,50 @@ begin
         for LSpanPage in LSpanPages do
         begin
           AddObjectMark(LMarks, LSpanPage.Reference.ObjectID);
+        end;
+        if LReader.FCloudCount > 0 then
+        begin
+          AddObjectMark(LMarks, LReader.FCloudIdRootID);
+          AddObjectMark(LMarks, LReader.FSpanCloudRootID);
+          LStatus := LReader.ReadVerifiedObject(aokIndexPage,
+            LReader.FCloudIdRootID, LReader.FCloudIdRootSize, LBytes,
+            LPinError);
+          if (LStatus <> rsReady) or
+              (not DecodeCloudIdRoot(LBytes, LPages, AError)) then
+          begin
+            raise EReadError.Create(
+              'Could not inspect retained Argo cloud ID index');
+          end;
+          for LPage in LPages do
+          begin
+            AddObjectMark(LMarks, LPage.Reference.ObjectID);
+            LStatus := LReader.ReadVerifiedObject(aokIndexPage,
+              LPage.Reference.ObjectID, LPage.Reference.Size, LBytes,
+              LPinError);
+            if (LStatus <> rsReady) or
+                (not DecodeCloudIdLeaf(LBytes, LEntries, AError)) then
+            begin
+              raise EReadError.Create(
+                'Could not inspect retained Argo cloud ID page');
+            end;
+            for LEntry in LEntries do
+            begin
+              AddObjectMark(LMarks, LEntry.Artifact.ObjectID);
+            end;
+          end;
+          LStatus := LReader.ReadVerifiedObject(aokIndexPage,
+            LReader.FSpanCloudRootID, LReader.FSpanCloudRootSize, LBytes,
+            LPinError);
+          if (LStatus <> rsReady) or
+              (not DecodeSpanCloudRoot(LBytes, LSpanPages, AError)) then
+          begin
+            raise EReadError.Create(
+              'Could not inspect retained Argo span cloud index');
+          end;
+          for LSpanPage in LSpanPages do
+          begin
+            AddObjectMark(LMarks, LSpanPage.Reference.ObjectID);
+          end;
         end;
       finally
         LReader.Free;

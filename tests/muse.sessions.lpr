@@ -18,8 +18,10 @@ uses
   Math,
   SysUtils,
   muse.checks,
+  muse.clouds,
   muse.context,
   muse.generation,
+  muse.lookup,
   muse.model,
   muse.training;
 
@@ -545,9 +547,11 @@ begin
     LExamples[LIndex] := 'dab';
   end;
   LExamples[10] := 'd!qX';
-  { With the new frame discount this distribution beats stale duplicate
-    frames while leaving the original d frame strong enough to select X. }
-  for LIndex := 11 to 85 do
+  LExamples[11] := 'd!qX';
+  { With calibrated shrinkage and frame discount this two-trial rule beats
+    stale duplicate frames while leaving the original d frame strong enough
+    to select X. }
+  for LIndex := 12 to 85 do
   begin
     LExamples[LIndex] := 'qY';
   end;
@@ -1148,11 +1152,361 @@ begin
   WriteLn('PASS Muse separate-process context restart');
 end;
 
+procedure CheckContextCloudVersions;
+var
+  LChild: TContextSnapshot;
+  LDecoded: TContextSnapshot;
+  LDiagnostic: TContextDiagnostic;
+  LError: String;
+  LFailed: TContextSnapshot;
+  LOptions: TGenerationOptions;
+  LParent: TContextSnapshot;
+  LReaderV1: TFixtureReader;
+  LReaderV2: TFixtureReader;
+  LRebound: TContextSnapshot;
+  LRejected: Boolean;
+  LStore: TContextStore;
+  LV3Bytes: TBytes;
+  LV3Digest: AnsiString;
+  LV3NoRef: TBytes;
+  LV3Ref: String;
+  LV4Bytes: TBytes;
+  LIndex: Integer;
+  LPos: Integer;
+
+  procedure PutU32(var AData: TBytes; const AOffset: Integer;
+    const AValue: Cardinal);
+  begin
+    AData[AOffset] := Byte(AValue and $FF);
+    AData[AOffset + 1] := Byte((AValue shr 8) and $FF);
+    AData[AOffset + 2] := Byte((AValue shr 16) and $FF);
+    AData[AOffset + 3] := Byte((AValue shr 24) and $FF);
+  end;
+
+  function StripV4Tail(const AV4: TBytes): TBytes;
+  var
+    LTailBytes: Integer;
+  begin
+    { For a 1-node cloud-free snapshot, v4 appends:
+      node(4+4+4=12) + graph(4+4+1=9) + options(1+4*4+2+3*4=31) = 52 bytes. }
+    LTailBytes := 12 + 9 + 31;
+    Result := Copy(AV4, 0, Length(AV4) - LTailBytes);
+    PutU32(Result, 8, 3);
+  end;
+
+begin
+  LReaderV1 := TFixtureReader.Create('crossing', 'v1', 1000);
+  LReaderV2 := TFixtureReader.Create('crossing', 'v2', 2000);
+  LStore := TContextStore.Create;
+  try
+    LOptions := DefaultGenerationOptions;
+    Check(StartContext(LReaderV1, 'rain', LOptions, LParent, LDiagnostic),
+      'Cloud version fixture parent failed');
+
+    { Build an authentic v3 snapshot blob (version=3, v3 SHA-256 reference). }
+    LFailed := CopyContextSnapshot(LParent);
+    LFailed.Reference := '';
+    LV3NoRef := StripV4Tail(EncodeContextSnapshot(LFailed));
+    TSHA256.DigestHexa(LV3NoRef, LV3Digest);
+    LV3Ref := 'ctx-' + LowerCase(LV3Digest);
+    LFailed.Reference := LV3Ref;
+    LV3Bytes := StripV4Tail(EncodeContextSnapshot(LFailed));
+
+    Check(DecodeContextSnapshot(LV3Bytes, LDecoded, LError),
+      'Failed to decode authentic v3 snapshot: ' + LError);
+    Check((LDecoded.Reference = LV3Ref) and
+      (Length(LDecoded.Graph.ActiveClouds) = 0) and
+      not LDecoded.Options.CloudLookup.Enabled,
+      'Decoded v3 snapshot lost reference or fabricated cloud state');
+    Check(LStore.Add(LDecoded) = LV3Ref,
+      'Context store rejected decoded v3 snapshot');
+    Check(ContinueContext(LReaderV1, 'dawn', LOptions, LDecoded, LChild,
+      LDiagnostic) and (LChild.ParentReference = LV3Ref) and
+      (LChild.Graph.Output = 'boat'),
+      'Continuation from decoded v3 snapshot failed');
+    Check(RebindContext(LReaderV2, LOptions, LDecoded, LRebound,
+      LDiagnostic) and LRebound.NeutralRebind and
+      (LRebound.ParentReference = LV3Ref),
+      'Rebind from decoded v3 snapshot failed');
+
+    { Verify v4 cloud-bearing snapshot round-trip preserves all cloud fields. }
+    LFailed := CopyContextSnapshot(LParent);
+    LFailed.Reference := '';
+    LFailed.Graph.Nodes[0].CloudId := 7;
+    LFailed.Graph.Nodes[0].PriorCloudId := 3;
+    LFailed.Graph.Nodes[0].CloudDependencies := [3, 5, 7];
+    LFailed.Graph.ActiveClouds := [3, 5, 7];
+    LFailed.Graph.CloudReads := 4;
+    LFailed.Graph.CloudLimited := True;
+    LFailed.Options.CloudLookup := DefaultCloudLookupLimits;
+    LFailed.Options.CloudMask.FromCloudId := 3;
+    LFailed.Options.CloudMask.ConditionCloudId := 5;
+    LFailed.Options.CloudMask.ToCloudId := 7;
+    LFailed.Reference := LStore.Add(LFailed);
+    LV4Bytes := EncodeContextSnapshot(LFailed);
+    Check(DecodeContextSnapshot(LV4Bytes, LDecoded, LError),
+      'Failed to decode v4 cloud snapshot: ' + LError);
+    Check((LDecoded.Graph.Nodes[0].CloudId = 7) and
+      (LDecoded.Graph.Nodes[0].PriorCloudId = 3) and
+      (Length(LDecoded.Graph.Nodes[0].CloudDependencies) = 3) and
+      (LDecoded.Graph.Nodes[0].CloudDependencies[1] = 5) and
+      (Length(LDecoded.Graph.ActiveClouds) = 3) and
+      (LDecoded.Graph.ActiveClouds[2] = 7) and
+      (LDecoded.Graph.CloudReads = 4) and
+      LDecoded.Graph.CloudLimited and
+      LDecoded.Options.CloudLookup.Enabled and
+      LDecoded.Options.CloudLookup.UseInCollapse and
+      (LDecoded.Options.CloudMask.ConditionCloudId = 5),
+      'v4 cloud snapshot round-trip lost cloud state');
+
+    { Reject invalid zero cloud IDs, negative cloud reads/limits, and neutral
+      rebinds carrying active clouds. }
+    for LIndex := 0 to 3 do
+    begin
+      LFailed := CopyContextSnapshot(LDecoded);
+      LFailed.Reference := '';
+      case LIndex of
+        0:
+          LFailed.Graph.ActiveClouds := [0];
+        1:
+          LFailed.Graph.Nodes[0].CloudDependencies := [0];
+        2:
+          LFailed.Graph.CloudReads := -1;
+        3:
+          LFailed.Options.CloudLookup.Clouds := -1;
+      end;
+      LRejected := False;
+      try
+        LStore.Add(LFailed);
+      except
+        on EReadError do
+        begin
+          LRejected := True;
+        end;
+      end;
+      Check(LRejected, 'Invalid v4 cloud snapshot was accepted');
+    end;
+
+    LPos := Length(LRebound.Graph.ActiveClouds);
+    Check(LPos = 0, 'Neutral rebind retained active clouds');
+    LFailed := CopyContextSnapshot(LRebound);
+    LFailed.Reference := '';
+    LFailed.Graph.ActiveClouds := [1];
+    LRejected := False;
+    try
+      LStore.Add(LFailed);
+    except
+      on EReadError do
+      begin
+        LRejected := True;
+      end;
+    end;
+    Check(LRejected, 'Neutral rebind with active clouds was accepted');
+  finally
+    LStore.Free;
+    LReaderV2.Free;
+    LReaderV1.Free;
+  end;
+end;
+
+procedure CheckCloudSessions;
+var
+  LBase: TReplyGraph;
+  LBranchA: TContextSnapshot;
+  LBranchA1: TContextSnapshot;
+  LBranchB: TContextSnapshot;
+  LBranchB1: TContextSnapshot;
+  LDawn: TReplyGraph;
+  LDiagnostic: TContextDiagnostic;
+  LIndex: Integer;
+  LLayout: TReplyGraph;
+  LModelV1: TMuseModel;
+  LModelV2: TMuseModel;
+  LOptions: TGenerationOptions;
+  LParent: TContextSnapshot;
+  LParentBytes: TBytes;
+  LReaderV1: TMemoryModelReader;
+  LReaderV2: TMemoryModelReader;
+  LRebound: TContextSnapshot;
+  LStore: TContextStore;
+
+  procedure AddSpanLink(var AIsland: TMuseIsland; const ATarget: Cardinal;
+    const AValue: RawByteString; const ASupport, AConflict, AStops: Int64);
+  var
+    LPos: Integer;
+  begin
+    LPos := Length(AIsland.Links);
+    SetLength(AIsland.Links, LPos + 1);
+    AIsland.Links[LPos].Cue := AIsland.Spans[0];
+    AIsland.Links[LPos].Target := ATarget;
+    AIsland.Links[LPos].Value := AValue;
+    AIsland.Links[LPos].Support := ASupport;
+    AIsland.Links[LPos].Conflict := AConflict;
+    AIsland.Links[LPos].Stops := AStops;
+  end;
+
+  procedure BuildCloudCrossing(out AModel: TMuseModel;
+    const AIdOffset: Cardinal);
+  const
+    CSpans = 'dsVBTGOCWR';
+  var
+    I: Integer;
+  begin
+    AModel := Default(TMuseModel);
+    SetLength(AModel.Islands, Length(CSpans));
+    SetLength(AModel.Clouds, Length(CSpans));
+    for I := 0 to High(AModel.Islands) do
+    begin
+      AModel.Islands[I].Id := AIdOffset + Cardinal(I + 1);
+      AModel.Islands[I].Spans := [Copy(CSpans, I + 1, 1)];
+      AModel.Clouds[I].Id := AIdOffset + Cardinal(I + 1);
+      AModel.Clouds[I].Level := 1;
+      AModel.Clouds[I].Kind := ckSequence;
+      AModel.Clouds[I].Sequence := AModel.Islands[I].Spans[0];
+      AModel.Clouds[I].Support := 10;
+      SetLength(AModel.Clouds[I].Members, 1);
+      AModel.Clouds[I].Members[0].Span := AModel.Islands[I].Spans[0];
+      AModel.Clouds[I].Members[0].IslandId := AModel.Islands[I].Id;
+      AModel.Clouds[I].Members[0].Ordinal := 0;
+      AModel.Clouds[I].Members[0].Support := 10;
+      AModel.Clouds[I].Members[0].Trials := 10;
+      AModel.Clouds[I].Members[0].Weight := 1000000;
+    end;
+    { Unconditional equal 50/50 island alternatives on V and G; clouds supply
+      the sole contextual disambiguation (V|d->B, V|s->T, G|B->O, G|T->C),
+      while W->R is completely independent of d/s clouds. }
+    AddSpanLink(AModel.Islands[2], AModel.Islands[3].Id, 'B', 5, 5, 5);
+    AddSpanLink(AModel.Islands[2], AModel.Islands[4].Id, 'T', 5, 5, 5);
+    AddSpanLink(AModel.Islands[5], AModel.Islands[6].Id, 'O', 5, 5, 5);
+    AddSpanLink(AModel.Islands[5], AModel.Islands[7].Id, 'C', 5, 5, 5);
+    AddSpanLink(AModel.Islands[8], AModel.Islands[9].Id, 'R', 10, 0, 10);
+    AddSpanLink(AModel.Islands[0], AModel.Islands[2].Id, 'V', 10, 0, 10);
+    AddSpanLink(AModel.Islands[1], AModel.Islands[2].Id, 'V', 10, 0, 10);
+
+    SetLength(AModel.Clouds[2].Links, 2);
+    AModel.Clouds[2].Links[0].ConditionCloud := AModel.Clouds[0].Id;
+    AModel.Clouds[2].Links[0].TargetCloud := AModel.Clouds[3].Id;
+    AModel.Clouds[2].Links[0].TargetIsland := AModel.Islands[3].Id;
+    AModel.Clouds[2].Links[0].TargetSpan := 'B';
+    AModel.Clouds[2].Links[0].Scope := clsHistory;
+    AModel.Clouds[2].Links[0].Support := 10;
+    AModel.Clouds[2].Links[0].Trials := 10;
+    AModel.Clouds[2].Links[0].Weight := 900000;
+    AModel.Clouds[2].Links[0].Hard := True;
+
+    AModel.Clouds[2].Links[1].ConditionCloud := AModel.Clouds[1].Id;
+    AModel.Clouds[2].Links[1].TargetCloud := AModel.Clouds[4].Id;
+    AModel.Clouds[2].Links[1].TargetIsland := AModel.Islands[4].Id;
+    AModel.Clouds[2].Links[1].TargetSpan := 'T';
+    AModel.Clouds[2].Links[1].Scope := clsHistory;
+    AModel.Clouds[2].Links[1].Support := 10;
+    AModel.Clouds[2].Links[1].Trials := 10;
+    AModel.Clouds[2].Links[1].Weight := 900000;
+    AModel.Clouds[2].Links[1].Hard := True;
+
+    SetLength(AModel.Clouds[5].Links, 2);
+    AModel.Clouds[5].Links[0].ConditionCloud := AModel.Clouds[3].Id;
+    AModel.Clouds[5].Links[0].TargetCloud := AModel.Clouds[6].Id;
+    AModel.Clouds[5].Links[0].TargetIsland := AModel.Islands[6].Id;
+    AModel.Clouds[5].Links[0].TargetSpan := 'O';
+    AModel.Clouds[5].Links[0].Scope := clsHistory;
+    AModel.Clouds[5].Links[0].Support := 10;
+    AModel.Clouds[5].Links[0].Trials := 10;
+    AModel.Clouds[5].Links[0].Weight := 900000;
+    AModel.Clouds[5].Links[0].Hard := True;
+
+    AModel.Clouds[5].Links[1].ConditionCloud := AModel.Clouds[4].Id;
+    AModel.Clouds[5].Links[1].TargetCloud := AModel.Clouds[7].Id;
+    AModel.Clouds[5].Links[1].TargetIsland := AModel.Islands[7].Id;
+    AModel.Clouds[5].Links[1].TargetSpan := 'C';
+    AModel.Clouds[5].Links[1].Scope := clsHistory;
+    AModel.Clouds[5].Links[1].Support := 10;
+    AModel.Clouds[5].Links[1].Trials := 10;
+    AModel.Clouds[5].Links[1].Weight := 900000;
+    AModel.Clouds[5].Links[1].Hard := True;
+  end;
+
+begin
+  BuildCloudCrossing(LModelV1, 0);
+  BuildCloudCrossing(LModelV2, 100);
+  LReaderV1 := TMemoryModelReader.Create('cloud-sess', 'v1', LModelV1);
+  LReaderV2 := TMemoryModelReader.Create('cloud-sess', 'v2', LModelV2);
+  LStore := TContextStore.Create;
+  try
+    LOptions := DefaultGenerationOptions;
+    LOptions.CloudLookup := DefaultCloudLookupLimits;
+
+    { Selective reopening via clouds: TCR -> BOR reopens only vehicle and gate
+      while weather (W->R) stays untouched and original graph stays immutable. }
+    LLayout := Default(TReplyGraph);
+    SetLength(LLayout.Nodes, 3);
+    for LIndex := 0 to 2 do
+    begin
+      LLayout.Nodes[LIndex].Parent := -1;
+      LLayout.Nodes[LIndex].Cue := Copy('VGW', LIndex + 1, 1);
+      LLayout.Nodes[LIndex].Open := True;
+    end;
+    LBase := RefineGraph(LReaderV1, 's', nil, LOptions, LLayout);
+    Check((LBase.Reason = grComplete) and (LBase.Output = 'TCR') and
+      (LBase.Nodes[0].CloudId = 5) and (LBase.Nodes[1].CloudId = 8) and
+      (LBase.Nodes[2].CloudId = 0),
+      'Initial cloud-guided crossing failed');
+    LDawn := RefineGraph(LReaderV1, 'd', nil, LOptions, LBase);
+    Check((LDawn.Reason = grComplete) and (LDawn.Output = 'BOR') and
+      (LDawn.Reopened = 2) and (LDawn.Nodes[0].CloudId = 4) and
+      (LDawn.Nodes[1].CloudId = 7) and (LDawn.Nodes[2].Value = 'R') and
+      (LDawn.Nodes[2].Target = LBase.Nodes[2].Target) and
+      (LBase.Output = 'TCR') and (LBase.Nodes[0].Value = 'T'),
+      'Cloud feedback failed selective reopening or mutated prior graph');
+
+    { Context branching and cross-revision rebind with v4 cloud bindings. }
+    Check(StartContext(LReaderV1, 'W', LOptions, LParent, LDiagnostic) and
+      (LParent.Graph.Output = 'R'),
+      'Shared cloud session parent failed');
+    LParent.Reference := LStore.Add(LParent);
+    LParentBytes := EncodeContextSnapshot(LParent);
+    Check(ContinueContext(LReaderV1, 'd', LOptions, LParent, LBranchA1,
+      LDiagnostic) and (LBranchA1.Graph.Output = 'V'),
+      'Dawn cloud branch turn 1 failed');
+    Check(ContinueContext(LReaderV1, 'V', LOptions, LBranchA1, LBranchA,
+      LDiagnostic) and (LBranchA.Graph.Output = 'B') and
+      (LBranchA.Graph.Nodes[0].CloudId = 4) and
+      (Length(LBranchA.Graph.ActiveClouds) > 0),
+      'Dawn cloud branch turn 2 lost cloud conditioning');
+    Check(ContinueContext(LReaderV1, 's', LOptions, LParent, LBranchB1,
+      LDiagnostic) and (LBranchB1.Graph.Output = 'V'),
+      'Site cloud branch turn 1 failed');
+    Check(ContinueContext(LReaderV1, 'V', LOptions, LBranchB1, LBranchB,
+      LDiagnostic) and (LBranchB.Graph.Output = 'T') and
+      (LBranchB.Graph.Nodes[0].CloudId = 5),
+      'Sibling cloud branch was polluted or lost cloud conditioning');
+    Check(SameByteArrays(EncodeContextSnapshot(LParent), LParentBytes),
+      'Cloud branching mutated its shared parent snapshot');
+    CheckSnapshotRoundTrip(LBranchA);
+
+    { Cross-revision rebind to v2 (IDs offset by +100) must strip v1 cloud IDs
+      and rebind cleanly to v2's cloud IDs from authored bytes. }
+    Check(RebindContext(LReaderV2, LOptions, LBranchA, LRebound,
+      LDiagnostic) and LDiagnostic.Rebound and
+      (not LRebound.NeutralRebind) and (LRebound.Revision = 'v2') and
+      (LRebound.Graph.Output = 'B') and
+      (LRebound.Graph.Nodes[0].CloudId = 104),
+      'Cross-revision cloud rebind failed to rebind revision-local cloud IDs');
+    CheckSnapshotRoundTrip(LRebound);
+  finally
+    LStore.Free;
+    LReaderV2.Free;
+    LReaderV1.Free;
+  end;
+end;
+
 begin
   if ParamCount = 0 then
   begin
     Run;
     CheckGraphContinuation;
+    CheckContextCloudVersions;
+    CheckCloudSessions;
     WriteLn('PASS Muse context snapshots and sessions');
   end
   else if (ParamCount = 2) and (ParamStr(1) = 'emit') then

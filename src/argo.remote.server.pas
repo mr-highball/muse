@@ -142,7 +142,7 @@ end;
 function IsObjectKind(const AValue: String): Boolean;
 begin
   Result := (AValue = 'manifest') or (AValue = 'index') or
-    (AValue = 'island');
+    (AValue = 'island') or (AValue = 'cloud');
 end;
 
 function ParseArgoPeerFault(const AValue: String;

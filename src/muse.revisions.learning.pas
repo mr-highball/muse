@@ -20,6 +20,7 @@ type
   TLearningRevisionBuilder = class(TRevisionBuilder)
   private
     FLimits: TLearningLimits;
+    FCloudOptions: TCloudLearnOptions;
     FCacheIds: array of String;
     FCacheDigests: array of String;
     FCacheResult: TLearningResult;
@@ -28,11 +29,17 @@ type
     procedure Remember(const ASources: TRevisionSources;
       const AResult: TLearningResult);
   public
-    constructor Create(const ALimits: TLearningLimits);
+    constructor Create(const ALimits: TLearningLimits); overload;
+    constructor Create(const ALimits: TLearningLimits;
+      const ACloudOptions: TCloudLearnOptions); overload;
     function Fingerprint: String; override;
     function Build(const ASources: TRevisionSources; const AMode: TStageMode;
       const AControl: IRevisionBuildControl; out AIslands: TMuseIslands;
       out AStats: TRevisionBuildStats; out AError: String): Boolean; override;
+    function BuildModel(const ASources: TRevisionSources;
+      const AMode: TStageMode; const AControl: IRevisionBuildControl;
+      out AModel: TMuseModel; out AStats: TRevisionBuildStats;
+      out AError: String): Boolean; override;
   end;
 
 implementation
@@ -40,7 +47,8 @@ implementation
 uses
   argo.hash,
   Classes,
-  SysUtils;
+  SysUtils,
+  muse.clouds;
 
 const
   CMaximumCachedSelectionBytes = 8 * 1024 * 1024;
@@ -49,6 +57,22 @@ constructor TLearningRevisionBuilder.Create(const ALimits: TLearningLimits);
 begin
   inherited Create;
   FLimits := EffectiveLearningLimits(ALimits);
+  FCloudOptions := Default(TCloudLearnOptions);
+end;
+
+constructor TLearningRevisionBuilder.Create(const ALimits: TLearningLimits;
+  const ACloudOptions: TCloudLearnOptions);
+begin
+  inherited Create;
+  FLimits := EffectiveLearningLimits(ALimits);
+  if ACloudOptions.Enabled then
+  begin
+    FCloudOptions := EffectiveCloudLearnOptions(ACloudOptions);
+  end
+  else
+  begin
+    FCloudOptions := Default(TCloudLearnOptions);
+  end;
 end;
 
 function TLearningRevisionBuilder.Fingerprint: String;
@@ -57,6 +81,10 @@ begin
     ':distance=' + IntToStr(FLimits.MaxDistance) + ':evidence=' +
     IntToStr(FLimits.MaxEvidence) + ':links=' + IntToStr(FLimits.MaxLinks) +
     ':provenance=' + IntToStr(FLimits.MaxProvenance);
+  if FCloudOptions.Enabled then
+  begin
+    Result := Result + ':' + CloudOptionsFingerprint(FCloudOptions);
+  end;
 end;
 
 function TLearningRevisionBuilder.CachedPrefix(
@@ -244,6 +272,84 @@ begin
       AIslands := nil;
       AError := LException.Message;
       Result := False;
+    end;
+  end;
+end;
+
+function TLearningRevisionBuilder.BuildModel(const ASources: TRevisionSources;
+  const AMode: TStageMode; const AControl: IRevisionBuildControl;
+  out AModel: TMuseModel; out AStats: TRevisionBuildStats;
+  out AError: String): Boolean;
+var
+  LLearningSources: array of TLearningSource;
+  LStreams: array of TMemoryStream;
+  LCloudStats: TCloudLearnStats;
+  LIndex: Integer;
+begin
+  AModel := Default(TMuseModel);
+  AStats := Default(TRevisionBuildStats);
+  AError := '';
+  Result := Build(ASources, AMode, AControl, AModel.Islands, AStats, AError);
+  if (not Result) or (not FCloudOptions.Enabled) then
+  begin
+    Exit;
+  end;
+  SetLength(LLearningSources, Length(ASources));
+  SetLength(LStreams, Length(ASources));
+  try
+    try
+      if AControl <> nil then
+      begin
+        AControl.Report('clouds', 0, Length(ASources));
+      end;
+      for LIndex := 0 to High(ASources) do
+      begin
+        if (AControl <> nil) and AControl.Cancelled then
+        begin
+          AModel := Default(TMuseModel);
+          AError := 'Learning cancelled before cloud discovery';
+          Exit(False);
+        end;
+        LStreams[LIndex] := TMemoryStream.Create;
+        if Length(ASources[LIndex].Bytes) > 0 then
+        begin
+          LStreams[LIndex].WriteBuffer(ASources[LIndex].Bytes[0],
+            Length(ASources[LIndex].Bytes));
+        end;
+        LStreams[LIndex].Position := 0;
+        LLearningSources[LIndex].ContentId := ASources[LIndex].ContentId;
+        LLearningSources[LIndex].Stream := LStreams[LIndex];
+        LLearningSources[LIndex].Selected := True;
+      end;
+      AModel.Clouds := LearnClouds(LLearningSources, AModel.Islands,
+        FCloudOptions, LCloudStats);
+      if (AControl <> nil) and AControl.Cancelled then
+      begin
+        AModel := Default(TMuseModel);
+        AError := 'Learning cancelled after cloud discovery';
+        Exit(False);
+      end;
+      AStats.CloudCount := LCloudStats.CloudCount;
+      AStats.CloudLinkCount := LCloudStats.CloudLinkCount;
+      AStats.PrunedClouds := LCloudStats.PrunedClouds;
+      AStats.PrunedCloudLinks := LCloudStats.PrunedCloudLinks;
+      if AControl <> nil then
+      begin
+        AControl.Report('clouds', Length(ASources), Length(ASources));
+      end;
+      Result := True;
+    except
+      on LException: Exception do
+      begin
+        AModel := Default(TMuseModel);
+        AError := LException.Message;
+        Result := False;
+      end;
+    end;
+  finally
+    for LIndex := 0 to High(LStreams) do
+    begin
+      LStreams[LIndex].Free;
     end;
   end;
 end;

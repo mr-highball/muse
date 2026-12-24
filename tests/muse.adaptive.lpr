@@ -565,10 +565,143 @@ begin
     '1 MiB seam miscounted A->Q source end');
 end;
 
+procedure CheckV6AdaptiveFixes;
+var
+  LText: RawByteString;
+  LSource: TLearningSource;
+  LLimits: TLearningLimits;
+  LResult: TLearningResult;
+  LLink: TLinkEvidence;
+  LEvidence: TSpanEvidence;
+  I: Integer;
+  J: Integer;
+  LFoundXyz: Boolean;
+  LFoundXyzw: Boolean;
+  LDistalCount: Integer;
+begin
+  { 1. N002-06: Cue-conditioned multi-byte stopping ('[h' -> 't' does not
+       inherit global byte-pair 't'->'t' stop when '[htt' is admitted). }
+  LText := '';
+  for I := 0 to 19 do
+  begin
+    LText := LText + '[http://!';
+  end;
+  for I := 0 to 9 do
+  begin
+    for J := 1 to 100 do
+    begin
+      LText := LText + 't' + AnsiChar(Ord('0') + I);
+    end;
+  end;
+  LText := LText + StringOfChar('Z', 3000);
+  LSource := Default(TLearningSource);
+  LSource.ContentId := 'conditioned-stop';
+  LSource.Selected := True;
+  LSource.Stream := TStringStream.Create(LText);
+  try
+    LLimits := DefaultLearningLimits;
+    LLimits.MaxSpan := 8;
+    LLimits.MaxDistance := 2;
+    LLimits.MaxEvidence := 256;
+    LLimits.MaxLinks := 256;
+    LLimits.MaxProvenance := 0;
+    LResult := LearnIslands([LSource], LLimits);
+    Check(LResult.Adaptive, 'Conditioned-stop fixture did not enter adaptive mode');
+    Check(FindLinkEvidence(LResult, '[h', '', 't', LLink) and
+      (LLink.Support = 20) and (LLink.Stops = 0),
+      'Global 1B boundary falsely stamped a stop onto deterministic [h->t');
+  finally
+    LSource.Stream.Free;
+  end;
+
+  { 2. N002-07: Unified mass-ranked admission prevents count-1 noise bigrams
+       from evicting high-frequency multi-byte spans ('XYZ', 'XYZW'). }
+  LText := '';
+  for I := 1 to 16 do
+  begin
+    for J := 1 to 16 do
+    begin
+      LText := LText + AnsiChar(I) + AnsiChar(J) + #31;
+    end;
+  end;
+  for I := 1 to 1000 do
+  begin
+    LText := LText + 'XYZW';
+  end;
+  LSource.ContentId := 'unified-admission';
+  LSource.Stream := TStringStream.Create(LText);
+  try
+    LLimits := DefaultLearningLimits;
+    LLimits.MaxSpan := 4;
+    LLimits.MaxDistance := 2;
+    LLimits.MaxEvidence := 256;
+    LLimits.MaxLinks := 256;
+    LLimits.MaxProvenance := 0;
+    LResult := LearnIslands([LSource], LLimits);
+    Check(LResult.Adaptive, 'Unified-admission fixture did not enter adaptive mode');
+    LFoundXyz := False;
+    LFoundXyzw := False;
+    for LEvidence in LResult.Evidence do
+    begin
+      if (LEvidence.Span = 'XYZ') and (LEvidence.Count >= 1000) then
+      begin
+        LFoundXyz := True;
+      end;
+      if (LEvidence.Span = 'XYZW') and (LEvidence.Count >= 1000) then
+      begin
+        LFoundXyzw := True;
+      end;
+    end;
+    Check(LFoundXyz and LFoundXyzw,
+      'Count-1 noise bigrams evicted 1000x XYZ/XYZW under unified admission');
+  finally
+    LSource.Stream.Free;
+  end;
+
+  { 3. N002-05: Variable-middle skip-gram discovery captures A?PX across 16
+       distinct middle bytes and works even when MaxSpan = 2 or 3. }
+  LText := '';
+  for I := 0 to 15 do
+  begin
+    for J := 1 to 20 do
+    begin
+      LText := LText + 'A' + AnsiChar(Ord('0') + I) + 'PX';
+    end;
+  end;
+  LText := LText + StringOfChar('Z', 3000);
+  LSource.ContentId := 'variable-skip';
+  LSource.Stream := TStringStream.Create(LText);
+  try
+    LLimits := DefaultLearningLimits;
+    LLimits.MaxSpan := 2;
+    LLimits.MaxDistance := 2;
+    LLimits.MaxEvidence := 128;
+    LLimits.MaxLinks := 128;
+    LLimits.MaxProvenance := 0;
+    LResult := LearnIslands([LSource], LLimits);
+    Check(LResult.Adaptive, 'Variable-skip fixture did not enter adaptive mode');
+    Check(FindLinkEvidence(LResult, 'P', 'A', 'X', LLink) and
+      (LLink.Support = 320),
+      'Adaptive skip discovery missed A?PX across 16 variable middle bytes');
+    LDistalCount := 0;
+    for LLink in LResult.LinkEvidence do
+    begin
+      if LLink.Given <> '' then
+      begin
+        Inc(LDistalCount);
+      end;
+    end;
+    Check(LDistalCount > 0, 'MaxSpan=2 admitted zero distal links');
+  finally
+    LSource.Stream.Free;
+  end;
+end;
+
 begin
   CheckEndBudget;
   CheckAdaptive;
   CheckBoundaryDeterminism;
   CheckSeamWorkerParity;
+  CheckV6AdaptiveFixes;
   WriteLn('PASS Muse adaptive corpus');
 end.

@@ -16,8 +16,8 @@ process has no training input.
 | --- | --- | --- |
 | M01–02 | [Path and byte boundary](src/muse.core.pas) | `boundary,smoke` |
 | M03 | [Held-out local WFC comparison](docs/replay.md) | `replay,benchmark` |
-| M04–06 | [Source evidence, discovery and learned scores](docs/learning.md) | `evidence,adaptive,ranking` |
-| M07 | [Versioned Argo manifests and cache](docs/argo.md) | `argo` |
+| M04–06 | [Source evidence, discovery, clouds and learned scores](docs/learning.md) | `evidence,adaptive,cloud,ranking` |
+| M07 | [Versioned Argo v2/v3 manifests and cache](docs/argo.md) | `argo` |
 | M08 | [Adaptive graph retrieval](docs/lookup.md) | `routing` |
 | M09 | [Iterative collapse and partial replies](docs/generation.md) | `collapse` |
 | M10 | [Explicit snapshots and sessions](docs/context.md) | `sessions,pipeline` |
@@ -25,16 +25,17 @@ process has no training input.
 | M12 | [Authenticated peer transport](docs/remote.md) | `remote` |
 
 The learner streams independent byte sources with bounded evidence tables.
-Explicit learning can consolidate or split islands as relationships change.
-Each learned span has a stable 3D anchor. Accumulated evidence moves the
-points, nearby groups can merge, and the resulting centroids influence
-competing predictions. [Export a revision](docs/argo.md#atlas-export)
-with `muse.atlas` to inspect the positions and directed links offline.
+Explicit learning (`muse.learn.v6.0` plus `muse.clouds.v1`) can consolidate or
+split islands and clouds as relationships change. Topological 3D placement and
+re-relaxed centroids keep island and cloud geometry relabeling-invariant while
+preserving immutable older revisions. [Export a revision](docs/argo.md#atlas-export)
+with `muse.atlas` to inspect placed islands, clouds and directed links offline.
 A revision retains every surviving constraint and remaps the target IDs.
-Argo loads the active islands on demand. The revision manager also holds
-source payloads during staging. Its memory cost differs from direct learning.
-Review [limits and controls](docs/learning.md) before interpreting results.
-General question answering and distributed deployment remain unproven.
+Argo v2 (island-only) and Argo v3 (islands plus clouds) load active records on
+demand. The revision manager also holds source payloads during staging. Its
+memory cost differs from direct learning. Review
+[limits and controls](docs/learning.md) before interpreting results. General
+question answering and distributed deployment remain unproven.
 
 ## Build and run the native checks
 
@@ -51,7 +52,7 @@ The script resolves `fpc` from PATH. Set `FPC` or supply `-Compiler` to select
 another executable. The explicit parameter takes precedence. In a Git checkout
 the build checks the WFC revision against the repository's gitlink.
 
-The default build runs all fourteen native test programs with assertions, range,
+The default build runs all fifteen native test programs with assertions, range,
 overflow and I/O checks. Use `-Rebuild` to recompile every program and its
 units from source. `-Win64` requires an installed Windows x64 FPC target.
 Add `-CompileScaleProbes` to compile the three optional measurement tools.
@@ -72,11 +73,15 @@ Each run has its own `checks/<id>/` subdirectory. No external corpus is needed.
 
 ## Native interface
 
-The future service contract uses `muse.model`, `muse.generation` and
-`muse.context`. For prediction, pass a revision-pinned [reader](src/muse.model.pas) to
+The future service contract uses `muse.model`, `muse.clouds`, `muse.generation`
+and `muse.context` over Argo v2/v3 revisions. For prediction, pass a
+revision-pinned [reader](src/muse.model.pas) to
 [Generate](src/muse.generation.pas), [StartContext](src/muse.context.pas) or
-[ContinueContext](src/muse.context.pas). Use `DefaultGenerationOptions` to set
-the initial work limits. The byte strings in those APIs are length-delimited
+[ContinueContext](src/muse.context.pas). `TMuseModel` carries islands and
+optional clouds (`src/muse.clouds.pas` for sequence/context discovery and
+matching), and Argo v3 indexes clouds independently of island packs while
+keeping v2 revisions readable. Use `DefaultGenerationOptions` to set the
+initial work limits. The byte strings in those APIs are length-delimited
 `RawByteString` values. Check both `HasCandidate` and `Reason`. A limited reply
 can still have useful bytes. Only explicit learning creates model evidence.
 

@@ -23,6 +23,8 @@ type
     MaxBacktracks: Integer;
     Lookup: TLookupLimits;
     Mask: TBridgeMask;
+    CloudLookup: TCloudLookupLimits;
+    CloudMask: TCloudMask;
   end;
 
   TGenerationReason = (grNoEvidence, grComplete, grBudget, grContradiction,
@@ -48,6 +50,9 @@ type
     Strength: Double;
     StopChance: Double;
     Open: Boolean;
+    CloudId: Cardinal;
+    PriorCloudId: Cardinal;
+    CloudDependencies: TCloudIds;
   end;
   TReplyNodes = array of TReplyNode;
 
@@ -64,6 +69,9 @@ type
     Reads: Integer;
     Unresolved: Integer;
     Diagnostics: TGenerationDiagnostics;
+    ActiveClouds: TCloudIds;
+    CloudReads: Integer;
+    CloudLimited: Boolean;
   end;
 
 function DefaultGenerationOptions: TGenerationOptions;
@@ -81,6 +89,7 @@ implementation
 uses
   SysUtils,
   Math,
+  muse.clouds,
   muse.evaluation,
   muse.internal.collapse;
 
@@ -162,9 +171,84 @@ end;
 procedure CheckOptions(const AReader: TMuseReader; const AOptions: TGenerationOptions);
 begin
   if (AReader = nil) or (AOptions.MaxRounds < 1) or (AOptions.MaxBytes < 0) or
-    (AOptions.MaxBacktracks < 0) then
+    (AOptions.MaxBacktracks < 0) or (AOptions.CloudLookup.Probes < 0) or
+    (AOptions.CloudLookup.Clouds < 0) or
+    (AOptions.CloudLookup.Transitions < 0) or
+    (AOptions.CloudLookup.MaxActiveStates < 0) then
   begin
     raise EArgumentException.Create('Invalid generation request');
+  end;
+end;
+
+procedure AppendCloudId(var AIds: TCloudIds; const AId: Cardinal;
+  const AMaxCount: Integer);
+var
+  LIndex: Integer;
+begin
+  if (AId = 0) or (Length(AIds) >= AMaxCount) then
+  begin
+    Exit;
+  end;
+  for LIndex := 0 to High(AIds) do
+  begin
+    if AIds[LIndex] = AId then
+    begin
+      Exit;
+    end;
+  end;
+  SetLength(AIds, Length(AIds) + 1);
+  AIds[High(AIds)] := AId;
+end;
+
+procedure ObserveCloudActivation(var AReply: TReplyGraph;
+  const AClouds: TCloudActivation);
+var
+  LCloud: TMuseCloud;
+begin
+  Inc(AReply.CloudReads, AClouds.Reads);
+  AReply.CloudLimited := AReply.CloudLimited or AClouds.Limited;
+  for LCloud in AClouds.Clouds do
+  begin
+    AppendCloudId(AReply.ActiveClouds, LCloud.Id, 256);
+  end;
+  if AClouds.Unavailable then
+  begin
+    AReply.Diagnostics.LookupUnavailable := True;
+    if not (AReply.Diagnostics.ReadStatus in [rsIncompatible, rsDamaged]) then
+    begin
+      AReply.Diagnostics.ReadStatus := AClouds.ReadStatus;
+    end;
+  end;
+end;
+
+function StepCloudLimits(const ABase: TCloudLookupLimits;
+  const AProbesUsed, AReadsUsed, ATransUsed: Integer;
+  var ALimited: Boolean): TCloudLookupLimits;
+begin
+  Result := ABase;
+  if not ABase.Enabled then
+  begin
+    Exit;
+  end;
+  if ((ABase.Clouds > 0) and (AReadsUsed >= ABase.Clouds)) or
+    ((ABase.Probes > 0) and (AProbesUsed >= ABase.Probes)) or
+    ((ABase.Transitions > 0) and (ATransUsed >= ABase.Transitions)) then
+  begin
+    ALimited := True;
+    Result.Enabled := False;
+    Exit;
+  end;
+  if ABase.Clouds > 0 then
+  begin
+    Result.Clouds := ABase.Clouds - AReadsUsed;
+  end;
+  if ABase.Probes > 0 then
+  begin
+    Result.Probes := ABase.Probes - AProbesUsed;
+  end;
+  if ABase.Transitions > 0 then
+  begin
+    Result.Transitions := ABase.Transitions - ATransUsed;
   end;
 end;
 
@@ -179,6 +263,46 @@ begin
   begin
     AReply.Diagnostics.ReadStatus := AActive.ReadStatus;
   end;
+  ObserveCloudActivation(AReply, AActive.Clouds);
+end;
+
+function IslandPositionById(const AIslands: TMuseIslands;
+  const AId: Cardinal): TIslandPosition;
+var
+  LIsland: TMuseIsland;
+begin
+  Result := Default(TIslandPosition);
+  for LIsland in AIslands do
+  begin
+    if LIsland.Id = AId then
+    begin
+      Exit(LIsland.Position);
+    end;
+  end;
+end;
+
+procedure ApplyNodeCloudSignal(var ANode: TReplyNode;
+  const ASignal: TCloudCandidateSignal);
+begin
+  ANode.CloudId := 0;
+  ANode.PriorCloudId := 0;
+  ANode.CloudDependencies := nil;
+  if not ASignal.Matched then
+  begin
+    Exit;
+  end;
+  ANode.PriorCloudId := ASignal.FromCloudId;
+  if ASignal.TargetCloudId <> 0 then
+  begin
+    ANode.CloudId := ASignal.TargetCloudId;
+  end
+  else
+  begin
+    ANode.CloudId := ASignal.FromCloudId;
+  end;
+  AppendCloudId(ANode.CloudDependencies, ASignal.FromCloudId, 64);
+  AppendCloudId(ANode.CloudDependencies, ASignal.ConditionCloudId, 64);
+  AppendCloudId(ANode.CloudDependencies, ASignal.TargetCloudId, 64);
 end;
 
 function NodeSeed(const ASeed: Cardinal; const AIndex: Integer): Cardinal;
@@ -189,7 +313,8 @@ end;
 function Available(const AActive: TActivation; const ACue: RawByteString;
   const AHistory, ADomain: TMuseSpans; const ARemaining: Integer;
   out AChoices: TPredictions; var ABudget: TGenerationBudget;
-  out ATooLongScore: Double; const AInitial: Boolean = True;
+  out ATooLongScore: Double; const ACloudLookup: TCloudLookupLimits;
+  const ACloudMask: TCloudMask; const AInitial: Boolean = True;
   const AInputLength: Integer = -1;
   const ATerminal: Integer = -1): TGenerationReason;
 var
@@ -207,6 +332,12 @@ begin
   AChoices := nil;
   ATooLongScore := NegInfinity;
   LItems := PredictWithBackoff(AActive.Islands, ACue, AHistory, AInputLength);
+  if ACloudLookup.Enabled and (Length(AActive.Clouds.Clouds) > 0) and
+    (Length(LItems) > 0) then
+  begin
+    ApplyCloudScores(AActive.Islands, AActive.Clouds, Length(ACue),
+      ACloudMask, ACloudLookup.UseSpatialBias, LItems);
+  end;
   if Length(LItems) = 0 then
   begin
     if AActive.Limited then
@@ -330,7 +461,9 @@ begin
       (ALeft[LIndex].Value <> ARight[LIndex].Value) or
       (ALeft[LIndex].Given <> ARight[LIndex].Given) or
       (ALeft[LIndex].Source <> ARight[LIndex].Source) or
-      (ALeft[LIndex].Target <> ARight[LIndex].Target) then
+      (ALeft[LIndex].Target <> ARight[LIndex].Target) or
+      (ALeft[LIndex].CloudId <> ARight[LIndex].CloudId) or
+      (ALeft[LIndex].PriorCloudId <> ARight[LIndex].PriorCloudId) then
     begin
       Exit(False);
     end;
@@ -361,6 +494,8 @@ type
     Text: RawByteString;
     LogScore: Double;
     OwnerValid: Boolean;
+    CloudTarget: Cardinal;
+    CloudHard: Boolean;
   end;
   TProposals = array of TProposal;
 
@@ -393,6 +528,66 @@ var
   LIndex: Integer;
   LAttempts: Integer;
   LSolved: TCollapseState;
+  LStateMap: array[0..MaximumActiveCloudStates - 1] of Cardinal;
+  LInitialSet: array[0..MaximumActiveCloudStates - 1] of Boolean;
+  LStateCount: Integer;
+  LMaxCloudStates: Integer;
+  LHardLayer0: Boolean;
+  LInitialStates: TCloudStateArray;
+  LResolvedClouds: TCloudStateArray;
+  LFallbackClouds: TCloudStateArray;
+  LHasCloudSelection: Boolean;
+  LCloudProbesUsed: Integer;
+  LCloudReadsUsed: Integer;
+  LCloudTransUsed: Integer;
+
+  function CloudStateSlot(const ACloudId: Cardinal): Byte;
+  var
+    K: Integer;
+  begin
+    if ACloudId = 0 then
+    begin
+      Exit(0);
+    end;
+    for K := 1 to LStateCount - 1 do
+    begin
+      if LStateMap[K] = ACloudId then
+      begin
+        Exit(Byte(K));
+      end;
+    end;
+    if LStateCount < LMaxCloudStates then
+    begin
+      Result := Byte(LStateCount);
+      LStateMap[LStateCount] := ACloudId;
+      Inc(LStateCount);
+      Exit;
+    end;
+    Result := 0;
+  end;
+
+  procedure AddTransition(var AList: TCloudStepTransitions;
+    const APrev, ANext: Byte; const AWeight: Integer);
+  var
+    K: Integer;
+  begin
+    for K := 0 to High(AList) do
+    begin
+      if (AList[K].PrevState = APrev) and (AList[K].NextState = ANext) then
+      begin
+        if AWeight > AList[K].Weight then
+        begin
+          AList[K].Weight := AWeight;
+        end;
+        Exit;
+      end;
+    end;
+    K := Length(AList);
+    SetLength(AList, K + 1);
+    AList[K].PrevState := APrev;
+    AList[K].NextState := ANext;
+    AList[K].Weight := Max(1, Min(1000000, AWeight));
+  end;
 
   procedure RememberOpen(const AActive: TActivation; const APrefix: RawByteString);
   var
@@ -425,10 +620,15 @@ var
   end;
 
   procedure AddChoice(const AParent: Integer; const AChoice: TPrediction;
-    const ADomain: TMuseSpans; const AStop: Boolean);
+    const ADomain: TMuseSpans; const AStop: Boolean;
+    const AActive: TActivation; const AStreamLength: Integer);
   var
     LScore: Double;
     LNode: TReplyNode;
+    LSignal: TCloudCandidateSignal;
+    LParentCloudS: Byte;
+    LPrevS: Byte;
+    LNextS: Byte;
   begin
     LScore := SegmentScore(AChoice.Probability, AChoice.StopChance, AStop);
     if LScore <= 0 then
@@ -444,8 +644,27 @@ var
     LNode.Domain := ADomain;
     LNode.Parent := LDepth - 1;
     AssignChoice(LNode, AChoice);
+    LSignal := Default(TCloudCandidateSignal);
+    if AOptions.CloudLookup.Enabled and (Length(AActive.Clouds.Clouds) > 0) then
+    begin
+      LSignal := EvaluateCloudCandidate(AActive.Clouds, LNode.Target,
+        LNode.Value, AStreamLength, AOptions.CloudMask,
+        AOptions.CloudLookup.UseSpatialBias,
+        IslandPositionById(AActive.Islands, LNode.Target));
+      ApplyNodeCloudSignal(LNode, LSignal);
+    end;
     LPaths[LCount].Node := LNode;
     LPaths[LCount].LogScore := Ln(LScore);
+    if LSignal.Matched then
+    begin
+      LPaths[LCount].CloudTarget := LSignal.TargetCloudId;
+      LPaths[LCount].CloudHard := LSignal.Hard;
+    end
+    else
+    begin
+      LPaths[LCount].CloudTarget := 0;
+      LPaths[LCount].CloudHard := False;
+    end;
     if AParent >= 0 then
     begin
       LPaths[LCount].Text := LPaths[AParent].Text + LNode.Value;
@@ -463,6 +682,76 @@ var
     LStates[LCount].Layer := LDepth;
     LStates[LCount].Weight := LScore;
     LStates[LCount].Terminal := AStop;
+    LStates[LCount].CloudTransitions := nil;
+    if AOptions.CloudLookup.Enabled and AOptions.CloudLookup.UseInCollapse then
+    begin
+      LParentCloudS := 0;
+      if (LDepth > 0) and (AParent >= 0) and (not LPaths[AParent].CloudHard) and
+        (LPaths[AParent].CloudTarget > 0) then
+      begin
+        LParentCloudS := CloudStateSlot(LPaths[AParent].CloudTarget);
+      end;
+      if LSignal.Matched then
+      begin
+        LPrevS := CloudStateSlot(LSignal.FromCloudId);
+        LNextS := CloudStateSlot(LSignal.TargetCloudId);
+        if (LDepth = 0) and (LPrevS > 0) then
+        begin
+          LInitialSet[LPrevS] := True;
+        end;
+        if LSignal.Hard and (LPrevS > 0) then
+        begin
+          AddTransition(LStates[LCount].CloudTransitions, LPrevS, LNextS,
+            LSignal.Weight);
+          if (LDepth > 0) and (AParent >= 0) and
+            (LPaths[AParent].CloudTarget = 0) then
+          begin
+            AddTransition(LStates[LCount].CloudTransitions, 0, LNextS,
+              LSignal.Weight);
+          end;
+          if LParentCloudS > 0 then
+          begin
+            AddTransition(LStates[LCount].CloudTransitions, LParentCloudS,
+              LNextS, LSignal.Weight);
+          end;
+          if LDepth = 0 then
+          begin
+            LHardLayer0 := True;
+          end;
+        end
+        else
+        begin
+          AddTransition(LStates[LCount].CloudTransitions, 0, 0, 1);
+          if LParentCloudS > 0 then
+          begin
+            AddTransition(LStates[LCount].CloudTransitions, LParentCloudS, 0, 1);
+          end;
+          if (LPrevS > 0) or (LNextS > 0) then
+          begin
+            AddTransition(LStates[LCount].CloudTransitions, LPrevS, LNextS,
+              LSignal.Weight);
+            if (LDepth > 0) and (LPrevS > 0) and (AParent >= 0) and
+              (LPaths[AParent].CloudTarget = 0) then
+            begin
+              AddTransition(LStates[LCount].CloudTransitions, 0, LNextS,
+                LSignal.Weight);
+            end;
+            if LParentCloudS > 0 then
+            begin
+              AddTransition(LStates[LCount].CloudTransitions, LParentCloudS,
+                LNextS, LSignal.Weight);
+            end;
+          end;
+        end;
+      end
+      else if LParentCloudS > 0 then
+      begin
+        { Soft Step-0 cloud preference can transition cleanly into an
+          uncovered continuation; explicit Hard=True chains remain strict. }
+        AddTransition(LStates[LCount].CloudTransitions, 0, 0, 1);
+        AddTransition(LStates[LCount].CloudTransitions, LParentCloudS, 0, 1);
+      end;
+    end;
     LPaths[LCount].OwnerValid := ((AParent < 0) or LPaths[AParent].OwnerValid) and
       (not LStates[LCount].FollowsValue or
       (LStates[AParent].Target = LStates[LCount].Source));
@@ -500,6 +789,7 @@ var
     LTies: Integer;
     LExtent: Integer;
     LSame: Boolean;
+    LStepClouds: TCloudLookupLimits;
   begin
     LPrefix := APrompt;
     LRemaining := AOptions.MaxBytes;
@@ -510,12 +800,18 @@ var
       Dec(LRemaining, Length(LPaths[AParent].Text));
       LParentScore := LPaths[AParent].LogScore;
     end;
+    LStepClouds := StepCloudLimits(AOptions.CloudLookup, LCloudProbesUsed,
+      LCloudReadsUsed, LCloudTransUsed, AReply.CloudLimited);
     LActive := ExploreCached(AReader, LPrefix, AHistory, nil, AOptions.Lookup,
-      AOptions.Mask, LCache);
+      AOptions.Mask, LStepClouds, AOptions.CloudMask, LCache);
+    Inc(LCloudProbesUsed, LActive.Clouds.Probes);
+    Inc(LCloudReadsUsed, LActive.Clouds.Reads);
+    Inc(LCloudTransUsed, LActive.Clouds.Transitions);
     ObserveRead(AReply, LActive);
     LLimit := gbNone;
     LFailure := Available(LActive, LPrefix, AHistory, nil, LRemaining, LChoices,
-      LLimit, LTooLongScore, AParent < 0, Length(APrompt));
+      LLimit, LTooLongScore, LStepClouds, AOptions.CloudMask,
+      AParent < 0, Length(APrompt));
     if (LTooLongScore <> NegInfinity) and
       ((AParent < 0) or LPaths[AParent].OwnerValid) then
     begin
@@ -553,17 +849,18 @@ var
         if CollapseExtent(LChoices, LExtent, NodeSeed(AOptions.Seed, LDepth),
           AOptions.MaxBacktracks, LPick) = csResolved then
         begin
-          AddChoice(AParent, LChoices[LPick], LMask, True);
+          AddChoice(AParent, LChoices[LPick], LMask, True, LActive,
+            Length(LPrefix));
           Exit;
         end;
       end;
     end;
     for LChoice in LChoices do
     begin
-      AddChoice(AParent, LChoice, LMask, True);
+      AddChoice(AParent, LChoice, LMask, True, LActive, Length(LPrefix));
       if LChoice.Link.Value <> '' then
       begin
-        AddChoice(AParent, LChoice, LMask, False);
+        AddChoice(AParent, LChoice, LMask, False, LActive, Length(LPrefix));
       end;
     end;
     if (LBest >= 0) and (LStates[LBest].Parent = AParent) and
@@ -597,6 +894,22 @@ begin
   LByteFrontier := NegInfinity;
   LComplete := NegInfinity;
   LHasTerminal := False;
+  FillChar(LStateMap, SizeOf(LStateMap), 0);
+  FillChar(LInitialSet, SizeOf(LInitialSet), 0);
+  LStateCount := 1;
+  LMaxCloudStates := MaximumActiveCloudStates;
+  if (AOptions.CloudLookup.MaxActiveStates > 0) and
+    (AOptions.CloudLookup.MaxActiveStates < LMaxCloudStates) then
+  begin
+    LMaxCloudStates := AOptions.CloudLookup.MaxActiveStates;
+  end;
+  LHardLayer0 := False;
+  LInitialStates := nil;
+  LResolvedClouds := nil;
+  LFallbackClouds := nil;
+  LCloudProbesUsed := 0;
+  LCloudReadsUsed := 0;
+  LCloudTransUsed := 0;
   Result.Rounds := 1;
   Propose(-1, Result);
   LParent := 0;
@@ -649,57 +962,96 @@ begin
   LSelected := LBest;
   if LHasTerminal then
   begin
-    LSolved := CollapsePaths(LStates, AOptions.Seed, AOptions.MaxBacktracks, LLeaf);
+    LInitialStates := nil;
+    if not LHardLayer0 then
+    begin
+      SetLength(LInitialStates, 1);
+      LInitialStates[0] := 0;
+    end;
+    for LIndex := 1 to LStateCount - 1 do
+    begin
+      if LInitialSet[LIndex] then
+      begin
+        SetLength(LInitialStates, Length(LInitialStates) + 1);
+        LInitialStates[High(LInitialStates)] := Byte(LIndex);
+      end;
+    end;
+    if Length(LInitialStates) = 0 then
+    begin
+      SetLength(LInitialStates, 1);
+      LInitialStates[0] := 0;
+    end;
+    LSolved := CollapsePaths(LStates, LInitialStates, AOptions.Seed,
+      AOptions.MaxBacktracks, LLeaf, LResolvedClouds);
     if (LSolved = csResolved) and (LComplete <> NegInfinity) then
     begin
       { Equal complete paths receive equal shares regardless of their
         length. Padding frequency in a lattice is not reply evidence. }
       LTolerance := 1e-12 * Max(1.0, Abs(LComplete));
-      LTies := 0;
-      for LIndex := 0 to High(LStates) do
+      LHasCloudSelection := False;
+      if AOptions.CloudLookup.Enabled and AOptions.CloudLookup.UseInCollapse then
       begin
-        if LStates[LIndex].Terminal and LPaths[LIndex].OwnerValid and
-          (LPaths[LIndex].LogScore >= LComplete - LTolerance) then
+        for LIndex := 0 to High(LResolvedClouds) do
         begin
-          Inc(LTies);
+          if LResolvedClouds[LIndex] > 0 then
+          begin
+            LHasCloudSelection := True;
+            Break;
+          end;
         end;
       end;
-      if LTies > 0 then
+      if not (LHasCloudSelection and
+        (LPaths[LLeaf].LogScore >= LComplete - LTolerance)) then
       begin
-        LTie := Integer((((QWord(AOptions.Seed) * 2654435761 + 1013904223)
-          and $FFFFFFFF) * QWord(LTies)) shr 32);
-        LRequired := -1;
+        LTies := 0;
         for LIndex := 0 to High(LStates) do
         begin
           if LStates[LIndex].Terminal and LPaths[LIndex].OwnerValid and
             (LPaths[LIndex].LogScore >= LComplete - LTolerance) then
           begin
-            if LTie = 0 then
-            begin
-              LRequired := LIndex;
-              Break;
-            end;
-            Dec(LTie);
+            Inc(LTies);
           end;
         end;
-        if (LRequired >= 0) and (LLeaf <> LRequired) then
+        if LTies > 0 then
         begin
-          LFallback := LLeaf;
-          { Tighten only the stop lane. Propagation reopens incompatible
-            predecessors and island bindings in the other lanes. }
+          LTie := Integer((((QWord(AOptions.Seed) * 2654435761 + 1013904223)
+            and $FFFFFFFF) * QWord(LTies)) shr 32);
+          LRequired := -1;
           for LIndex := 0 to High(LStates) do
           begin
-            LStates[LIndex].Terminal := LIndex = LRequired;
-          end;
-          LSolved := CollapsePaths(LStates, AOptions.Seed, AOptions.MaxBacktracks, LLeaf);
-          if LSolved <> csResolved then
-          begin
-            if LSolved = csLimit then
+            if LStates[LIndex].Terminal and LPaths[LIndex].OwnerValid and
+              (LPaths[LIndex].LogScore >= LComplete - LTolerance) then
             begin
-              LSearchBudget := gbBacktracks;
+              if LTie = 0 then
+              begin
+                LRequired := LIndex;
+                Break;
+              end;
+              Dec(LTie);
             end;
-            LLeaf := LFallback;
-            LSolved := csResolved;
+          end;
+          if (LRequired >= 0) and (LLeaf <> LRequired) then
+          begin
+            LFallback := LLeaf;
+            LFallbackClouds := Copy(LResolvedClouds);
+            { Tighten only the stop lane. Propagation reopens incompatible
+              predecessors and island bindings in the other lanes. }
+            for LIndex := 0 to High(LStates) do
+            begin
+              LStates[LIndex].Terminal := LIndex = LRequired;
+            end;
+            LSolved := CollapsePaths(LStates, LInitialStates, AOptions.Seed,
+              AOptions.MaxBacktracks, LLeaf, LResolvedClouds);
+            if LSolved <> csResolved then
+            begin
+              if LSolved = csLimit then
+              begin
+                LSearchBudget := gbBacktracks;
+              end;
+              LLeaf := LFallback;
+              LResolvedClouds := LFallbackClouds;
+              LSolved := csResolved;
+            end;
           end;
         end;
       end;
@@ -736,6 +1088,26 @@ begin
       Result.Uncertainty := Max(Result.Uncertainty, 1 - LPaths[LSelected].Node.Strength);
       LSelected := LStates[LSelected].Parent;
     end;
+    if (Result.Reason = grComplete) and
+      (Length(LResolvedClouds) = Length(Result.Nodes)) then
+    begin
+      for LIndex := 0 to High(Result.Nodes) do
+      begin
+        if (LResolvedClouds[LIndex] > 0) and
+          (LResolvedClouds[LIndex] < LStateCount) then
+        begin
+          Result.Nodes[LIndex].CloudId := LStateMap[LResolvedClouds[LIndex]];
+          AppendCloudId(Result.Nodes[LIndex].CloudDependencies,
+            Result.Nodes[LIndex].CloudId, 64);
+        end;
+        if (LIndex > 0) and (LResolvedClouds[LIndex - 1] > 0) and
+          (LResolvedClouds[LIndex - 1] < LStateCount) then
+        begin
+          Result.Nodes[LIndex].PriorCloudId :=
+            LStateMap[LResolvedClouds[LIndex - 1]];
+        end;
+      end;
+    end;
     if Result.Reason <> grComplete then
     begin
       LOpen.Open := True;
@@ -757,6 +1129,7 @@ var
   LCache: TExplorationCache;
   LActive: TActivation;
   LContext: TMuseSpans;
+  LContextCount: Integer;
   LPartial: TMuseSpans;
   LCue: RawByteString;
   LOutput: RawByteString;
@@ -780,6 +1153,13 @@ var
   LRoundByteLimited: Boolean;
   LBestByteLimited: Boolean;
   LDomain: TMuseSpans;
+  LNodeActive: TActivation;
+  LNodeClouds: TCloudActivation;
+  LNodeSignal: TCloudCandidateSignal;
+  LStepClouds: TCloudLookupLimits;
+  LCloudProbesUsed: Integer;
+  LCloudReadsUsed: Integer;
+  LCloudTransUsed: Integer;
 begin
   CheckOptions(AReader, AOptions);
   Result := Default(TReplyGraph);
@@ -837,6 +1217,9 @@ begin
   LCache := Default(TExplorationCache);
   LBestScore := NegInfinity;
   LBestByteLimited := False;
+  LCloudProbesUsed := 0;
+  LCloudReadsUsed := 0;
+  LCloudTransUsed := 0;
   LSeen := nil;
   while Result.Rounds < AOptions.MaxRounds do
   begin
@@ -847,8 +1230,13 @@ begin
       LPartial[2 * LIndex] := LCurrent[LIndex].Cue;
       LPartial[2 * LIndex + 1] := LCurrent[LIndex].Value;
     end;
+    LStepClouds := StepCloudLimits(AOptions.CloudLookup, LCloudProbesUsed,
+      LCloudReadsUsed, LCloudTransUsed, Result.CloudLimited);
     LActive := ExploreCached(AReader, APrompt, AHistory, LPartial, AOptions.Lookup,
-      AOptions.Mask, LCache);
+      AOptions.Mask, LStepClouds, AOptions.CloudMask, LCache);
+    Inc(LCloudProbesUsed, LActive.Clouds.Probes);
+    Inc(LCloudReadsUsed, LActive.Clouds.Reads);
+    Inc(LCloudTransUsed, LActive.Clouds.Transitions);
     ObserveRead(Result, LActive);
     LNext := Copy(LCurrent);
     LOutput := '';
@@ -873,26 +1261,45 @@ begin
         LCue := APrompt;
       end;
       LContext := Copy(AHistory);
-      SetLength(LContext, Length(AHistory) + Length(LCurrent) + 1);
-      if LCue <> APrompt then
-      begin
-        LContext[High(LContext)] := APrompt;
-      end;
+      LContextCount := Length(LContext);
+      SetLength(LContext, LContextCount + Length(LCurrent) + 1);
       for LOther := 0 to High(LCurrent) do
       begin
-        if LOther <> LIndex then
+        if (LOther <> LIndex) and (LCurrent[LOther].Value <> '') then
         begin
-          LContext[Length(AHistory) + LOther] := LCurrent[LOther].Value;
+          LContext[LContextCount] := LCurrent[LOther].Value;
+          Inc(LContextCount);
         end;
       end;
+      if (LCue <> APrompt) and (APrompt <> '') then
+      begin
+        LContext[LContextCount] := APrompt;
+        Inc(LContextCount);
+      end;
+      SetLength(LContext, LContextCount);
       LDomain := LCurrent[LIndex].Domain;
       if (LCurrent[LIndex].Parent >= 0) and (LCue <> LCurrent[LIndex].Cue) then
       begin
         LDomain := nil;
       end;
-      LReason := Available(LActive, LCue, LContext, LDomain,
+      LNodeActive := LActive;
+      LNodeClouds := Default(TCloudActivation);
+      LStepClouds := StepCloudLimits(AOptions.CloudLookup, LCloudProbesUsed,
+        LCloudReadsUsed, LCloudTransUsed, Result.CloudLimited);
+      if LStepClouds.Enabled and AReader.HasClouds then
+      begin
+        LNodeClouds := MatchClouds(AReader, LCue, LContext, nil,
+          LStepClouds, AOptions.CloudMask, LCache.CloudCache);
+        Inc(LCloudProbesUsed, LNodeClouds.Probes);
+        Inc(LCloudReadsUsed, LNodeClouds.Reads);
+        Inc(LCloudTransUsed, LNodeClouds.Transitions);
+        ObserveCloudActivation(Result, LNodeClouds);
+        LNodeActive.Clouds := LNodeClouds;
+      end;
+      LReason := Available(LNodeActive, LCue, LContext, LDomain,
         AOptions.MaxBytes - Length(LOutput), LChoices, Result.Diagnostics.Budget,
-        LTooLongScore, LCurrent[LIndex].Parent < 0, -1, Ord(LTerminal[LIndex]));
+        LTooLongScore, LStepClouds, AOptions.CloudMask,
+        LCurrent[LIndex].Parent < 0, -1, Ord(LTerminal[LIndex]));
       if LReason <> grComplete then
       begin
         if (Result.Diagnostics.Budget = gbBytes) and
@@ -959,6 +1366,21 @@ begin
         Break;
       end;
       AssignChoice(LNext[LIndex], LAllowed[LSelected]);
+      if AOptions.CloudLookup.Enabled and
+        (Length(LNodeActive.Clouds.Clouds) > 0) then
+      begin
+        LNodeSignal := EvaluateCloudCandidate(LNodeActive.Clouds,
+          LNext[LIndex].Target, LNext[LIndex].Value, Length(LCue),
+          AOptions.CloudMask, AOptions.CloudLookup.UseSpatialBias,
+          IslandPositionById(LNodeActive.Islands, LNext[LIndex].Target));
+        ApplyNodeCloudSignal(LNext[LIndex], LNodeSignal);
+      end
+      else
+      begin
+        LNext[LIndex].CloudId := 0;
+        LNext[LIndex].PriorCloudId := 0;
+        LNext[LIndex].CloudDependencies := nil;
+      end;
       if not LCurrent[LIndex].Open and (LCurrent[LIndex].Value <> LNext[LIndex].Value) then
       begin
         Inc(LChanged);
@@ -1121,7 +1543,13 @@ begin
       end;
       if (LMatches = 1) and (LMatch <> '') and (LMatch <> APrompt) then
       begin
-        Remember(LMatch);
+        if not ((AOptions.CloudMask.FromCloudId <> 0) and
+          (LNode.PriorCloudId = AOptions.CloudMask.FromCloudId) and
+          ((AOptions.CloudMask.ToCloudId = 0) or
+          (LNode.CloudId = AOptions.CloudMask.ToCloudId))) then
+        begin
+          Remember(LMatch);
+        end;
       end;
     end;
   end;

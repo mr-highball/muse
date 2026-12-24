@@ -12,7 +12,8 @@ unit muse.lookup;
 interface
 
 uses
-  muse.model;
+  muse.model,
+  muse.clouds;
 
 type
   TLookupLimits = record
@@ -42,6 +43,7 @@ type
     ModelId: String;
     Revision: String;
     Islands: TMuseIslands;
+    Clouds: TCloudActivation;
     Events: TReadEvents;
     Probes: Integer;
     Reads: Integer;
@@ -59,6 +61,7 @@ type
     Revision: String;
     Probes: TReadEvents;
     Islands: TMuseIslands;
+    CloudCache: TCloudExplorationCache;
   end;
 
   { Query-local ablation. Zero FromId leaves every bridge enabled. }
@@ -67,14 +70,52 @@ type
     ToId: Cardinal;
   end;
 
+  { In-memory reader supporting islands and optional Muse clouds. }
+  TMemoryModelReader = class(TMuseReader)
+  private
+    FModelId: String;
+    FRevision: String;
+    FMaxSpan: Integer;
+    FIslands: TMuseIslands;
+    FClouds: TMuseClouds;
+  public
+    constructor Create(const AModelId, ARevision: String;
+      const AIslands: TMuseIslands; const AMaxSpan: Integer = 16); overload;
+    constructor Create(const AModelId, ARevision: String;
+      const AModel: TMuseModel; const AMaxSpan: Integer = 16); overload;
+    function ModelId: String; override;
+    function Revision: String; override;
+    function MaxSpan: Integer; override;
+    function FindSpan(const ASpan: RawByteString;
+      out AId: Cardinal): TReadStatus; override;
+    function ReadIsland(const AId: Cardinal;
+      out AIsland: TMuseIsland): TReadStatus; override;
+    function HasClouds: Boolean; override;
+    function CloudCount: Cardinal; override;
+    function FindCloudsBySpan(const ASpan: RawByteString;
+      out ACloudIds: TCloudIds): TReadStatus; override;
+    function ReadCloud(const AId: Cardinal;
+      out ACloud: TMuseCloud): TReadStatus; override;
+    function ListCloudIds(out AIds: TCloudIds): TReadStatus; override;
+  end;
+
 function DefaultLookupLimits: TLookupLimits;
 function Explore(const AReader: TMuseReader; const APrompt: RawByteString;
   const AHistory, APartial: TMuseSpans; const ALimits: TLookupLimits;
-  const AMask: TBridgeMask): TActivation;
+  const AMask: TBridgeMask): TActivation; overload;
+function Explore(const AReader: TMuseReader; const APrompt: RawByteString;
+  const AHistory, APartial: TMuseSpans; const ALimits: TLookupLimits;
+  const AMask: TBridgeMask; const ACloudLimits: TCloudLookupLimits;
+  const ACloudMask: TCloudMask): TActivation; overload;
 
 function ExploreCached(const AReader: TMuseReader; const APrompt: RawByteString;
   const AHistory, APartial: TMuseSpans; const ALimits: TLookupLimits;
-  const AMask: TBridgeMask; var ACache: TExplorationCache): TActivation;
+  const AMask: TBridgeMask; var ACache: TExplorationCache): TActivation; overload;
+function ExploreCached(const AReader: TMuseReader; const APrompt: RawByteString;
+  const AHistory, APartial: TMuseSpans; const ALimits: TLookupLimits;
+  const AMask: TBridgeMask; const ACloudLimits: TCloudLookupLimits;
+  const ACloudMask: TCloudMask;
+  var ACache: TExplorationCache): TActivation; overload;
 
 implementation
 
@@ -82,6 +123,153 @@ uses
   SysUtils,
   Math,
   muse.evaluation;
+
+constructor TMemoryModelReader.Create(const AModelId, ARevision: String;
+  const AIslands: TMuseIslands; const AMaxSpan: Integer);
+begin
+  inherited Create;
+  FModelId := AModelId;
+  FRevision := ARevision;
+  FMaxSpan := Max(1, AMaxSpan);
+  FIslands := Copy(AIslands);
+  FClouds := nil;
+end;
+
+constructor TMemoryModelReader.Create(const AModelId, ARevision: String;
+  const AModel: TMuseModel; const AMaxSpan: Integer);
+begin
+  inherited Create;
+  FModelId := AModelId;
+  FRevision := ARevision;
+  FMaxSpan := Max(1, AMaxSpan);
+  FIslands := Copy(AModel.Islands);
+  FClouds := Copy(AModel.Clouds);
+end;
+
+function TMemoryModelReader.ModelId: String;
+begin
+  Result := FModelId;
+end;
+
+function TMemoryModelReader.Revision: String;
+begin
+  Result := FRevision;
+end;
+
+function TMemoryModelReader.MaxSpan: Integer;
+begin
+  Result := FMaxSpan;
+end;
+
+function TMemoryModelReader.FindSpan(const ASpan: RawByteString;
+  out AId: Cardinal): TReadStatus;
+var
+  LIsland: TMuseIsland;
+  LSpan: RawByteString;
+begin
+  AId := 0;
+  for LIsland in FIslands do
+  begin
+    for LSpan in LIsland.Spans do
+    begin
+      if LSpan = ASpan then
+      begin
+        AId := LIsland.Id;
+        Exit(rsReady);
+      end;
+    end;
+  end;
+  Result := rsMissing;
+end;
+
+function TMemoryModelReader.ReadIsland(const AId: Cardinal;
+  out AIsland: TMuseIsland): TReadStatus;
+var
+  LIsland: TMuseIsland;
+begin
+  AIsland := Default(TMuseIsland);
+  for LIsland in FIslands do
+  begin
+    if LIsland.Id = AId then
+    begin
+      AIsland := LIsland;
+      Exit(rsReady);
+    end;
+  end;
+  Result := rsMissing;
+end;
+
+function TMemoryModelReader.HasClouds: Boolean;
+begin
+  Result := Length(FClouds) > 0;
+end;
+
+function TMemoryModelReader.CloudCount: Cardinal;
+begin
+  Result := Cardinal(Length(FClouds));
+end;
+
+function TMemoryModelReader.FindCloudsBySpan(const ASpan: RawByteString;
+  out ACloudIds: TCloudIds): TReadStatus;
+var
+  LCloud: TMuseCloud;
+  LMember: TCloudMember;
+  LCount: Integer;
+begin
+  ACloudIds := nil;
+  LCount := 0;
+  if ASpan = '' then
+  begin
+    Exit(rsMissing);
+  end;
+  for LCloud in FClouds do
+  begin
+    for LMember in LCloud.Members do
+    begin
+      if LMember.Span = ASpan then
+      begin
+        SetLength(ACloudIds, LCount + 1);
+        ACloudIds[LCount] := LCloud.Id;
+        Inc(LCount);
+        Break;
+      end;
+    end;
+  end;
+  if LCount = 0 then
+  begin
+    Exit(rsMissing);
+  end;
+  Result := rsReady;
+end;
+
+function TMemoryModelReader.ReadCloud(const AId: Cardinal;
+  out ACloud: TMuseCloud): TReadStatus;
+var
+  LCloud: TMuseCloud;
+begin
+  ACloud := Default(TMuseCloud);
+  for LCloud in FClouds do
+  begin
+    if LCloud.Id = AId then
+    begin
+      ACloud := LCloud;
+      Exit(rsReady);
+    end;
+  end;
+  Result := rsMissing;
+end;
+
+function TMemoryModelReader.ListCloudIds(out AIds: TCloudIds): TReadStatus;
+var
+  LIndex: Integer;
+begin
+  SetLength(AIds, Length(FClouds));
+  for LIndex := 0 to High(FClouds) do
+  begin
+    AIds[LIndex] := FClouds[LIndex].Id;
+  end;
+  Result := rsReady;
+end;
 
 function DefaultLookupLimits: TLookupLimits;
 begin
@@ -98,12 +286,35 @@ var
   LCache: TExplorationCache;
 begin
   LCache := Default(TExplorationCache);
-  Result := ExploreCached(AReader, APrompt, AHistory, APartial, ALimits, AMask, LCache);
+  Result := ExploreCached(AReader, APrompt, AHistory, APartial, ALimits, AMask,
+    Default(TCloudLookupLimits), Default(TCloudMask), LCache);
+end;
+
+function Explore(const AReader: TMuseReader; const APrompt: RawByteString;
+  const AHistory, APartial: TMuseSpans; const ALimits: TLookupLimits;
+  const AMask: TBridgeMask; const ACloudLimits: TCloudLookupLimits;
+  const ACloudMask: TCloudMask): TActivation;
+var
+  LCache: TExplorationCache;
+begin
+  LCache := Default(TExplorationCache);
+  Result := ExploreCached(AReader, APrompt, AHistory, APartial, ALimits, AMask,
+    ACloudLimits, ACloudMask, LCache);
 end;
 
 function ExploreCached(const AReader: TMuseReader; const APrompt: RawByteString;
   const AHistory, APartial: TMuseSpans; const ALimits: TLookupLimits;
   const AMask: TBridgeMask; var ACache: TExplorationCache): TActivation;
+begin
+  Result := ExploreCached(AReader, APrompt, AHistory, APartial, ALimits, AMask,
+    Default(TCloudLookupLimits), Default(TCloudMask), ACache);
+end;
+
+function ExploreCached(const AReader: TMuseReader; const APrompt: RawByteString;
+  const AHistory, APartial: TMuseSpans; const ALimits: TLookupLimits;
+  const AMask: TBridgeMask; const ACloudLimits: TCloudLookupLimits;
+  const ACloudMask: TCloudMask;
+  var ACache: TExplorationCache): TActivation;
 type
   TCursor = record
     Frame: Integer;
@@ -131,6 +342,42 @@ var
   LEventCount: Integer;
   LMaxWidth: Integer;
   LScanCap: Int64;
+  LUseClouds: Boolean;
+
+  function EventPriorityRank(const AEvent: TReadEvent): Integer;
+  begin
+    if AEvent.Weight >= 3.5 then
+    begin
+      Exit(3);
+    end;
+    if AEvent.Weight >= 3.0 then
+    begin
+      Exit(2);
+    end;
+    if AEvent.Weight >= 2.0 then
+    begin
+      Exit(1);
+    end;
+    Result := 0;
+  end;
+
+  function HigherPriority(const ALeft, ARight: TReadEvent): Boolean;
+  var
+    LLeftRank: Integer;
+    LRightRank: Integer;
+  begin
+    if LUseClouds then
+    begin
+      LLeftRank := EventPriorityRank(ALeft);
+      LRightRank := EventPriorityRank(ARight);
+      if LLeftRank <> LRightRank then
+      begin
+        Exit(LLeftRank > LRightRank);
+      end;
+    end;
+    Result := (ALeft.Depth < ARight.Depth) or
+      ((ALeft.Depth = ARight.Depth) and (ALeft.Weight > ARight.Weight));
+  end;
 
   procedure LogEvent(const AEvent: TReadEvent; const AAction: TReadAction);
   begin
@@ -176,8 +423,7 @@ var
     begin
       if (LQueue[I].Island = AEvent.Island) and (LQueue[I].Span = AEvent.Span) then
       begin
-        if (AEvent.Depth < LQueue[I].Depth) or
-          ((AEvent.Depth = LQueue[I].Depth) and (AEvent.Weight > LQueue[I].Weight)) then
+        if HigherPriority(AEvent, LQueue[I]) then
         begin
           LQueue[I] := AEvent;
         end;
@@ -287,6 +533,19 @@ var
       case LEvent.Status of
         rsReady:
         begin
+          if LUseClouds then
+          begin
+            if (ACause = rcPrompt) and
+              (LEvent.Offset + ACursor.Width = Length(APrompt)) then
+            begin
+              LEvent.Weight := 4.0 + 0.05 * ACursor.Width;
+            end
+            else if (ACause = rcOutput) and (ACursor.Frame = High(APartial)) and
+              (LEvent.Offset + ACursor.Width = Length(APartial[ACursor.Frame])) then
+            begin
+              LEvent.Weight := 3.5 + 0.05 * ACursor.Width;
+            end;
+          end;
           LogEvent(LEvent, raMatched);
           Enqueue(LEvent);
         end;
@@ -323,6 +582,189 @@ var
       LWork := NextMatch(LCursors[1], rcOutput, APartial) or LWork;
       LWork := NextMatch(LCursors[2], rcHistory, AHistory) or LWork;
     until not LWork;
+  end;
+
+  procedure EnqueueCloudHints;
+  var
+    LCloud: TMuseCloud;
+    LCondActive: Boolean;
+    LCondHyp: TCloudHypothesis;
+    LEvent: TReadEvent;
+    LHyp: TCloudHypothesis;
+    LIdx: Integer;
+    LLink: TCloudLink;
+    LMaxOrd: Integer;
+    LMember: TCloudMember;
+    LOffset: Integer;
+    LStreamLen: Integer;
+    LTargetCloud: TMuseCloud;
+    LTargetSpan: RawByteString;
+    LFoundTarget: Boolean;
+
+    function FindLoadedCloud(const AId: Cardinal; out ACloud: TMuseCloud): Boolean;
+    var
+      K: Integer;
+    begin
+      for K := 0 to High(LGraph.Clouds.Clouds) do
+      begin
+        if LGraph.Clouds.Clouds[K].Id = AId then
+        begin
+          ACloud := LGraph.Clouds.Clouds[K];
+          Exit(True);
+        end;
+      end;
+      ACloud := Default(TMuseCloud);
+      Result := False;
+    end;
+
+  begin
+    if (Length(LGraph.Clouds.Clouds) = 0) or
+      (Length(LGraph.Clouds.Hypotheses) = 0) then
+    begin
+      Exit;
+    end;
+    LStreamLen := Length(APrompt);
+    for LIdx := 0 to High(APartial) do
+    begin
+      Inc(LStreamLen, Length(APartial[LIdx]));
+    end;
+    for LHyp in LGraph.Clouds.Hypotheses do
+    begin
+      if not FindLoadedCloud(LHyp.CloudId, LCloud) then
+      begin
+        Continue;
+      end;
+      { Incomplete sequence cloud at cursor: hint the next member island. }
+      if not LHyp.Complete and (LHyp.Cause in [ccPrompt, ccOutput]) and
+        (LHyp.EndOffset = LStreamLen) and (LHyp.MatchedBytes > 0) then
+      begin
+        LOffset := 0;
+        for LMember in LCloud.Members do
+        begin
+          if (LMember.Ordinal >= 0) and (LMember.Span <> '') then
+          begin
+            if (LOffset <= LHyp.MatchedBytes) and
+              (LOffset + Length(LMember.Span) > LHyp.MatchedBytes) then
+            begin
+              LEvent := Default(TReadEvent);
+              LEvent.Cause := rcBridge;
+              LEvent.Depth := 0;
+              LEvent.Island := LMember.IslandId;
+              LEvent.Span := LMember.Span;
+              LEvent.Weight := 3.2 + LHyp.Score;
+              Enqueue(LEvent);
+              Break;
+            end;
+            Inc(LOffset, Length(LMember.Span));
+          end;
+        end;
+        Continue;
+      end;
+      if not LHyp.Complete then
+      begin
+        Continue;
+      end;
+      { Complete cloud at cursor: prioritize its terminal trigger island. }
+      if (LHyp.Cause in [ccPrompt, ccOutput]) and
+        (LHyp.EndOffset = LStreamLen) then
+      begin
+        LMaxOrd := -1;
+        LTargetSpan := '';
+        LEvent := Default(TReadEvent);
+        for LMember in LCloud.Members do
+        begin
+          if (LMember.Span <> '') and (LMember.IslandId > 0) and
+            (LMember.Ordinal >= LMaxOrd) then
+          begin
+            LMaxOrd := LMember.Ordinal;
+            LEvent.Island := LMember.IslandId;
+            LTargetSpan := LMember.Span;
+          end;
+        end;
+        if (LEvent.Island > 0) and (LTargetSpan <> '') then
+        begin
+          LEvent.Cause := rcPrompt;
+          LEvent.Depth := 0;
+          LEvent.Span := LTargetSpan;
+          LEvent.Offset := Max(0, Length(APrompt) - Length(LTargetSpan));
+          LEvent.Weight := 4.2 + 0.05 * Length(LTargetSpan);
+          Enqueue(LEvent);
+        end;
+      end;
+      { Hint distinguishing target islands from active contextual cloud links. }
+      for LLink in LCloud.Links do
+      begin
+        if (LLink.Support <= 0) or CloudLinkMasked(LCloud.Id, LLink, ACloudMask) then
+        begin
+          Continue;
+        end;
+        LCondActive := False;
+        if LLink.ConditionCloud = 0 then
+        begin
+          LCondActive := ((LHyp.Cause in [ccPrompt, ccOutput]) and
+            (LHyp.EndOffset = LStreamLen)) or
+            ((LLink.Scope = clsPrompt) and
+            (LHyp.Cause in [ccPrompt, ccOutput])) or
+            ((LLink.Scope = clsHistory) and (LHyp.Cause = ccHistory));
+        end
+        else if (LHyp.Cause in [ccPrompt, ccOutput]) and
+          (LHyp.EndOffset = LStreamLen) then
+        begin
+          for LCondHyp in LGraph.Clouds.Hypotheses do
+          begin
+            if (LCondHyp.CloudId <> LLink.ConditionCloud) or
+              not LCondHyp.Complete then
+            begin
+              Continue;
+            end;
+            if ((LLink.Scope = clsPrompt) and
+              (LCondHyp.Cause in [ccPrompt, ccOutput]) and
+              (LCondHyp.EndOffset <= LHyp.EndOffset - LHyp.MatchedBytes)) or
+              ((LLink.Scope = clsHistory) and (LCondHyp.Cause = ccHistory)) then
+            begin
+              LCondActive := True;
+              Break;
+            end;
+          end;
+        end;
+        if not LCondActive then
+        begin
+          Continue;
+        end;
+        LTargetSpan := LLink.TargetSpan;
+        LEvent := Default(TReadEvent);
+        LEvent.Cause := rcBridge;
+        LEvent.Depth := 0;
+        LEvent.Island := LLink.TargetIsland;
+        if (LTargetSpan = '') and (LLink.TargetCloud > 0) then
+        begin
+          LFoundTarget := FindLoadedCloud(LLink.TargetCloud, LTargetCloud);
+          if LFoundTarget and (Length(LTargetCloud.Members) > 0) then
+          begin
+            LTargetSpan := LTargetCloud.Members[0].Span;
+            if LEvent.Island = 0 then
+            begin
+              LEvent.Island := LTargetCloud.Members[0].IslandId;
+            end;
+          end;
+        end;
+        if LTargetSpan = '' then
+        begin
+          Continue;
+        end;
+        LEvent.Span := LTargetSpan;
+        if LEvent.Island = 0 then
+        begin
+          Probe(LEvent);
+          if LEvent.Status <> rsReady then
+          begin
+            Continue;
+          end;
+        end;
+        LEvent.Weight := 3.0 + (LLink.Weight / 1000000.0);
+        Enqueue(LEvent);
+      end;
+    end;
   end;
 
   procedure SortLinkIndex(var AIndex: TLinkIndex;
@@ -538,6 +980,17 @@ var
         LogEvent(LNext, raInactive);
         Continue;
       end;
+      if LUseClouds and (AEvent.Depth = 0) and (AEvent.Weight >= 3.5) then
+      begin
+        if LLink.Given <> '' then
+        begin
+          LNext.Weight := 2.5 + Strength(LLink);
+        end
+        else
+        begin
+          LNext.Weight := 2.0 + Strength(LLink);
+        end;
+      end;
       if LGraph.Links >= ALimits.Links then
       begin
         LogEvent(LNext, raPruned);
@@ -557,7 +1010,9 @@ var
   I: Integer;
 begin
   if (AReader = nil) or (ALimits.Probes < 0) or (ALimits.Islands < 0) or
-    (ALimits.Links < 0) or (ALimits.Depth < 0) then
+    (ALimits.Links < 0) or (ALimits.Depth < 0) or
+    (ACloudLimits.Probes < 0) or (ACloudLimits.Clouds < 0) or
+    (ACloudLimits.Transitions < 0) or (ACloudLimits.MaxActiveStates < 0) then
   begin
     raise EArgumentException.Create('Invalid exploration request');
   end;
@@ -573,6 +1028,21 @@ begin
   LGraph.ModelId := AReader.ModelId;
   LGraph.Revision := AReader.Revision;
   LGraph.ReadStatus := rsReady;
+  LUseClouds := ACloudLimits.Enabled and AReader.HasClouds;
+  if LUseClouds then
+  begin
+    LGraph.Clouds := MatchClouds(AReader, APrompt, AHistory, APartial,
+      ACloudLimits, ACloudMask, ACache.CloudCache);
+    if LGraph.Clouds.Unavailable then
+    begin
+      LGraph.Unavailable := True;
+      if (LGraph.ReadStatus = rsReady) or
+        (LGraph.Clouds.ReadStatus in [rsDamaged, rsIncompatible]) then
+      begin
+        LGraph.ReadStatus := LGraph.Clouds.ReadStatus;
+      end;
+    end;
+  end;
   LMaxWidth := Max(1, AReader.MaxSpan);
   LScanCap := Max(Int64(65536), Int64(ALimits.Links) * 32);
   LEventCount := 0;
@@ -583,14 +1053,16 @@ begin
   LFailed := nil;
   LIndexes := nil;
   MatchFrames;
+  if LUseClouds then
+  begin
+    EnqueueCloudHints;
+  end;
   while Length(LQueue) > 0 do
   begin
     LBest := 0;
     for I := 1 to High(LQueue) do
     begin
-      if (LQueue[I].Depth < LQueue[LBest].Depth) or
-        ((LQueue[I].Depth = LQueue[LBest].Depth) and
-        (LQueue[I].Weight > LQueue[LBest].Weight)) then
+      if HigherPriority(LQueue[I], LQueue[LBest]) then
       begin
         LBest := I;
       end;

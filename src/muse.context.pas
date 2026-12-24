@@ -18,10 +18,13 @@ uses
   muse.generation;
 
 const
-  ContextSnapshotVersion = 3;
+  ContextSnapshotVersion = 4;
+  MinimumContextSnapshotVersion = 3;
   MaximumContextFrames = 4096;
   MaximumContextBytes = 16 * 1024 * 1024;
   MaximumContextNodes = 65536;
+  MaximumContextCloudDependencies = 64;
+  MaximumContextActiveClouds = 256;
 
 type
   TContextAuthor = (caCaller, caMuse);
@@ -341,6 +344,18 @@ begin
   end;
 end;
 
+function CopyCloudIds(const ASource: TCloudIds): TCloudIds;
+var
+  LIndex: Integer;
+begin
+  Result := nil;
+  SetLength(Result, Length(ASource));
+  for LIndex := 0 to High(ASource) do
+  begin
+    Result[LIndex] := ASource[LIndex];
+  end;
+end;
+
 function CopyReplyGraph(const ASource: TReplyGraph): TReplyGraph;
 var
   LIndex: Integer;
@@ -352,7 +367,10 @@ begin
   begin
     Result.Nodes[LIndex] := ASource.Nodes[LIndex];
     Result.Nodes[LIndex].Domain := CopySpans(ASource.Nodes[LIndex].Domain);
+    Result.Nodes[LIndex].CloudDependencies :=
+      CopyCloudIds(ASource.Nodes[LIndex].CloudDependencies);
   end;
+  Result.ActiveClouds := CopyCloudIds(ASource.ActiveClouds);
 end;
 
 function CopyContextSnapshot(const ASource: TContextSnapshot): TContextSnapshot;
@@ -462,9 +480,43 @@ begin
   end;
 end;
 
+function SnapshotReferenceVersion(const ASnapshot: TContextSnapshot;
+  const AVersion: Integer): String; forward;
 function SnapshotReference(const ASnapshot: TContextSnapshot): String; forward;
 procedure ValidateSnapshot(const ASnapshot: TContextSnapshot); forward;
 procedure ValidateOptions(const AOptions: TGenerationOptions); forward;
+
+function HasCloudState(const ASnapshot: TContextSnapshot): Boolean;
+var
+  LIndex: Integer;
+begin
+  if (Length(ASnapshot.Graph.ActiveClouds) > 0) or
+    (ASnapshot.Graph.CloudReads <> 0) or
+    ASnapshot.Graph.CloudLimited or
+    ASnapshot.Options.CloudLookup.Enabled or
+    (ASnapshot.Options.CloudLookup.Probes <> 0) or
+    (ASnapshot.Options.CloudLookup.Clouds <> 0) or
+    (ASnapshot.Options.CloudLookup.Transitions <> 0) or
+    (ASnapshot.Options.CloudLookup.MaxActiveStates <> 0) or
+    ASnapshot.Options.CloudLookup.UseSpatialBias or
+    ASnapshot.Options.CloudLookup.UseInCollapse or
+    (ASnapshot.Options.CloudMask.FromCloudId <> 0) or
+    (ASnapshot.Options.CloudMask.ConditionCloudId <> 0) or
+    (ASnapshot.Options.CloudMask.ToCloudId <> 0) then
+  begin
+    Exit(True);
+  end;
+  for LIndex := 0 to High(ASnapshot.Graph.Nodes) do
+  begin
+    if (ASnapshot.Graph.Nodes[LIndex].CloudId <> 0) or
+      (ASnapshot.Graph.Nodes[LIndex].PriorCloudId <> 0) or
+      (Length(ASnapshot.Graph.Nodes[LIndex].CloudDependencies) > 0) then
+    begin
+      Exit(True);
+    end;
+  end;
+  Result := False;
+end;
 
 function ValidReference(const AReference: String;
   const AAllowEmpty: Boolean): Boolean;
@@ -493,8 +545,18 @@ end;
 function ReferenceMatches(const ASnapshot: TContextSnapshot): Boolean;
 begin
   try
-    Result := ValidReference(ASnapshot.Reference, False) and
-      (ASnapshot.Reference = SnapshotReference(ASnapshot));
+    if not ValidReference(ASnapshot.Reference, False) then
+    begin
+      Exit(False);
+    end;
+    if ASnapshot.Reference = SnapshotReferenceVersion(ASnapshot,
+      ContextSnapshotVersion) then
+    begin
+      Exit(True);
+    end;
+    Result := not HasCloudState(ASnapshot) and
+      (ASnapshot.Reference = SnapshotReferenceVersion(ASnapshot,
+      MinimumContextSnapshotVersion));
   except
     on Exception do
     begin
@@ -823,6 +885,9 @@ begin
     (LGraph.Output <> APrior.Frames[High(APrior.Frames)].Bytes) then
   begin
     LGraph.Nodes := nil;
+    LGraph.ActiveClouds := nil;
+    LGraph.CloudReads := 0;
+    LGraph.CloudLimited := False;
     LGraph.Output := APrior.Frames[High(APrior.Frames)].Bytes;
     LGraph.Reason := grNoEvidence;
     LGraph.HasCandidate := True;
@@ -999,6 +1064,7 @@ end;
 procedure ValidateGraph(const AGraph: TReplyGraph;
   const AAllowNeutral: Boolean = False);
 var
+  LDepIndex: Integer;
   LIndex: Integer;
   LOpen: Integer;
   LPosition: Integer;
@@ -1009,9 +1075,20 @@ begin
   if IsNan(AGraph.Uncertainty) or IsInfinite(AGraph.Uncertainty) or
     (AGraph.Uncertainty < 0) or (AGraph.Uncertainty > 1) or not AGraph.HasCandidate or
     (AGraph.Rounds < 0) or (AGraph.Reopened < 0) or (AGraph.Reads < 0) or
-    (AGraph.Unresolved < 0) then
+    (AGraph.Unresolved < 0) or (AGraph.CloudReads < 0) then
   begin
     raise EReadError.Create('Context graph summary is invalid');
+  end;
+  if Length(AGraph.ActiveClouds) > MaximumContextActiveClouds then
+  begin
+    raise EReadError.Create('Context active cloud count is invalid');
+  end;
+  for LIndex := 0 to High(AGraph.ActiveClouds) do
+  begin
+    if AGraph.ActiveClouds[LIndex] = 0 then
+    begin
+      raise EReadError.Create('Context active cloud identifier is invalid');
+    end;
   end;
   LOpen := 0;
   LPosition := 0;
@@ -1034,6 +1111,17 @@ begin
       raise EReadError.Create('Context graph node is invalid');
     end;
     LNode := AGraph.Nodes[LIndex];
+    if Length(LNode.CloudDependencies) > MaximumContextCloudDependencies then
+    begin
+      raise EReadError.Create('Context cloud dependency count is invalid');
+    end;
+    for LDepIndex := 0 to High(LNode.CloudDependencies) do
+    begin
+      if LNode.CloudDependencies[LDepIndex] = 0 then
+      begin
+        raise EReadError.Create('Context cloud dependency identifier is invalid');
+      end;
+    end;
     if LNode.Open then
     begin
       if LNode.Value <> '' then
@@ -1092,7 +1180,8 @@ begin
   end;
   if ASnapshot.NeutralRebind and
     ((ASnapshot.ParentReference = '') or
-    (Length(ASnapshot.Graph.Nodes) <> 0)) then
+    (Length(ASnapshot.Graph.Nodes) <> 0) or
+    (Length(ASnapshot.Graph.ActiveClouds) <> 0)) then
   begin
     raise EReadError.Create('Neutral context rebind is invalid');
   end;
@@ -1135,13 +1224,99 @@ begin
   if (AOptions.MaxRounds < 1) or (AOptions.MaxBytes < 0) or
     (AOptions.MaxBacktracks < 0) or (AOptions.Lookup.Probes < 0) or
     (AOptions.Lookup.Islands < 0) or (AOptions.Lookup.Links < 0) or
-    (AOptions.Lookup.Depth < 0) then
+    (AOptions.Lookup.Depth < 0) or (AOptions.CloudLookup.Probes < 0) or
+    (AOptions.CloudLookup.Clouds < 0) or
+    (AOptions.CloudLookup.Transitions < 0) or
+    (AOptions.CloudLookup.MaxActiveStates < 0) then
   begin
     raise EReadError.Create('Context generation options are invalid');
   end;
 end;
 
-function EncodeContextSnapshot(const ASnapshot: TContextSnapshot): TBytes;
+procedure PutCloudState(var AWriter: TContextWriter;
+  const ASnapshot: TContextSnapshot);
+var
+  LCloudId: Cardinal;
+  LIndex: Integer;
+begin
+  for LIndex := 0 to High(ASnapshot.Graph.Nodes) do
+  begin
+    AWriter.PutCardinal(ASnapshot.Graph.Nodes[LIndex].CloudId);
+    AWriter.PutCardinal(ASnapshot.Graph.Nodes[LIndex].PriorCloudId);
+    AWriter.PutInteger(Length(ASnapshot.Graph.Nodes[LIndex].CloudDependencies));
+    for LCloudId in ASnapshot.Graph.Nodes[LIndex].CloudDependencies do
+    begin
+      AWriter.PutCardinal(LCloudId);
+    end;
+  end;
+  AWriter.PutInteger(Length(ASnapshot.Graph.ActiveClouds));
+  for LCloudId in ASnapshot.Graph.ActiveClouds do
+  begin
+    AWriter.PutCardinal(LCloudId);
+  end;
+  AWriter.PutInteger(ASnapshot.Graph.CloudReads);
+  AWriter.PutByte(Ord(ASnapshot.Graph.CloudLimited));
+  AWriter.PutByte(Ord(ASnapshot.Options.CloudLookup.Enabled));
+  AWriter.PutInteger(ASnapshot.Options.CloudLookup.Probes);
+  AWriter.PutInteger(ASnapshot.Options.CloudLookup.Clouds);
+  AWriter.PutInteger(ASnapshot.Options.CloudLookup.Transitions);
+  AWriter.PutInteger(ASnapshot.Options.CloudLookup.MaxActiveStates);
+  AWriter.PutByte(Ord(ASnapshot.Options.CloudLookup.UseSpatialBias));
+  AWriter.PutByte(Ord(ASnapshot.Options.CloudLookup.UseInCollapse));
+  AWriter.PutCardinal(ASnapshot.Options.CloudMask.FromCloudId);
+  AWriter.PutCardinal(ASnapshot.Options.CloudMask.ConditionCloudId);
+  AWriter.PutCardinal(ASnapshot.Options.CloudMask.ToCloudId);
+end;
+
+procedure GetCloudState(var AReader: TContextReader;
+  var ASnapshot: TContextSnapshot);
+var
+  LCount: Integer;
+  LDepIndex: Integer;
+  LIndex: Integer;
+begin
+  for LIndex := 0 to High(ASnapshot.Graph.Nodes) do
+  begin
+    ASnapshot.Graph.Nodes[LIndex].CloudId := AReader.GetCardinal;
+    ASnapshot.Graph.Nodes[LIndex].PriorCloudId := AReader.GetCardinal;
+    LCount := AReader.GetInteger;
+    if (LCount < 0) or (LCount > MaximumContextCloudDependencies) then
+    begin
+      raise EReadError.Create('Context cloud dependency count is invalid');
+    end;
+    SetLength(ASnapshot.Graph.Nodes[LIndex].CloudDependencies, LCount);
+    for LDepIndex := 0 to LCount - 1 do
+    begin
+      ASnapshot.Graph.Nodes[LIndex].CloudDependencies[LDepIndex] :=
+        AReader.GetCardinal;
+    end;
+  end;
+  LCount := AReader.GetInteger;
+  if (LCount < 0) or (LCount > MaximumContextActiveClouds) then
+  begin
+    raise EReadError.Create('Context active cloud count is invalid');
+  end;
+  SetLength(ASnapshot.Graph.ActiveClouds, LCount);
+  for LIndex := 0 to LCount - 1 do
+  begin
+    ASnapshot.Graph.ActiveClouds[LIndex] := AReader.GetCardinal;
+  end;
+  ASnapshot.Graph.CloudReads := AReader.GetInteger;
+  ASnapshot.Graph.CloudLimited := AReader.GetBoolean;
+  ASnapshot.Options.CloudLookup.Enabled := AReader.GetBoolean;
+  ASnapshot.Options.CloudLookup.Probes := AReader.GetInteger;
+  ASnapshot.Options.CloudLookup.Clouds := AReader.GetInteger;
+  ASnapshot.Options.CloudLookup.Transitions := AReader.GetInteger;
+  ASnapshot.Options.CloudLookup.MaxActiveStates := AReader.GetInteger;
+  ASnapshot.Options.CloudLookup.UseSpatialBias := AReader.GetBoolean;
+  ASnapshot.Options.CloudLookup.UseInCollapse := AReader.GetBoolean;
+  ASnapshot.Options.CloudMask.FromCloudId := AReader.GetCardinal;
+  ASnapshot.Options.CloudMask.ConditionCloudId := AReader.GetCardinal;
+  ASnapshot.Options.CloudMask.ToCloudId := AReader.GetCardinal;
+end;
+
+function EncodeContextSnapshotVersion(const ASnapshot: TContextSnapshot;
+  const AVersion: Integer): TBytes;
 var
   LFrame: TContextFrame;
   LIndex: Integer;
@@ -1152,7 +1327,7 @@ begin
   begin
     LWriter.PutByte(CContextMagic[LIndex]);
   end;
-  LWriter.PutInteger(ContextSnapshotVersion);
+  LWriter.PutInteger(AVersion);
   LWriter.PutString(ASnapshot.Reference);
   LWriter.PutString(ASnapshot.ParentReference);
   LWriter.PutString(ASnapshot.ModelId);
@@ -1172,7 +1347,16 @@ begin
   PutGraph(LWriter, ASnapshot.Graph);
   PutOptions(LWriter, ASnapshot.Options);
   LWriter.PutByte(Ord(ASnapshot.NeutralRebind));
+  if AVersion >= 4 then
+  begin
+    PutCloudState(LWriter, ASnapshot);
+  end;
   Result := LWriter.Finish;
+end;
+
+function EncodeContextSnapshot(const ASnapshot: TContextSnapshot): TBytes;
+begin
+  Result := EncodeContextSnapshotVersion(ASnapshot, ContextSnapshotVersion);
 end;
 
 function DecodeContextSnapshot(const ABytes: TBytes;
@@ -1183,6 +1367,7 @@ var
   LIndex: Integer;
   LReason: Integer;
   LReader: TContextReader;
+  LVersion: Integer;
   LExpectedReference: String;
 begin
   Result := False;
@@ -1203,7 +1388,9 @@ begin
         raise EReadError.Create('Context snapshot magic is invalid');
       end;
     end;
-    if LReader.GetInteger <> ContextSnapshotVersion then
+    LVersion := LReader.GetInteger;
+    if (LVersion < MinimumContextSnapshotVersion) or
+      (LVersion > ContextSnapshotVersion) then
     begin
       raise EReadError.Create('Context snapshot version is unsupported');
     end;
@@ -1247,12 +1434,16 @@ begin
     ASnapshot.Graph := GetGraph(LReader);
     ASnapshot.Options := GetOptions(LReader);
     ASnapshot.NeutralRebind := LReader.GetBoolean;
+    if LVersion >= 4 then
+    begin
+      GetCloudState(LReader, ASnapshot);
+    end;
     ValidateSnapshot(ASnapshot);
     if LReader.Position <> Length(ABytes) then
     begin
       raise EReadError.Create('Context snapshot has trailing bytes');
     end;
-    LExpectedReference := SnapshotReference(ASnapshot);
+    LExpectedReference := SnapshotReferenceVersion(ASnapshot, LVersion);
     if ASnapshot.Reference <> LExpectedReference then
     begin
       raise EReadError.Create('Context snapshot reference digest is invalid');
@@ -1267,7 +1458,8 @@ begin
   end;
 end;
 
-function SnapshotReference(const ASnapshot: TContextSnapshot): String;
+function SnapshotReferenceVersion(const ASnapshot: TContextSnapshot;
+  const AVersion: Integer): String;
 var
   LBytes: TBytes;
   LCanonical: TContextSnapshot;
@@ -1275,9 +1467,14 @@ var
 begin
   LCanonical := CopyContextSnapshot(ASnapshot);
   LCanonical.Reference := '';
-  LBytes := EncodeContextSnapshot(LCanonical);
+  LBytes := EncodeContextSnapshotVersion(LCanonical, AVersion);
   TSHA256.DigestHexa(LBytes, LDigest);
   Result := 'ctx-' + LowerCase(LDigest);
+end;
+
+function SnapshotReference(const ASnapshot: TContextSnapshot): String;
+begin
+  Result := SnapshotReferenceVersion(ASnapshot, ContextSnapshotVersion);
 end;
 
 function SameBytes(const ALeft, ARight: TBytes): Boolean;
@@ -1299,13 +1496,30 @@ var
   LCandidateBytes: TBytes;
   LExistingBytes: TBytes;
   LIndex: Integer;
+  LV3Reference: String;
 begin
   LCandidate := CopyContextSnapshot(ASnapshot);
   ValidateSnapshot(LCandidate);
   Result := SnapshotReference(LCandidate);
   if (LCandidate.Reference <> '') and (LCandidate.Reference <> Result) then
   begin
-    raise EArgumentException.Create('Context reference digest is invalid');
+    if not HasCloudState(LCandidate) then
+    begin
+      LV3Reference := SnapshotReferenceVersion(LCandidate,
+        MinimumContextSnapshotVersion);
+      if LCandidate.Reference = LV3Reference then
+      begin
+        Result := LV3Reference;
+      end
+      else
+      begin
+        raise EArgumentException.Create('Context reference digest is invalid');
+      end;
+    end
+    else
+    begin
+      raise EArgumentException.Create('Context reference digest is invalid');
+    end;
   end;
   LCandidate.Reference := Result;
   LCandidateBytes := EncodeContextSnapshot(LCandidate);

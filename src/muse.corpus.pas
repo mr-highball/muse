@@ -45,6 +45,8 @@ const
   CReplayMemory = 131072;
   CRunPage = 64;
   CChannels = 65536;
+  CSkipBuckets = 8192;
+  CSkipMask = CSkipBuckets - 1;
 
 type
   TCounts = array of Int64;
@@ -111,6 +113,11 @@ type
     Offset: Int64;
   end;
   TSamples = array of TSample;
+  TSkipEntry = record
+    Key: Cardinal;
+    Mass: Int64;
+  end;
+  TSkipTable = array of TSkipEntry;
 
   TWorker = class(TThread)
   private
@@ -118,12 +125,14 @@ type
     FParts: TParts;
     FStride: Integer;
     FWidth: Integer;
+    FDistance: Integer;
     FTrace: Integer;
     FDict: PDictionary;
     FWords: TWordList;
     FBytesSeen: TCounts;
     FPairs: TCounts;
     FEnds: TCounts;
+    FSkips: TSkipTable;
     FCount: TCounts;
     FStops: TCounts;
     FHistory: TCounts;
@@ -263,12 +272,44 @@ begin
   SortWords(AList, I, ALast);
 end;
 
+procedure AddSkip(var ATable: TSkipTable; const AGiven, ACue, AValue: Byte;
+  const ADelta: Int64);
+var
+  LStored: Cardinal;
+  LBucket: Integer;
+  LProbe: Integer;
+begin
+  if Length(ATable) = 0 then
+  begin
+    SetLength(ATable, CSkipBuckets);
+  end;
+  LStored := ((Cardinal(AGiven) shl 16) or (Cardinal(ACue) shl 8) or
+    Cardinal(AValue)) + 1;
+  LBucket := Integer(((QWord(LStored) * 2654435761) shr 19) and CSkipMask);
+  for LProbe := 0 to 31 do
+  begin
+    if ATable[LBucket].Key = 0 then
+    begin
+      ATable[LBucket].Key := LStored;
+      ATable[LBucket].Mass := ADelta;
+      Exit;
+    end;
+    if ATable[LBucket].Key = LStored then
+    begin
+      Inc(ATable[LBucket].Mass, ADelta);
+      Exit;
+    end;
+    LBucket := (LBucket + 1) and CSkipMask;
+  end;
+end;
+
 procedure TWorker.Discover;
 var
   LPart: TPart;
   I: Integer;
   LAt: Integer;
   LEnd: Integer;
+  LRight: Integer;
   LCount: Integer;
   LId: Integer;
   LStep: Integer;
@@ -278,11 +319,13 @@ begin
   SetLength(FBytesSeen, 256);
   SetLength(FPairs, CChannels);
   SetLength(FEnds, 256);
+  FSkips := nil;
   LCount := 0;
   LItem := Default(TWordKey);
   for LPart in FParts do
   begin
     LEnd := LPart.Start + LPart.Count;
+    LRight := LEnd + LPart.Right;
     for I := LPart.Start to LEnd - 1 do
     begin
       Inc(FBytesSeen[FBytes[I]]);
@@ -304,7 +347,7 @@ begin
       LStep := Min(FStride, LEnd - LAt);
       LPick := LAt + Integer((((QWord(LPart.Offset + LAt - LPart.Start) and $FFFFFFFF) *
         2654435761) shr 16) mod QWord(LStep));
-      LItem.Width := Min(FWidth, LEnd + LPart.Right - LPick);
+      LItem.Width := Min(FWidth, LRight - LPick);
       if LItem.Width >= 3 then
       begin
         Move(FBytes[LPick], LItem.Bytes[0], LItem.Width);
@@ -314,6 +357,13 @@ begin
         end;
         FWords[LCount] := LItem;
         Inc(LCount);
+      end;
+      { Directly aggregate variable-middle skip patterns (Given _ Cue -> Value)
+        so distal cues survive even when the middle byte varies or MaxSpan < 4. }
+      if (FDistance > 0) and (LPick + FDistance + 1 < LRight) then
+      begin
+        AddSkip(FSkips, FBytes[LPick], FBytes[LPick + FDistance],
+          FBytes[LPick + FDistance + 1], 1);
       end;
       Inc(LAt, LStep);
     end;
@@ -669,10 +719,31 @@ begin
 end;
 
 procedure BuildDictionary(var AData: TLearningResult; var ADict: TDictionary;
-  const AByteCounts, APairs, AEndCounts: TCounts; const AFile: TStream;
-  var ARuns: TRuns);
+  const AByteCounts, APairs, AEndCounts: TCounts; const ASkips: TSkipTable;
+  const AStride: Integer; const AFile: TStream; var ARuns: TRuns);
+type
+  TSkipCandidate = record
+    Key: Cardinal;
+    Mass: Int64;
+    NonRedundant: Boolean;
+  end;
+  TDeferredLink = record
+    IsPair: Boolean;
+    PairIndex: Integer;
+    SpanId: Integer;
+    ParentId: Integer;
+    NextByte: Integer;
+  end;
 var
   LHeap: TCandidates;
+  LMultiHeap: TCandidates;
+  LUnified: TCandidates;
+  LUnifiedCount: Integer;
+  LDeferred: array of TDeferredLink;
+  LDeferredCount: Integer;
+  LSkipList: array of TSkipCandidate;
+  LSkipCount: Integer;
+  LSkipSwap: TSkipCandidate;
   LItem: TCandidate;
   I: Integer;
   J: Integer;
@@ -680,11 +751,16 @@ var
   LId: Integer;
   LPair: Integer;
   LBudget: Integer;
+  LLocalBudget: Integer;
   LCount: Integer;
   LSlot: Integer;
   LParent: Integer;
   LByte: Integer;
   LHistory: Integer;
+  LKey: Cardinal;
+  LGivenByte: Integer;
+  LCueByte: Integer;
+  LValByte: Integer;
   LText: RawByteString;
 
   procedure Insert(const AParent, AValue: Integer; const AText: RawByteString);
@@ -721,6 +797,117 @@ var
     AData.LinkEvidence[Result].Cue := AData.Evidence[ACue].Span;
     AData.LinkEvidence[Result].Value := '';
     ADict.Condition[Result] := ACue;
+  end;
+
+  procedure DeferLink(const AIsPair: Boolean;
+    const APairIndex, ASpanId, AParentId, ANextByte: Integer);
+  begin
+    if LDeferredCount = Length(LDeferred) then
+    begin
+      SetLength(LDeferred, Max(32, LDeferredCount * 2));
+    end;
+    LDeferred[LDeferredCount].IsPair := AIsPair;
+    LDeferred[LDeferredCount].PairIndex := APairIndex;
+    LDeferred[LDeferredCount].SpanId := ASpanId;
+    LDeferred[LDeferredCount].ParentId := AParentId;
+    LDeferred[LDeferredCount].NextByte := ANextByte;
+    Inc(LDeferredCount);
+  end;
+
+  function SkipBetter(const ALeft, ARight: TSkipCandidate): Boolean;
+  begin
+    if ALeft.NonRedundant <> ARight.NonRedundant then
+    begin
+      Exit(ALeft.NonRedundant);
+    end;
+    if ALeft.Mass <> ARight.Mass then
+    begin
+      Exit(ALeft.Mass > ARight.Mass);
+    end;
+    Result := ALeft.Key < ARight.Key;
+  end;
+
+  procedure SortCandidates(const AFirst, ALast: Integer);
+  var
+    LLeft: Integer;
+    LRight: Integer;
+    LPivot: TCandidate;
+    LSwap: TCandidate;
+  begin
+    if AFirst >= ALast then
+    begin
+      Exit;
+    end;
+    LLeft := AFirst;
+    LRight := ALast;
+    LPivot := LUnified[(AFirst + ALast) div 2];
+    repeat
+      while Stronger(LUnified[LLeft], LPivot) do
+      begin
+        Inc(LLeft);
+      end;
+      while Stronger(LPivot, LUnified[LRight]) do
+      begin
+        Dec(LRight);
+      end;
+      if LLeft <= LRight then
+      begin
+        LSwap := LUnified[LLeft];
+        LUnified[LLeft] := LUnified[LRight];
+        LUnified[LRight] := LSwap;
+        Inc(LLeft);
+        Dec(LRight);
+      end;
+    until LLeft > LRight;
+    if AFirst < LRight then
+    begin
+      SortCandidates(AFirst, LRight);
+    end;
+    if LLeft < ALast then
+    begin
+      SortCandidates(LLeft, ALast);
+    end;
+  end;
+
+  procedure SortSkips(const AFirst, ALast: Integer);
+  var
+    LLeft: Integer;
+    LRight: Integer;
+    LPivot: TSkipCandidate;
+  begin
+    if AFirst >= ALast then
+    begin
+      Exit;
+    end;
+    LLeft := AFirst;
+    LRight := ALast;
+    LPivot := LSkipList[(AFirst + ALast) div 2];
+    repeat
+      while SkipBetter(LSkipList[LLeft], LPivot) do
+      begin
+        Inc(LLeft);
+      end;
+      while SkipBetter(LPivot, LSkipList[LRight]) do
+      begin
+        Dec(LRight);
+      end;
+      if LLeft <= LRight then
+      begin
+        LSkipSwap := LSkipList[LLeft];
+        LSkipList[LLeft] := LSkipList[LRight];
+        LSkipList[LRight] := LSkipSwap;
+        Inc(LLeft);
+        Dec(LRight);
+      end;
+    until LLeft > LRight;
+    if AFirst < LRight then
+    begin
+      SortSkips(AFirst, LRight);
+    end;
+    if LLeft < ALast then
+    begin
+      SortSkips(LLeft, ALast);
+    end;
   end;
 
 begin
@@ -769,6 +956,15 @@ begin
       ADict.Unigrams[LByte] := LId;
     end;
   end;
+  { Fold 3..MaxSpan runs BEFORE filling span slots with rare bigrams so
+    frequent multi-byte spans compete on equal mass footing with bigrams. }
+  LMultiHeap := nil;
+  if ADict.Width >= 3 then
+  begin
+    SetLength(LMultiHeap, Max(LMax, LBudget));
+    FoldRuns(AFile, ARuns, LMultiHeap);
+    OrderHeap(LMultiHeap);
+  end;
   LHeap := nil;
   SetLength(LHeap, Min(CChannels, Max(LBudget, LMax)));
   LItem := Default(TCandidate);
@@ -786,94 +982,247 @@ begin
     Offer(LHeap, LItem);
   end;
   OrderHeap(LHeap);
+  { Combine bigrams and stride-scaled 3..MaxSpan candidates into one unified
+    mass-ranked order (shorter prefixes first on tie). }
+  SetLength(LUnified, Length(LHeap) + Length(LMultiHeap));
+  LUnifiedCount := 0;
   for LItem in LHeap do
   begin
     if LItem.Mass = 0 then
+    begin
+      Break;
+    end;
+    LUnified[LUnifiedCount] := LItem;
+    Inc(LUnifiedCount);
+  end;
+  for LItem in LMultiHeap do
+  begin
+    if LItem.Mass = 0 then
+    begin
+      Break;
+    end;
+    LUnified[LUnifiedCount] := LItem;
+    LUnified[LUnifiedCount].Mass := LItem.Mass * Int64(Max(1, AStride));
+    Inc(LUnifiedCount);
+  end;
+  if LUnifiedCount > 1 then
+  begin
+    SortCandidates(0, LUnifiedCount - 1);
+  end;
+  { Prepare skip-gram candidates before choosing the distal reserve. }
+  LSkipList := nil;
+  LSkipCount := 0;
+  if (ADict.Distance > 0) and (Length(ASkips) > 0) then
+  begin
+    for I := 0 to High(ASkips) do
+    begin
+      if (ASkips[I].Key = 0) or (ASkips[I].Mass <= 0) then
+      begin
+        Continue;
+      end;
+      LKey := ASkips[I].Key - 1;
+      LGivenByte := Integer((LKey shr 16) and $FF);
+      LCueByte := Integer((LKey shr 8) and $FF);
+      LValByte := Integer(LKey and $FF);
+      if (ADict.Unigrams[LGivenByte] < 0) or (ADict.Unigrams[LCueByte] < 0) or
+        (ADict.Unigrams[LValByte] < 0) or
+        (APairs[LCueByte * 256 + LValByte] = 0) then
+      begin
+        Continue;
+      end;
+      if LSkipCount = Length(LSkipList) then
+      begin
+        SetLength(LSkipList, Max(64, LSkipCount * 2));
+      end;
+      LSkipList[LSkipCount].Key := LKey;
+      LSkipList[LSkipCount].Mass := ASkips[I].Mass;
+      LSkipList[LSkipCount].NonRedundant :=
+        not ((LGivenByte = LCueByte) and (LCueByte = LValByte) and
+        (APairs[LCueByte * 256 + LValByte] >= AByteCounts[LCueByte] - 1));
+      Inc(LSkipCount);
+    end;
+    if LSkipCount > 1 then
+    begin
+      SortSkips(0, LSkipCount - 1);
+    end;
+  end;
+  LLocalBudget := LBudget;
+  if (ADict.Distance > 0) and (LSkipCount > 0) then
+  begin
+    Dec(LLocalBudget, LBudget div 8);
+  end;
+  LDeferred := nil;
+  LDeferredCount := 0;
+  { Pass A (Spans): admit 2..MaxSpan spans strictly in unified mass order so
+    high-frequency multi-byte spans are never evicted by count-1 bigrams. }
+  for I := 0 to LUnifiedCount - 1 do
+  begin
+    LItem := LUnified[I];
+    if ADict.SpanCount >= LMax then
+    begin
+      Break;
+    end;
+    if LItem.Key.Width = 2 then
+    begin
+      LParent := ADict.Unigrams[LItem.Key.Bytes[0]];
+      LByte := LItem.Key.Bytes[1];
+      LPair := Integer(LItem.Key.Bytes[0]) * 256 + LByte;
+      if (ADict.Width >= 2) and (ADict.Pairs[LPair] = 0) then
+      begin
+        SetString(LText, PAnsiChar(@LItem.Key.Bytes[0]), 2);
+        Insert(LParent, LByte, LText);
+        ADict.Pairs[LPair] := LId + 1;
+      end;
+    end
+    else
+    begin
+      LParent := ADict.Unigrams[LItem.Key.Bytes[0]];
+      for J := 1 to LItem.Key.Width - 2 do
+      begin
+        if LParent < 0 then
+        begin
+          Break;
+        end;
+        LParent := ADict.Child(LParent, LItem.Key.Bytes[J]);
+      end;
+      LByte := LItem.Key.Bytes[LItem.Key.Width - 1];
+      if (LParent < 0) or (ADict.Unigrams[LByte] < 0) or
+        (ADict.Child(LParent, LByte) >= 0) then
+      begin
+        Continue;
+      end;
+      SetString(LText, PAnsiChar(@LItem.Key.Bytes[0]), LItem.Key.Width);
+      Insert(LParent, LByte, LText);
+    end;
+  end;
+  { Pass B (Links): preserve recurring (Mass >= 2) 1-byte transitions first so
+    rare multi-byte expansions do not drop base continuation coverage, then
+    admit multi-byte edges and singleton bigrams in unified mass order. }
+  for LItem in LHeap do
+  begin
+    if LItem.Mass < 2 then
     begin
       Break;
     end;
     LParent := ADict.Unigrams[LItem.Key.Bytes[0]];
     LByte := LItem.Key.Bytes[1];
     LPair := Integer(LItem.Key.Bytes[0]) * 256 + LByte;
-    if ADict.LinkCount < LBudget then
+    if ADict.Forward[LPair] = 0 then
     begin
-      ADict.Forward[LPair] := 1 + NewLink(LParent, ADict.Unigrams[LByte], -1);
-    end;
-    if (ADict.Width >= 2) and (ADict.SpanCount < LMax) then
-    begin
-      SetString(LText, PAnsiChar(@LItem.Key.Bytes[0]), 2);
-      Insert(LParent, LByte, LText);
-      ADict.Pairs[LPair] := LId + 1;
+      if ADict.LinkCount < LLocalBudget then
+      begin
+        ADict.Forward[LPair] := 1 + NewLink(LParent, ADict.Unigrams[LByte], -1);
+      end
+      else
+      begin
+        DeferLink(True, LPair, -1, LParent, LByte);
+      end;
     end;
   end;
-  LHeap := nil;
-  SetLength(LHeap, LMax - ADict.SpanCount);
-  FoldRuns(AFile, ARuns, LHeap);
-  OrderHeap(LHeap);
-  if ADict.Distance > 0 then
+  for I := 0 to LUnifiedCount - 1 do
   begin
-    Dec(LBudget, (LBudget - ADict.LinkCount) div 8);
+    LItem := LUnified[I];
+    if LItem.Key.Width = 2 then
+    begin
+      LParent := ADict.Unigrams[LItem.Key.Bytes[0]];
+      LByte := LItem.Key.Bytes[1];
+      LPair := Integer(LItem.Key.Bytes[0]) * 256 + LByte;
+      if ADict.Forward[LPair] = 0 then
+      begin
+        if ADict.LinkCount < LLocalBudget then
+        begin
+          ADict.Forward[LPair] := 1 + NewLink(LParent, ADict.Unigrams[LByte], -1);
+        end
+        else
+        begin
+          DeferLink(True, LPair, -1, LParent, LByte);
+        end;
+      end;
+    end
+    else
+    begin
+      LParent := ADict.Unigrams[LItem.Key.Bytes[0]];
+      for J := 1 to LItem.Key.Width - 2 do
+      begin
+        if LParent < 0 then
+        begin
+          Break;
+        end;
+        LParent := ADict.Child(LParent, LItem.Key.Bytes[J]);
+      end;
+      LByte := LItem.Key.Bytes[LItem.Key.Width - 1];
+      if (LParent < 0) or (ADict.Unigrams[LByte] < 0) then
+      begin
+        Continue;
+      end;
+      LId := ADict.Child(LParent, LByte);
+      if (LId < 0) or (ADict.Edges[LId] <> 0) then
+      begin
+        Continue;
+      end;
+      if ADict.LinkCount < LLocalBudget then
+      begin
+        ADict.Edges[LId] := 1 + NewLink(LParent, ADict.Unigrams[LByte], -1);
+      end
+      else
+      begin
+        DeferLink(False, -1, LId, LParent, LByte);
+      end;
+    end;
   end;
-  for LItem in LHeap do
+  { Reclaim any unused distal slots for deferred local links before admitting
+    distal links if there are fewer distal candidates than reserved slots. }
+  LCount := Min(LSkipCount, LBudget - LLocalBudget);
+  for I := 0 to LDeferredCount - 1 do
   begin
-    if LItem.Mass = 0 then
+    if ADict.LinkCount >= LBudget - LCount then
     begin
       Break;
     end;
-    LParent := ADict.Unigrams[LItem.Key.Bytes[0]];
-    for J := 1 to LItem.Key.Width - 2 do
+    if LDeferred[I].IsPair then
     begin
-      if LParent < 0 then
+      if ADict.Forward[LDeferred[I].PairIndex] = 0 then
       begin
-        Break;
+        ADict.Forward[LDeferred[I].PairIndex] := 1 + NewLink(
+          LDeferred[I].ParentId, ADict.Unigrams[LDeferred[I].NextByte], -1);
       end;
-      LParent := ADict.Child(LParent, LItem.Key.Bytes[J]);
-    end;
-    LByte := LItem.Key.Bytes[LItem.Key.Width - 1];
-    if (LParent < 0) or (ADict.Unigrams[LByte] < 0) then
+    end
+    else if ADict.Edges[LDeferred[I].SpanId] = 0 then
     begin
-      Continue;
-    end;
-    SetString(LText, PAnsiChar(@LItem.Key.Bytes[0]), LItem.Key.Width);
-    Insert(LParent, LByte, LText);
-    if ADict.LinkCount < LBudget then
-    begin
-      ADict.Edges[LId] := 1 + NewLink(LParent, ADict.Unigrams[LByte], -1);
+      ADict.Edges[LDeferred[I].SpanId] := 1 + NewLink(LDeferred[I].ParentId,
+        ADict.Unigrams[LDeferred[I].NextByte], -1);
     end;
   end;
   ADict.LocalCount := ADict.LinkCount;
-  { The conditional projection shares a cue and value with an ordinary
-    edge. Count each observed condition once at its learned lag. }
-  if ADict.Distance > 0 then
+  { Admit variable-middle distal skip-grams using aggregated skip mass. }
+  if (ADict.Distance > 0) and (LSkipCount > 0) then
   begin
-    for LItem in LHeap do
+    for I := 0 to LSkipCount - 1 do
     begin
-      if (ADict.LinkCount >= AData.Limits.MaxLinks) or (LItem.Mass = 0) then
+      if ADict.LinkCount >= LBudget then
       begin
         Break;
       end;
-      if LItem.Key.Width <> ADict.Distance + 2 then
+      LKey := LSkipList[I].Key;
+      LGivenByte := Integer((LKey shr 16) and $FF);
+      LCueByte := Integer((LKey shr 8) and $FF);
+      LValByte := Integer(LKey and $FF);
+      if ADict.Forward[LCueByte * 256 + LValByte] = 0 then
       begin
         Continue;
       end;
-      I := LItem.Key.Bytes[0];
-      J := LItem.Key.Bytes[ADict.Distance];
-      LByte := LItem.Key.Bytes[ADict.Distance + 1];
-      LHistory := I * 256 + J;
-      if (ADict.Unigrams[I] < 0) or (ADict.Forward[J * 256 + LByte] = 0) then
-      begin
-        Continue;
-      end;
+      LHistory := LGivenByte * 256 + LCueByte;
       if ADict.Distal[LHistory] = 0 then
       begin
         Inc(ADict.Conditions);
         ADict.Distal[LHistory] := ADict.Conditions;
       end;
       LSlot := ADict.Distal[LHistory] - 1;
-      if ADict.FindCondition(LSlot, LByte) < 0 then
+      if ADict.FindCondition(LSlot, LValByte) < 0 then
       begin
-        LId := NewLink(ADict.Unigrams[J], ADict.Unigrams[LByte], ADict.Unigrams[I]);
-        ADict.AddCondition(LSlot, LByte, LId);
+        LId := NewLink(ADict.Unigrams[LCueByte], ADict.Unigrams[LValByte],
+          ADict.Unigrams[LGivenByte]);
+        ADict.AddCondition(LSlot, LValByte, LId);
       end;
     end;
   end;
@@ -938,14 +1287,35 @@ var
     Inc(FCount[AId]);
   end;
 
-  procedure RecordEdge(const AId, APosition: Integer); inline;
+  procedure RecordEdge(const AId, APosition, ASpanId: Integer); inline;
+  var
+    LAtEof: Boolean;
   begin
     RecordHit(FDict^.SpanCount + AId, APosition);
-    if (APosition + 1 >= LRight) or
-      FDict^.Stop[Integer(FBytes[APosition]) * 256 + FBytes[APosition + 1]] then
+    LAtEof := (APosition + 1 >= LRight) and
+      (LPart.Last or (APosition + 1 < LEnd));
+    if LAtEof then
     begin
       Inc(FStops[AId]);
+      Exit;
     end;
+    if APosition + 1 >= LRight then
+    begin
+      Exit;
+    end;
+    if not FDict^.Stop[Integer(FBytes[APosition]) * 256 +
+      FBytes[APosition + 1]] then
+    begin
+      Exit;
+    end;
+    { Multi-byte cues do not inherit global byte-pair stops when the longer
+      cue itself has an admitted continuation byte at this position. }
+    if (ASpanId >= 0) and
+      (FDict^.Child(ASpanId, FBytes[APosition + 1]) >= 0) then
+    begin
+      Exit;
+    end;
+    Inc(FStops[AId]);
   end;
 
 begin
@@ -990,7 +1360,7 @@ begin
             LEdge := FDict^.FindCondition(LSlot, FBytes[I + 1]);
             if LEdge >= 0 then
             begin
-              RecordEdge(LEdge, I + 1);
+              RecordEdge(LEdge, I + 1, -1);
             end;
           end;
         end;
@@ -1008,7 +1378,7 @@ begin
       LEdge := FDict^.Forward[LPair] - 1;
       if LEdge >= 0 then
       begin
-        RecordEdge(LEdge, I + 1);
+        RecordEdge(LEdge, I + 1, -1);
       end;
       LId := FDict^.Pairs[LPair] - 1;
       if LId < 0 then
@@ -1027,7 +1397,7 @@ begin
         LEdge := FDict^.Edges[LId] - 1;
         if LEdge >= 0 then
         begin
-          RecordEdge(LEdge, J);
+          RecordEdge(LEdge, J, LId);
         end;
       end;
     end;
@@ -1058,6 +1428,7 @@ var
   LBytesSeen: TCounts;
   LPairs: TCounts;
   LEndCounts: TCounts;
+  LSkips: TSkipTable;
   LTrials: TCounts;
   LStride: Integer;
 
@@ -1075,6 +1446,7 @@ var
     LCount := CBlockSize;
     LAt := 0;
     AWorker.FWidth := AData.Limits.MaxSpan;
+    AWorker.FDistance := Min(2, AData.Limits.MaxDistance);
     AWorker.FTrace := AData.Limits.MaxProvenance;
     AWorker.FStride := LStride;
     SetLength(AWorker.FBytes, CBlockSize + DefaultMaximumSpan + 2);
@@ -1132,6 +1504,15 @@ var
     for I := 0 to 255 do
     begin
       Inc(LEndCounts[I], AWorker.FEnds[I]);
+    end;
+    for I := 0 to High(AWorker.FSkips) do
+    begin
+      if (AWorker.FSkips[I].Key <> 0) and (AWorker.FSkips[I].Mass > 0) then
+      begin
+        AddSkip(LSkips, Byte(((AWorker.FSkips[I].Key - 1) shr 16) and $FF),
+          Byte(((AWorker.FSkips[I].Key - 1) shr 8) and $FF),
+          Byte((AWorker.FSkips[I].Key - 1) and $FF), AWorker.FSkips[I].Mass);
+      end;
     end;
     if Length(AWorker.FWords) > 0 then
     begin
@@ -1272,12 +1653,13 @@ begin
   SetLength(LBytesSeen, 256);
   SetLength(LPairs, CChannels);
   SetLength(LEndCounts, 256);
+  LSkips := nil;
   LDisk := ScratchFile;
   try
     RunPass(False);
     AData.EvidenceBytes := LDisk.Size;
     BuildDictionary(AData, LDict, LBytesSeen, LPairs, LEndCounts,
-      LDisk, LRuns);
+      LSkips, LStride, LDisk, LRuns);
   finally
     LDisk.Free;
   end;

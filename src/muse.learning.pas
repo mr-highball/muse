@@ -16,7 +16,7 @@ uses
   muse.model;
 
 const
-  LearningVersion = 'muse.learn.v5.2';
+  LearningVersion = 'muse.learn.v6.0';
   DefaultMaximumSpan = 16;
   DefaultMaximumDistance = 16;
   DefaultMaximumEvidence = 65536;
@@ -773,15 +773,37 @@ const
   CMinimumAffinity = 700000;
 var
   LEdges: TAttractions;
+  LEdgeMulti: array of Boolean;
   LDistance: Integer;
   LPairs: TIndex;
   LMass: array of Int64;
   LContainment: array of Int64;
+  LMultiMass: array of Int64;
+  LMultiBridges: TIndices;
   LPair: Integer;
   LScore: Int64;
+  LLatticeScore: Int64;
   LSize: TIndices;
   LChoice: TIndices;
   LBest: array of Int64;
+  LGroupSig: array of QWord;
+  LInDeg: TIndices;
+  LOutDeg: TIndices;
+  LDistSrc: TIndices;
+  LDistSink: TIndices;
+  LFwdHead: TIndices;
+  LFwdNext: TIndices;
+  LFwdTo: TIndices;
+  LRevHead: TIndices;
+  LRevNext: TIndices;
+  LRevTo: TIndices;
+  LDirCount: Integer;
+  LQueue: TIndices;
+  LHead: Integer;
+  LTail: Integer;
+  LCurr: Integer;
+  LEdgeIdx: Integer;
+  LNextNode: Integer;
   LEdgeCount: Integer;
   LLimit: Integer;
   LIndex: Integer;
@@ -790,6 +812,13 @@ var
   LWidth: Integer;
   LSpan: RawByteString;
   LChanged: Boolean;
+  LRootToDense: TIndices;
+  LDenseToRoot: TIndices;
+  LDenseCount: Integer;
+  LGroupPoints: TPositions;
+  LGroupEdges: TAttractions;
+  LGroupEdgeCount: Integer;
+  LSig: QWord;
 
   procedure Attract(const ALeft, ARight: Integer; const ASupport: Int64;
     const AContainment: Boolean);
@@ -833,9 +862,13 @@ var
     if LEdgeCount = Length(LEdges) then
     begin
       SetLength(LEdges, Max(64, LEdgeCount * 2));
+      SetLength(LEdgeMulti, Length(LEdges));
     end;
     LEdges[LEdgeCount].Left := ALeft;
     LEdges[LEdgeCount].Right := ARight;
+    LEdgeMulti[LEdgeCount] := AContainment and
+      (Length(AData.Evidence[ALeft].Span) >= 2) and
+      (Length(AData.Evidence[ARight].Span) >= 2);
     if AContainment then
     begin
       LWeight := -LWeight;
@@ -847,10 +880,82 @@ var
   procedure Consider(const ALeft, ARight: Integer; const AStrength: Int64);
   begin
     if (AStrength > LBest[ALeft]) or
-      ((AStrength = LBest[ALeft]) and (ARight < LChoice[ALeft])) then
+      ((AStrength = LBest[ALeft]) and
+      ((LChoice[ALeft] < 0) or
+      (LGroupSig[ARight] < LGroupSig[LChoice[ALeft]]) or
+      ((LGroupSig[ARight] = LGroupSig[LChoice[ALeft]]) and
+      (ARight < LChoice[ALeft])))) then
     begin
       LBest[ALeft] := AStrength;
       LChoice[ALeft] := ARight;
+    end;
+  end;
+
+  procedure AddDirected(const AFrom, ATo: Integer);
+  begin
+    if (AFrom < 0) or (ATo < 0) or (AFrom = ATo) then
+    begin
+      Exit;
+    end;
+    if LDirCount = Length(LFwdTo) then
+    begin
+      SetLength(LFwdTo, Max(64, LDirCount * 2));
+      SetLength(LFwdNext, Length(LFwdTo));
+      SetLength(LRevTo, Length(LFwdTo));
+      SetLength(LRevNext, Length(LFwdTo));
+    end;
+    LFwdTo[LDirCount] := ATo;
+    LFwdNext[LDirCount] := LFwdHead[AFrom] - 1;
+    LFwdHead[AFrom] := LDirCount + 1;
+    LRevTo[LDirCount] := AFrom;
+    LRevNext[LDirCount] := LRevHead[ATo] - 1;
+    LRevHead[ATo] := LDirCount + 1;
+    Inc(LOutDeg[AFrom]);
+    Inc(LInDeg[ATo]);
+    Inc(LDirCount);
+  end;
+
+  procedure RunBfs(const AHeads, ANext, ATo, ADegZero: TIndices;
+    var ADist: TIndices);
+  var
+    LI: Integer;
+  begin
+    SetLength(ADist, Length(AGroup));
+    for LI := 0 to High(ADist) do
+    begin
+      ADist[LI] := 17;
+    end;
+    LHead := 0;
+    LTail := 0;
+    for LI := 0 to High(AGroup) do
+    begin
+      if ADegZero[LI] = 0 then
+      begin
+        ADist[LI] := 0;
+        LQueue[LTail] := LI;
+        Inc(LTail);
+      end;
+    end;
+    while LHead < LTail do
+    begin
+      LCurr := LQueue[LHead];
+      Inc(LHead);
+      if ADist[LCurr] >= 16 then
+      begin
+        Continue;
+      end;
+      LEdgeIdx := AHeads[LCurr] - 1;
+      while LEdgeIdx >= 0 do
+      begin
+        LNextNode := ATo[LEdgeIdx];
+        if ADist[LNextNode] > ADist[LCurr] + 1 then
+        begin
+          ADist[LNextNode] := ADist[LCurr] + 1;
+          LQueue[LTail] := LNextNode;
+          Inc(LTail);
+        end;
+        LEdgeIdx := ANext[LEdgeIdx];
+      end;
     end;
   end;
 
@@ -860,27 +965,35 @@ begin
   SetLength(LSize, Length(AGroup));
   SetLength(LBest, Length(AGroup));
   SetLength(LChoice, Length(AGroup));
+  SetLength(LGroupSig, Length(AGroup));
+  SetLength(LInDeg, Length(AGroup));
+  SetLength(LOutDeg, Length(AGroup));
+  SetLength(LFwdHead, Length(AGroup));
+  SetLength(LRevHead, Length(AGroup));
+  SetLength(LQueue, Length(AGroup));
   LLimit := Min(128, Max(8, Ceil(Sqrt(Length(AGroup)))));
   if Length(AGroup) > 2 then
   begin
     LLimit := Min(LLimit, Length(AGroup) - 1);
   end;
   LEdgeCount := 0;
+  LDirCount := 0;
   for LIndex := 0 to High(AGroup) do
   begin
     AGroup[LIndex] := LIndex;
     LSize[LIndex] := 1;
     LSpan := AData.Evidence[LIndex].Span;
-    APoints[LIndex] := SpanAnchor(LSpan);
     LWidth := Length(LSpan) - 1;
     if LWidth > 0 then
     begin
-      Attract(LIndex, EvidenceIndex(AData.Evidence, Copy(LSpan, 1, LWidth)),
-        AData.Evidence[LIndex].Count, True);
+      LLeft := EvidenceIndex(AData.Evidence, Copy(LSpan, 1, LWidth));
+      Attract(LIndex, LLeft, AData.Evidence[LIndex].Count, True);
+      AddDirected(LLeft, LIndex);
       if Copy(LSpan, 1, LWidth) <> Copy(LSpan, 2, LWidth) then
       begin
-        Attract(LIndex, EvidenceIndex(AData.Evidence, Copy(LSpan, 2, LWidth)),
-          AData.Evidence[LIndex].Count, True);
+        LRight := EvidenceIndex(AData.Evidence, Copy(LSpan, 2, LWidth));
+        Attract(LIndex, LRight, AData.Evidence[LIndex].Count, True);
+        AddDirected(LRight, LIndex);
       end;
     end;
   end;
@@ -890,17 +1003,38 @@ begin
       (Length(AData.LinkEvidence[LIndex].Cue) = 1) and
       (Length(AData.LinkEvidence[LIndex].Value) = 1) then
     begin
-      Attract(ASources[LIndex], ATargets[LIndex], AData.LinkEvidence[LIndex].Support, False);
+      Attract(ASources[LIndex], ATargets[LIndex],
+        AData.LinkEvidence[LIndex].Support, False);
+      AddDirected(ASources[LIndex], ATargets[LIndex]);
     end;
+  end;
+  { Relabeling-invariant structural coordinates derived purely from graph
+    topology (span length, in/out degrees, BFS source/sink distances). }
+  RunBfs(LFwdHead, LFwdNext, LFwdTo, LInDeg, LDistSrc);
+  RunBfs(LRevHead, LRevNext, LRevTo, LOutDeg, LDistSink);
+  for LIndex := 0 to High(AGroup) do
+  begin
+    LSig := MixSignature(QWord(Length(AData.Evidence[LIndex].Span)),
+      QWord(LInDeg[LIndex]));
+    LSig := MixSignature(LSig, QWord(LOutDeg[LIndex]));
+    LSig := MixSignature(LSig, QWord(LDistSrc[LIndex]));
+    LSig := MixSignature(LSig, QWord(LDistSink[LIndex]));
+    LGroupSig[LIndex] := LSig;
+    APoints[LIndex] := StructuralAnchor(LSig);
   end;
 
   SetLength(LEdges, LEdgeCount);
+  SetLength(LEdgeMulti, LEdgeCount);
   RelaxPositions(APoints, LEdges);
-  { Mutual best-neighbour agglomeration. Recompute neighbours after
-    every disjoint round. Rebuild from counts on each new revision so
-    contrary evidence can separate a previously joined community. }
+  { Mutual best-neighbour agglomeration. Recompute neighbours and contracted
+    centroid forces after every disjoint round. Rebuild from counts on each new
+    revision so contrary evidence can separate a previously joined community. }
   SetLength(LMass, LEdgeCount);
   SetLength(LContainment, LEdgeCount);
+  SetLength(LMultiMass, LEdgeCount);
+  SetLength(LMultiBridges, LEdgeCount);
+  SetLength(LRootToDense, Length(AGroup));
+  SetLength(LDenseToRoot, Length(AGroup));
   repeat
     LChanged := False;
     LPairs := Default(TIndex);
@@ -923,10 +1057,16 @@ begin
       end;
       LPair := LPairs.Locate(Min(LLeft, LRight), Max(LLeft, LRight), LEdgeCount);
       { An extension can describe the very same observation as a byte
-        transition. Its strongest containment is an alternative witness. }
+        transition. Its strongest containment is an alternative witness, while
+        multiple distinct multi-byte containment bridges form a dense lattice. }
       if LEdges[LIndex].Weight < 0 then
       begin
         LContainment[LPair] := Max(LContainment[LPair], -LEdges[LIndex].Weight);
+        if LEdgeMulti[LIndex] then
+        begin
+          Inc(LMultiMass[LPair], -LEdges[LIndex].Weight);
+          Inc(LMultiBridges[LPair]);
+        end;
       end
       else
       begin
@@ -941,8 +1081,19 @@ begin
         bridge cannot keep absorbing an arbitrarily long chain. }
       LScore := 2 * Max(LMass[LPair], LContainment[LPair]) div
         Max(2, Max(LSize[LLeft], LSize[LRight]));
+      if LMultiBridges[LPair] >= 2 then
+      begin
+        LLatticeScore := (2 * LMultiMass[LPair]) div
+          Max(2, LSize[LLeft] + LSize[LRight]);
+        if LLatticeScore > LScore then
+        begin
+          LScore := LLatticeScore;
+        end;
+      end;
       LContainment[LPair] := 0;
       LMass[LPair] := 0;
+      LMultiMass[LPair] := 0;
+      LMultiBridges[LPair] := 0;
       if LScore >= CMinimumAffinity then
       begin
         { Neighbours must actually meet in the embedding. Among eligible
@@ -964,6 +1115,14 @@ begin
       begin
         APoints[LLeft] := Centroid(APoints[LLeft], APoints[LRight],
           LSize[LLeft], LSize[LRight]);
+        if LGroupSig[LLeft] <= LGroupSig[LRight] then
+        begin
+          LGroupSig[LLeft] := MixSignature(LGroupSig[LLeft], LGroupSig[LRight]);
+        end
+        else
+        begin
+          LGroupSig[LLeft] := MixSignature(LGroupSig[LRight], LGroupSig[LLeft]);
+        end;
         AGroup[LRight] := LLeft;
         Inc(LSize[LLeft], LSize[LRight]);
         Inc(AData.Consolidated);
@@ -973,9 +1132,65 @@ begin
     if LChanged then
     begin
       Inc(AData.ConsolidationRounds);
+      LDenseCount := 0;
       for LIndex := 0 to High(AGroup) do
       begin
         AGroup[LIndex] := AGroup[AGroup[LIndex]];
+        LRootToDense[LIndex] := -1;
+      end;
+      for LIndex := 0 to High(AGroup) do
+      begin
+        if AGroup[LIndex] = LIndex then
+        begin
+          LRootToDense[LIndex] := LDenseCount;
+          LDenseToRoot[LDenseCount] := LIndex;
+          Inc(LDenseCount);
+        end;
+      end;
+      { Recompute neighboring forces on contracted community centroids. }
+      SetLength(LGroupPoints, LDenseCount);
+      for LIndex := 0 to LDenseCount - 1 do
+      begin
+        LGroupPoints[LIndex] := APoints[LDenseToRoot[LIndex]];
+      end;
+      LGroupEdges := nil;
+      LGroupEdgeCount := 0;
+      LPairs := Default(TIndex);
+      for LIndex := 0 to LEdgeCount - 1 do
+      begin
+        LLeft := LRootToDense[AGroup[LEdges[LIndex].Left]];
+        LRight := LRootToDense[AGroup[LEdges[LIndex].Right]];
+        if (LLeft < 0) or (LRight < 0) or (LLeft = LRight) then
+        begin
+          Continue;
+        end;
+        LPair := LPairs.Locate(Min(LLeft, LRight), Max(LLeft, LRight),
+          LEdgeCount);
+        if LPair >= LGroupEdgeCount then
+        begin
+          if LGroupEdgeCount = Length(LGroupEdges) then
+          begin
+            SetLength(LGroupEdges, Max(32, LGroupEdgeCount * 2));
+          end;
+          LGroupEdges[LGroupEdgeCount].Left := Min(LLeft, LRight);
+          LGroupEdges[LGroupEdgeCount].Right := Max(LLeft, LRight);
+          LGroupEdges[LGroupEdgeCount].Weight := Abs(LEdges[LIndex].Weight);
+          Inc(LGroupEdgeCount);
+        end
+        else
+        begin
+          LGroupEdges[LPair].Weight := Max(LGroupEdges[LPair].Weight,
+            Abs(LEdges[LIndex].Weight));
+        end;
+      end;
+      SetLength(LGroupEdges, LGroupEdgeCount);
+      if LGroupEdgeCount > 0 then
+      begin
+        RelaxPositionsPasses(LGroupPoints, LGroupEdges, 4);
+        for LIndex := 0 to LDenseCount - 1 do
+        begin
+          APoints[LDenseToRoot[LIndex]] := LGroupPoints[LIndex];
+        end;
       end;
     end;
   until not LChanged;

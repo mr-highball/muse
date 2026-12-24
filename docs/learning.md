@@ -7,13 +7,15 @@ without producing observations. SHA-256 uses FPC's streaming implementation.
 
 Use `DefaultLearningLimits` and set `MaxDistance := 0` for a local-only control.
 A completely zero-initialized limits record keeps the original defaults.
-The learner version is `muse.learn.v5.2`. Version 5 separates the exact online
-counter from a bounded adaptive recount, adds deterministic spatial placement,
-and treats consolidation as an experimental retrieval policy rather than a
-probability model. `muse.learn.v5.2` switches adaptive boundary estimation to
-deterministic fixed-point integer arithmetic so Win32 and Win64 produce
-identical stop counts and manifests; older immutable `muse.learn.v5.1`
-revisions remain readable while stage retries require a matching version.
+The learner version is `muse.learn.v6.0`, paired with optional Muse Clouds
+(`muse.clouds.v1` in `src/muse.clouds.pas`). Version 6 builds on the bounded
+adaptive recount and deterministic fixed-point integer boundary estimation
+introduced in v5.2, adding unified evidence admission, variable-middle skip
+discovery, cue-conditioned internal stopping, relabeling-invariant topological
+3D placement with post-merge centroid re-relaxation, dense multi-byte island
+consolidation, and a cloud layer above the islands. Older immutable
+`muse.learn.v5.1` and `muse.learn.v5.2` revisions remain readable while stage
+retries require a matching learner and cloud fingerprint.
 
 | Limit | Default | Meaning |
 | --- | ---: | --- |
@@ -68,29 +70,35 @@ stride derived from selected byte count and capped at 128. The sampling phase
 uses the source-global offset, so block and worker boundaries do not repeat one
 fixed phase. Candidate discovery is approximate; admitted candidates are then
 recounted exactly across 1 MiB blocks with `MaxSpan` right overlap and the
-required left history. Adaptive conditional recount currently learns at most a
-two-byte lag even when `MaxDistance` is larger. It binds the exact offset
-in the current stream. Earlier frames and shifted matches cannot satisfy
-a fixed-lag link. This budget tradeoff must be reported with `Adaptive`, `WorkersUsed`, pruning and
-observation counters.
+required left history. Adaptive conditional recount aggregates variable-middle skip patterns
+(`Given _ Cue -> Value`) directly alongside exact-lag links, so stable
+contextual relations spread across varying middle bytes remain discoverable
+within a fixed link budget. Earlier frames stay distinct from within-prompt
+exact offsets (and are modeled separately in `muse.clouds.v1` via `clsHistory`
+versus `clsPrompt` links). This budget tradeoff must be reported with
+`Adaptive`, `WorkersUsed`, pruning and observation counters.
 
 Internal stopping uses the full matrix of adjacent byte counts. For each
 byte i, let c(i) be the sum of squared successor probabilities. A point
 before j is a possible boundary when i has eight or more observations,
 c(i) falls below the frequency-weighted mean, c(j) ≥ c(i), and
-p(j | i) < c(i) raised to 1.5 (evaluated in `muse.learn.v5.2` using
-deterministic fixed-point integer arithmetic so threshold decisions do not
-depend on x87 versus SSE intermediates). The count is then assigned to all retained
-alternatives ending at i at that site. This local diversity heuristic is
-encoding independent. It can still stop inside words. Real source endings
-always count, and worker block boundaries have no special meaning.
+p(j | i) < c(i) raised to 1.5 (evaluated using deterministic fixed-point
+integer arithmetic so threshold decisions do not depend on x87 versus SSE
+intermediates). In `muse.learn.v6.0`, stopping is cue-conditioned: multi-byte
+cues do not blindly inherit global 1-byte `Stop[b1, b2]` cuts when the longer
+cue itself predicts continuation strongly, reducing premature mid-word clips.
+Real source endings always count, and worker block boundaries have no special
+meaning.
 
-The adaptive dictionary admits unigrams, byte transitions and longer positive
-continuations before spending any remaining link capacity on conditioned
-links and then one-byte immediate EOF links. EOF support and stops count
-source endings; trials remain the complete count of the cue. A full link budget
-therefore preserves continuations and may omit terminal alternatives. Such an
-omission remains visible in `PrunedLinks`.
+The adaptive dictionary uses unified evidence admission across bigrams and
+stride-scaled 3..`MaxSpan` spans in descending mass order so rare count-1
+bigrams cannot evict frequent longer spans. Link admission preserves recurring
+1-byte transitions (`Mass >= 2`), longer positive continuations, and aggregated
+variable-middle distal links, reclaiming any unused distal reserve for deferred
+local links before spending remaining capacity on one-byte immediate EOF links.
+EOF support and stops count source endings; trials remain the complete count of
+the cue. A full link budget therefore preserves continuations and may omit
+terminal alternatives. Such an omission remains visible in `PrunedLinks`.
 
 Memory scales with configured evidence/link caps, the fixed byte/pair tables,
 one block per active worker, bounded trace arrays, and the retained top
@@ -137,22 +145,23 @@ all sides of the comparison.
    All learned transitions remain available for prediction regardless of
    grouping. Weights are integer millionths, so threshold decisions do not
    depend on x87 versus SSE intermediates.
-3. Give each span a stable byte-derived three-dimensional anchor and perform
-   eight simultaneous, tethered relaxation passes over the sparse graph.
-   Forces down to 0.001 move points. Eligibility still requires stronger
-   evidence. The cutoff is 1,000,000 units in a cube of side 2,000,000.
-   Merged groups inherit the membership-weighted centroid. A new revision
-   recomputes the space from the accumulated evidence, without overwriting
-   previous coordinates.
-4. In each round sum transition mass between each pair of communities and
-   retain the strongest containment witness. Divide twice the stronger of
-   those values by the larger membership, with a minimum divisor of two.
-   Require raw affinity of at least 0.70, apply the spatial distance penalty,
-   and merge mutual strongest neighbors in disjoint pairs. Rebuild sums after
-   every round. A single bridge cannot keep absorbing an arbitrarily long chain.
-   Bound a group to the square root of vocabulary size rounded up, clamped
-   to 8–128 spans, with at least two groups for vocabularies over two spans.
-   These are experimental locality policies.
+3. Initialize 3D coordinates with `StructuralAnchor` (`src/muse.spatial.pas`)
+   derived purely from graph topology rather than raw byte hashes so bijective
+   byte relabelings preserve relationships and predictions. Perform simultaneous
+   tethered relaxation passes over the sparse graph using integer distances
+   (`IslandDistance`), with a 1,000,000-unit cutoff in a cube of side 2,000,000.
+   Merged groups inherit the membership-weighted centroid and re-relax
+   neighboring forces on contracted centroids after each merge round. A new
+   revision recomputes the space from the accumulated evidence without
+   overwriting previous coordinates.
+4. In each round combine transition mass and multi-byte containment density so
+   cohesive multi-byte phrase lattices can consolidate past four spans while
+   single-bridge 1D chains stay bounded. Require raw affinity of at least 0.70,
+   merge mutual strongest neighbors in disjoint pairs, and rebuild sums and
+   contracted centroid forces after every round. Bound a group to the square
+   root of vocabulary size rounded up, clamped to 8–128 spans, with at least
+   two groups for vocabularies over two spans. These are experimental locality
+   policies.
 5. Rebuild every link against the final ownership map, including conditional
    edges and self-links. Recompute from counts on every explicit update.
    Repeated bridges can join old groups and contradictory evidence can split
@@ -213,9 +222,43 @@ them as probabilities.
 There is no task selector. A single condition cannot in general represent
 the joint XOR of two separated cues.
 
+## Muse Clouds (`muse.clouds.v1`)
+
+`src/muse.clouds.pas` implements an optional learned graph above the islands
+(`TMuseModel = Islands + Clouds`, `CloudLearningVersion = 'muse.clouds.v1'`).
+Islands still own exact bytes and local constraints; a cloud (`TMuseCloud`)
+groups spans across islands via `TCloudMember` bindings (exact span, owning
+island ID, sequence ordinal, support, trials and millionths weight) and allows
+a span to participate in multiple clouds.
+
+- **MDL sequence discovery (`ckSequence`):** Discovers recurring ordered
+  compositions of adjacent spans (including sequences longer than `MaxSpan`)
+  scored by net description-length gain (`DescriptionGain`) including
+  dictionary cost. Retains competing interpretations of shared prefixes and
+  recounts admitted candidates from the selected-source tape across source
+  boundaries with worker-count parity and bounded scratch space.
+- **Contextual links (`clsPrompt` / `clsHistory`) and multi-cue clouds (`ckContext` / `ckHybrid`):**
+  Learns directed `TCloudLink` relationships across variable gaps while keeping
+  within-prompt byte gaps (`clsPrompt`) distinct from earlier-turn frame gaps
+  (`clsHistory`). Tracks `Support`, `Conflict`, `Trials`, distance bounds,
+  ubiquity/small-sample discounted `Weight`, optional `TargetIsland`/`TargetSpan`
+  hints, and `Hard` structural feasibility versus soft preference, plus
+  multi-cue contextual clouds (`ckContext`) that group co-occurring cues.
+- **Evolving 3D geometry:** Clouds carry their own `TIslandPosition` XYZ
+  coordinates (`±1,000,000`), updated by relationship-driven drift, merges and
+  splits during explicit learning, with `RemapCloudIslands` keeping island IDs
+  aligned after island changes. Bijective byte relabelings preserve cloud
+  relationships and predictions; published revisions remain immutable.
+- **Segment-invariant matching and interventions:** `MatchClouds` matches the
+  flattened prompt and partial output stream so segmented output produces the
+  same overlapping hypotheses as a single segment, querying `FindCloudsBySpan`
+  before opening underlying islands. `DisableCloudLink` and `RestoreCloudLink`
+  support causal ablation tests, and `CloudOptionsFingerprint` binds effective
+  cloud limits (excluding `Workers`) into revision staging fingerprints.
+
 ## Checks
 
-Run `./build.ps1 -Tests evidence,adaptive,ranking`. On the original Windows target
+Run `./build.ps1 -Tests evidence,adaptive,cloud,ranking`. On the original Windows target
 the following optional commands use a local corpus outside source control.
 
 ```powershell

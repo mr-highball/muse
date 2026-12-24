@@ -44,11 +44,20 @@ and replay on upgrades. No WFC types pass through the library API.
   next cue must keep its island. A cue crossing a boundary can switch.
 - Z propagates the decision to continue or finish. The last plane forces
   padding backwards. A live proposal cannot precede padding.
-- The fourth lane records whether each binding stays local or traverses a
-  bridge. The owner and ending must both permit that route.
+- The fourth lane encodes bounded active cloud transitions `(PrevState, NextState)`
+  over at most `16` active states (`0` = uncovered, `1..15` = top active clouds
+  bounded before allocating WFC tables). Each transition binds through the step's
+  owner and boundary cells and enforces temporal continuity (`NextState[t] = PrevState[t+1]`)
+  along `CTime`. Hard cloud links exclude the uncovered fallback so the cloud lane
+  alone can rule out inconsistent paths; soft cloud links retain `(0 -> 0)` and
+  steer preference via WFC weights. When `CloudLookup.Enabled` is false (the
+  default for island-only baselines), all states default to `(0 -> 0)` with zero
+  cloud overhead.
 
 These are constraint dimensions. The separate [learned XYZ positions](learning.md)
-provide the prompt-conditioned distance bias during proposal scoring.
+provide the prompt-conditioned distance bias during proposal scoring (margin-bounded
+so strict learned majorities cannot be inverted, with optional cloud proximity bias
+only when `CloudLookup.UseSpatialBias = True`).
 
 A second solve can restrict the ending to the optimal complete leaf.
 Equal optima within `1e-12 × max(1, |best log score|)` have equal seeded
@@ -75,8 +84,13 @@ seeded selection among tied independent choices and retain stable assignments
 only when they still match the winning extent, binding and condition.
 A failed pass cannot overwrite the best valid graph. Repeated states terminate
 iteration. `ContinueGraph` uses a preceding answer once and rechecks any
-unambiguous open choices against the pinned reader and request mask. See [sessions](context.md)
-for branch ownership and cross-revision behavior.
+unambiguous open choices against the pinned reader, bridge mask and active cloud
+mask. When `CloudLookup.Enabled` is true, both `Generate` and `RefineGraph` feed
+partial outputs back into segment-invariant cloud matching (`'cr' + 'an' + 'e'`
+matches identically to `'crane'`), prioritize cloud-hinted target islands inside
+the lookup budget, and record `CloudId`, `PriorCloudId`, `CloudDependencies`,
+`ActiveClouds`, `CloudReads` and `CloudLimited` on the returned graph. See
+[sessions](context.md) for branch ownership and cross-revision behavior.
 
 ## Reading the result
 

@@ -24,10 +24,14 @@ type
   TAttractions = array of TAttraction;
 
 function SpanAnchor(const ASpan: RawByteString): TIslandPosition;
+function MixSignature(const AState, AValue: QWord): QWord;
+function StructuralAnchor(const ASignature: QWord): TIslandPosition;
 function IslandDistance(const ALeft, ARight: TIslandPosition): Integer;
 function Centroid(const ALeft, ARight: TIslandPosition;
   const ALeftMass, ARightMass: Int64): TIslandPosition;
 procedure RelaxPositions(var APoints: TPositions; const AEdges: TAttractions);
+procedure RelaxPositionsPasses(var APoints: TPositions;
+  const AEdges: TAttractions; const APasses: Integer);
 
 implementation
 
@@ -52,6 +56,39 @@ begin
   begin
     LState := ((LState xor Byte(ASpan[I])) * 16777619) and $FFFFFFFF;
   end;
+  Result.X := Axis;
+  Result.Y := Axis;
+  Result.Z := Axis;
+  Result.Placed := True;
+end;
+
+function MixSignature(const AState, AValue: QWord): QWord;
+var
+  LLow: QWord;
+  LHigh: QWord;
+begin
+  LLow := ((AState xor (AValue and $FFFFFFFF)) and $FFFFFFFF) * 2246822519;
+  LHigh := (((AState shr 32) xor (AValue shr 32)) and $FFFFFFFF) * 3266489917;
+  Result := ((LLow xor (LLow shr 16)) and $FFFFFFFF) or
+    (((LHigh xor (LHigh shr 13)) and $FFFFFFFF) shl 32);
+end;
+
+function StructuralAnchor(const ASignature: QWord): TIslandPosition;
+var
+  LState: QWord;
+
+  function Axis: Integer;
+  begin
+    LState := ((LState xor (LState shr 16)) * 2246822519) and $FFFFFFFF;
+    LState := ((LState xor (LState shr 13)) * 3266489917) and $FFFFFFFF;
+    LState := (LState xor (LState shr 16)) and $FFFFFFFF;
+    Result := Integer(LState mod 2000001) - 1000000;
+  end;
+
+begin
+  LState := ((ASignature and $FFFFFFFF) xor (ASignature shr 32) xor
+    2166136261) and $FFFFFFFF;
+  LState := ((LState xor (LState shr 16)) * 16777619) and $FFFFFFFF;
   Result.X := Axis;
   Result.Y := Axis;
   Result.Z := Axis;
@@ -149,7 +186,8 @@ begin
   Result.Placed := True;
 end;
 
-procedure RelaxPositions(var APoints: TPositions; const AEdges: TAttractions);
+procedure RelaxPositionsPasses(var APoints: TPositions;
+  const AEdges: TAttractions; const APasses: Integer);
 type
   TSum = record
     X: Int64;
@@ -175,11 +213,15 @@ var
   end;
 
 begin
+  if (Length(APoints) = 0) or (APasses <= 0) then
+  begin
+    Exit;
+  end;
   { Damped simultaneous relaxation. Each vertex keeps a tether to its
     original position. Weak ties move neighbours without forcing a union. }
   LAnchor := Copy(APoints);
   SetLength(LSums, Length(APoints));
-  for LPass := 1 to 8 do
+  for LPass := 1 to APasses do
   begin
     for I := 0 to High(APoints) do
     begin
@@ -189,6 +231,10 @@ begin
     for LEdge in AEdges do
     begin
       LWeight := Abs(LEdge.Weight) div 1000;
+      if LWeight <= 0 then
+      begin
+        Continue;
+      end;
       Pull(LEdge.Left, APoints[LEdge.Right], LWeight);
       Pull(LEdge.Right, APoints[LEdge.Left], LWeight);
     end;
@@ -200,6 +246,11 @@ begin
       APoints[I].Z := LSums[I].Z div LSums[I].Mass;
     end;
   end;
+end;
+
+procedure RelaxPositions(var APoints: TPositions; const AEdges: TAttractions);
+begin
+  RelaxPositionsPasses(APoints, AEdges, 8);
 end;
 
 end.

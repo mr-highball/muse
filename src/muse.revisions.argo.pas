@@ -20,7 +20,9 @@ type
   TArgoRevisionArtifacts = class(TRevisionArtifacts)
   public
     function WriteModel(const ARoot, AModelId, ARevisionId: String;
-      const AIslands: TMuseIslands; out AError: String): Boolean; override;
+      const AIslands: TMuseIslands; out AError: String): Boolean; overload; override;
+    function WriteModel(const ARoot, AModelId, ARevisionId: String;
+      const AModel: TMuseModel; out AError: String): Boolean; overload; override;
     function RevisionExists(const ARoot, ARevisionId: String): Boolean; override;
     function ValidateRevision(const ARoot, ARevisionId: String;
       out AError: String): Boolean; override;
@@ -42,6 +44,16 @@ function TArgoRevisionArtifacts.WriteModel(const ARoot, AModelId,
   ARevisionId: String; const AIslands: TMuseIslands; out AError: String): Boolean;
 begin
   Result := TArgoWriter.WriteModel(ARoot, AModelId, ARevisionId, AIslands, AError);
+end;
+
+function TArgoRevisionArtifacts.WriteModel(const ARoot, AModelId,
+  ARevisionId: String; const AModel: TMuseModel; out AError: String): Boolean;
+begin
+  if Length(AModel.Clouds) = 0 then
+  begin
+    Exit(WriteModel(ARoot, AModelId, ARevisionId, AModel.Islands, AError));
+  end;
+  Result := TArgoWriter.WriteModel(ARoot, AModelId, ARevisionId, AModel, AError);
 end;
 
 function TArgoRevisionArtifacts.RevisionExists(const ARoot,

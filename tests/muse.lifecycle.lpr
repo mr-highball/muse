@@ -42,7 +42,41 @@ type
   TCrashArtifacts = class(TArgoRevisionArtifacts)
   public
     function WriteModel(const ARoot, AModelId, ARevisionId: String;
-      const AIslands: TMuseIslands; out AError: String): Boolean; override;
+      const AIslands: TMuseIslands; out AError: String): Boolean; overload; override;
+  end;
+
+  TCloudTestBuilder = class(TRevisionBuilder)
+  private
+    FEmitClouds: Boolean;
+    FExtraCloud: Boolean;
+  public
+    constructor Create(const AEmitClouds: Boolean;
+      const AExtraCloud: Boolean = False);
+    function Fingerprint: String; override;
+    function Build(const ASources: TRevisionSources; const AMode: TStageMode;
+      const AControl: IRevisionBuildControl; out AIslands: TMuseIslands;
+      out AStats: TRevisionBuildStats; out AError: String): Boolean; override;
+    function BuildModel(const ASources: TRevisionSources;
+      const AMode: TStageMode; const AControl: IRevisionBuildControl;
+      out AModel: TMuseModel; out AStats: TRevisionBuildStats;
+      out AError: String): Boolean; override;
+  end;
+
+  TIslandOnlyArtifacts = class(TRevisionArtifacts)
+  public
+    function WriteModel(const ARoot, AModelId, ARevisionId: String;
+      const AIslands: TMuseIslands; out AError: String): Boolean; overload; override;
+    function RevisionExists(const ARoot,
+      ARevisionId: String): Boolean; override;
+    function ValidateRevision(const ARoot, ARevisionId: String;
+      out AError: String): Boolean; override;
+    function RemoveRevision(const ARoot, ARevisionId: String;
+      out AError: String): Boolean; override;
+    function ListRevisions(const ARoot: String; out ARevisionIds: TStringArray;
+      out AError: String): Boolean; override;
+    function CollectUnreferenced(const ARoot: String;
+      const ARetainedRevisionIds: array of String; out ARemoved: Integer;
+      out AError: String): Boolean; override;
   end;
 
 procedure Check(const ACondition: Boolean; const AMessage: String);
@@ -74,6 +108,169 @@ begin
   begin
     Halt(97);
   end;
+end;
+
+constructor TCloudTestBuilder.Create(const AEmitClouds: Boolean;
+  const AExtraCloud: Boolean);
+begin
+  inherited Create;
+  FEmitClouds := AEmitClouds;
+  FExtraCloud := AExtraCloud;
+end;
+
+function TCloudTestBuilder.Fingerprint: String;
+begin
+  if not FEmitClouds then
+  begin
+    Result := 'synthetic.clouds.v0:off';
+  end
+  else if FExtraCloud then
+  begin
+    Result := 'synthetic.clouds.v1:extra';
+  end
+  else
+  begin
+    Result := 'synthetic.clouds.v1:on';
+  end;
+end;
+
+function TCloudTestBuilder.Build(const ASources: TRevisionSources;
+  const AMode: TStageMode; const AControl: IRevisionBuildControl;
+  out AIslands: TMuseIslands; out AStats: TRevisionBuildStats;
+  out AError: String): Boolean;
+begin
+  AIslands := nil;
+  AStats := Default(TRevisionBuildStats);
+  AError := '';
+  SetLength(AIslands, 2);
+  AIslands[0].Id := 1;
+  SetLength(AIslands[0].Spans, 1);
+  AIslands[0].Spans[0] := 'cr';
+  AIslands[1].Id := 2;
+  SetLength(AIslands[1].Spans, 1);
+  AIslands[1].Spans[0] := 'wings';
+  AStats.SourceCount := Length(ASources);
+  AStats.LearnedSourceCount := Length(ASources);
+  AStats.IslandCount := 2;
+  AStats.LinkCount := 0;
+  Result := True;
+end;
+
+function TCloudTestBuilder.BuildModel(const ASources: TRevisionSources;
+  const AMode: TStageMode; const AControl: IRevisionBuildControl;
+  out AModel: TMuseModel; out AStats: TRevisionBuildStats;
+  out AError: String): Boolean;
+begin
+  AModel := Default(TMuseModel);
+  Result := Build(ASources, AMode, AControl, AModel.Islands, AStats, AError);
+  if (not Result) or (not FEmitClouds) then
+  begin
+    Exit;
+  end;
+  SetLength(AModel.Clouds, 2);
+  AModel.Clouds[0].Id := 1;
+  AModel.Clouds[0].Level := 1;
+  AModel.Clouds[0].Kind := ckSequence;
+  if FExtraCloud then
+  begin
+    AModel.Clouds[0].Sequence := 'crane-extra';
+  end
+  else
+  begin
+    AModel.Clouds[0].Sequence := 'crane';
+  end;
+  AModel.Clouds[0].Support := 6;
+  AModel.Clouds[0].DescriptionGain := 55;
+  SetLength(AModel.Clouds[0].Members, 1);
+  AModel.Clouds[0].Members[0].Span := 'cr';
+  AModel.Clouds[0].Members[0].IslandId := 1;
+  AModel.Clouds[0].Members[0].Ordinal := 0;
+  AModel.Clouds[0].Members[0].Support := 6;
+  AModel.Clouds[0].Members[0].Trials := 7;
+  AModel.Clouds[0].Members[0].Weight := 850000;
+  SetLength(AModel.Clouds[0].Links, 1);
+  AModel.Clouds[0].Links[0].ConditionCloud := 2;
+  AModel.Clouds[0].Links[0].TargetCloud := 2;
+  AModel.Clouds[0].Links[0].TargetIsland := 2;
+  AModel.Clouds[0].Links[0].TargetSpan := 'wings';
+  AModel.Clouds[0].Links[0].Scope := clsPrompt;
+  AModel.Clouds[0].Links[0].Support := 5;
+  AModel.Clouds[0].Links[0].Conflict := 1;
+  AModel.Clouds[0].Links[0].Trials := 6;
+  AModel.Clouds[0].Links[0].MinDistance := 1;
+  AModel.Clouds[0].Links[0].MaxDistance := 10;
+  AModel.Clouds[0].Links[0].Weight := 833333;
+  AModel.Clouds[0].Links[0].Hard := True;
+
+  AModel.Clouds[1].Id := 2;
+  AModel.Clouds[1].Level := 1;
+  AModel.Clouds[1].Kind := ckContext;
+  AModel.Clouds[1].Sequence := '';
+  AModel.Clouds[1].Support := 4;
+  AModel.Clouds[1].DescriptionGain := 12;
+  SetLength(AModel.Clouds[1].Members, 1);
+  AModel.Clouds[1].Members[0].Span := 'wings';
+  AModel.Clouds[1].Members[0].IslandId := 2;
+  AModel.Clouds[1].Members[0].Ordinal := -1;
+  AModel.Clouds[1].Members[0].Support := 4;
+  AModel.Clouds[1].Members[0].Trials := 5;
+  AModel.Clouds[1].Members[0].Weight := 800000;
+  SetLength(AModel.Clouds[1].Links, 1);
+  AModel.Clouds[1].Links[0].TargetCloud := 1;
+  AModel.Clouds[1].Links[0].Scope := clsHistory;
+  AModel.Clouds[1].Links[0].Support := 3;
+  AModel.Clouds[1].Links[0].Trials := 4;
+  AModel.Clouds[1].Links[0].MinDistance := 0;
+  AModel.Clouds[1].Links[0].MaxDistance := 8;
+  AModel.Clouds[1].Links[0].Weight := 750000;
+
+  AStats.CloudCount := 2;
+  AStats.CloudLinkCount := 2;
+  AStats.PrunedClouds := 3;
+  AStats.PrunedCloudLinks := 5;
+end;
+
+function TIslandOnlyArtifacts.WriteModel(const ARoot, AModelId,
+  ARevisionId: String; const AIslands: TMuseIslands;
+  out AError: String): Boolean;
+begin
+  Result := TArgoWriter.WriteModel(ARoot, AModelId, ARevisionId, AIslands,
+    AError);
+end;
+
+function TIslandOnlyArtifacts.RevisionExists(const ARoot,
+  ARevisionId: String): Boolean;
+begin
+  Result := TArgoWriter.RevisionExists(ARoot, ARevisionId);
+end;
+
+function TIslandOnlyArtifacts.ValidateRevision(const ARoot,
+  ARevisionId: String; out AError: String): Boolean;
+begin
+  AError := '';
+  Result := True;
+end;
+
+function TIslandOnlyArtifacts.RemoveRevision(const ARoot,
+  ARevisionId: String; out AError: String): Boolean;
+begin
+  Result := TArgoWriter.RemoveRevision(ARoot, ARevisionId, AError);
+end;
+
+function TIslandOnlyArtifacts.ListRevisions(const ARoot: String;
+  out ARevisionIds: TStringArray; out AError: String): Boolean;
+begin
+  ARevisionIds := nil;
+  AError := '';
+  Result := True;
+end;
+
+function TIslandOnlyArtifacts.CollectUnreferenced(const ARoot: String;
+  const ARetainedRevisionIds: array of String; out ARemoved: Integer;
+  out AError: String): Boolean;
+begin
+  Result := TArgoWriter.CollectUnreferencedArtifacts(ARoot,
+    ARetainedRevisionIds, ARemoved, AError);
 end;
 
 function RawBytes(const AValue: RawByteString): TBytes;
@@ -202,8 +399,8 @@ begin
   LAdaptiveBuilder := TLearningRevisionBuilder.Create(LSecondLimits);
   try
     LFirstFingerprint := LBuilder.Fingerprint;
-    Check(Pos('muse.learn.v5.2:', LFirstFingerprint) = 1,
-      'Learning fingerprint did not use muse.learn.v5.2 identity');
+    Check(Pos(LearningVersion + ':', LFirstFingerprint) = 1,
+      'Learning fingerprint did not use ' + LearningVersion + ' identity');
     Check(LSecondBuilder.Fingerprint = LFirstFingerprint,
       'Performance-only worker count changed the semantic fingerprint');
     SetLength(LSources, 1);
@@ -955,20 +1152,20 @@ begin
       'Could not stage adaptive identity fixture: ' + LReceipt.Message);
     Check(LReceipt.Stats.Adaptive and (LReceipt.Stats.WorkersUsed >= 1) and
       (LReceipt.Stats.InternalStops = 12) and (LReceipt.Stats.EvidenceBytes > 0),
-      'Adaptive v5.2 job counters were not propagated to TRevisionBuildStats');
+      'Adaptive job counters were not propagated to TRevisionBuildStats');
     Check(LManager.Stage(LRequest, LSources, LRetry) and
       (LRetry.Status = ssAlreadyStaged) and
       (LRetry.Stats.Adaptive = LReceipt.Stats.Adaptive) and
       (LRetry.Stats.WorkersUsed = LReceipt.Stats.WorkersUsed) and
       (LRetry.Stats.InternalStops = LReceipt.Stats.InternalStops) and
       (LRetry.Stats.EvidenceBytes = LReceipt.Stats.EvidenceBytes),
-      'Adaptive v5.2 job counters did not survive stage metadata retry');
+      'Adaptive job counters did not survive stage metadata retry');
     Check(LManager.ListRevisions(LInfos, LError) and (Length(LInfos) = 1) and
       LInfos[0].Stats.Adaptive and
       (LInfos[0].Stats.WorkersUsed = LReceipt.Stats.WorkersUsed) and
       (LInfos[0].Stats.InternalStops = 12) and
       (LInfos[0].Stats.EvidenceBytes = LReceipt.Stats.EvidenceBytes),
-      'Adaptive v5.2 job counters were not exposed by ListRevisions');
+      'Adaptive job counters were not exposed by ListRevisions');
 
     { Simulate a stage persisted by the prior muse.learn.v5.1 algorithm. }
     LStageFile := NativePath(IncludeTrailingPathDelimiter(LManager.ModelRoot) +
@@ -976,8 +1173,10 @@ begin
     LLines := TStringList.Create;
     try
       LLines.LoadFromFile(LStageFile, TEncoding.UTF8);
+      Check(Pos(LearningVersion + ':', LLines.Values['builder']) = 1,
+        'Stage builder fingerprint did not start with ' + LearningVersion);
       LLines.Values['builder'] := StringReplace(LLines.Values['builder'],
-        'muse.learn.v5.2:', 'muse.learn.v5.1:', []);
+        LearningVersion + ':', 'muse.learn.v5.1:', []);
       LLines.SaveToFile(LStageFile, TEncoding.UTF8);
     finally
       LLines.Free;
@@ -985,7 +1184,7 @@ begin
 
     Check(not LManager.Stage(LRequest, LSources, LRetry) and
       (LRetry.Status = ssConflict),
-      'v5.2 retry reused a stage created with muse.learn.v5.1 identity');
+      LearningVersion + ' retry reused a stage created with muse.learn.v5.1');
     LReader := TArgoStore.Create(LManager.ModelRoot, 'legacy-v51', 8);
     try
       Check((LReader.OpenStatus = rsReady) and
@@ -998,11 +1197,12 @@ begin
     Check(LManager.Publish('legacy-v51', '', LPublish, 'tester') and
       (LPublish.Status = psPublished),
       'Old muse.learn.v5.1 revision could not remain publishable');
-    LRequest := Request('fresh-v52', '', 'legacy-v51', smRebuild);
+    LRequest := Request('fresh-v60', '', 'legacy-v51', smRebuild);
     LRequest.ModelId := 'muse-identity';
     Check(LManager.Stage(LRequest, LSources, LRetry) and
       (LRetry.Status = ssStaged) and LRetry.Validated,
-      'Explicit new revision ID failed under muse.learn.v5.2: ' + LRetry.Message);
+      'Explicit new revision ID failed under ' + LearningVersion + ': ' +
+      LRetry.Message);
     Check(LManager.ListRevisions(LInfos, LError) and (Length(LInfos) = 2),
       'Could not list legacy and upgraded revisions: ' + LError);
     LFound := False;
@@ -1160,6 +1360,187 @@ begin
   end;
 end;
 
+procedure CheckCloudLifecycle(const ARoot: String);
+var
+  LArtifacts: TArgoRevisionArtifacts;
+  LBuilderV2: TCloudTestBuilder;
+  LBuilderV3: TCloudTestBuilder;
+  LBuilderExtra: TCloudTestBuilder;
+  LCloud: TMuseCloud;
+  LCloudIds: TCloudIds;
+  LCollection: TCollectionReceipt;
+  LError: String;
+  LFoundV2: Boolean;
+  LFoundV3: Boolean;
+  LIndex: Integer;
+  LInfos: TRevisionInfos;
+  LIslandOnly: TIslandOnlyArtifacts;
+  LManagerV2: TRevisionManager;
+  LManagerV3: TRevisionManager;
+  LManagerExtra: TRevisionManager;
+  LModel: TMuseModel;
+  LPublish: TPublicationReceipt;
+  LReader: TArgoStore;
+  LReceipt: TStageReceipt;
+  LRetry: TStageReceipt;
+  LRequest: TStageRequest;
+  LSources: TRevisionSources;
+  LStats: TRevisionBuildStats;
+begin
+  Check(not DirectoryExists(ARoot), 'Cloud lifecycle directory must be fresh');
+  LBuilderV2 := TCloudTestBuilder.Create(False);
+  LBuilderV3 := TCloudTestBuilder.Create(True, False);
+  LBuilderExtra := TCloudTestBuilder.Create(True, True);
+  LArtifacts := TArgoRevisionArtifacts.Create;
+  LManagerV2 := TRevisionManager.Create(ARoot, 'muse-clouds-lc', LBuilderV2,
+    LArtifacts);
+  LManagerV3 := TRevisionManager.Create(ARoot, 'muse-clouds-lc', LBuilderV3,
+    LArtifacts);
+  LManagerExtra := TRevisionManager.Create(ARoot, 'muse-clouds-lc',
+    LBuilderExtra, LArtifacts);
+  try
+    SetLength(LSources, 1);
+    LSources[0] := Source('c1', 'crane wings');
+
+    { 1. Stage and publish island-only v2 revision. }
+    LRequest := Request('rev-v2', '', '', smRebuild);
+    LRequest.ModelId := 'muse-clouds-lc';
+    Check(LManagerV2.Stage(LRequest, LSources, LReceipt) and
+      (LReceipt.Status = ssStaged) and LReceipt.Validated and
+      (LReceipt.Stats.CloudCount = 0) and (LReceipt.Stats.CloudLinkCount = 0),
+      'Could not stage v2 cloud-lifecycle fixture: ' + LReceipt.Message);
+    Check(LManagerV2.Publish('rev-v2', '', LPublish, 'tester') and
+      (LPublish.Status = psPublished),
+      'Could not publish v2 cloud-lifecycle fixture: ' + LPublish.Message);
+
+    { 2. Stage v3 cloud-bearing revision + idempotent retry + stats check. }
+    LRequest := Request('rev-v3', '', 'rev-v2', smRebuild);
+    LRequest.ModelId := 'muse-clouds-lc';
+    Check(LManagerV3.Stage(LRequest, LSources, LReceipt) and
+      (LReceipt.Status = ssStaged) and LReceipt.Validated and
+      (LReceipt.Stats.CloudCount = 2) and (LReceipt.Stats.CloudLinkCount = 2) and
+      (LReceipt.Stats.PrunedClouds = 3) and
+      (LReceipt.Stats.PrunedCloudLinks = 5),
+      'Could not stage v3 cloud revision: ' + LReceipt.Message);
+    Check(LManagerV3.Stage(LRequest, LSources, LRetry) and
+      (LRetry.Status = ssAlreadyStaged) and LRetry.Validated and
+      (LRetry.Stats.CloudCount = 2) and (LRetry.Stats.CloudLinkCount = 2) and
+      (LRetry.Stats.PrunedClouds = 3) and
+      (LRetry.Stats.PrunedCloudLinks = 5),
+      'v3 cloud stats did not survive stage persistence retry');
+
+    { 3. Verify ListRevisions exposes v2 + v3 coexistence and stats. }
+    Check(LManagerV3.ListRevisions(LInfos, LError) and (Length(LInfos) = 2),
+      'ListRevisions failed for v2+v3 coexistence: ' + LError);
+    LFoundV2 := False;
+    LFoundV3 := False;
+    for LIndex := 0 to High(LInfos) do
+    begin
+      if LInfos[LIndex].RevisionId = 'rev-v2' then
+      begin
+        LFoundV2 := (LInfos[LIndex].Stats.CloudCount = 0) and
+          (LInfos[LIndex].Stats.CloudLinkCount = 0);
+      end
+      else if LInfos[LIndex].RevisionId = 'rev-v3' then
+      begin
+        LFoundV3 := (LInfos[LIndex].Stats.CloudCount = 2) and
+          (LInfos[LIndex].Stats.CloudLinkCount = 2) and
+          (LInfos[LIndex].Stats.PrunedClouds = 3) and
+          (LInfos[LIndex].Stats.PrunedCloudLinks = 5);
+      end;
+    end;
+    Check(LFoundV2 and LFoundV3,
+      'ListRevisions omitted v2 or v3 cloud build stats');
+
+    { 4. Publish v3, inspect Argo v3 store, then rollback to v2. }
+    Check(LManagerV3.Publish('rev-v3', 'rev-v2', LPublish, 'tester') and
+      (LPublish.Status = psPublished),
+      'Could not publish v3 cloud revision: ' + LPublish.Message);
+    LReader := TArgoStore.Create(LManagerV3.ModelRoot, 'rev-v3', 8);
+    try
+      Check((LReader.OpenStatus = rsReady) and
+        (LReader.FormatVersion = ArgoCloudFormatVersion) and
+        LReader.HasClouds and (LReader.CloudCount = 2) and
+        (LReader.FindCloudsBySpan('cr', LCloudIds, LError) = rsReady) and
+        (Length(LCloudIds) = 1) and (LCloudIds[0] = 1) and
+        (LReader.ReadCloud(1, LCloud, LError) = rsReady) and
+        (LCloud.Sequence = 'crane') and
+        (LReader.FullValidation(LError) = rsReady),
+        'Published v3 revision failed Argo cloud read/validation: ' + LError);
+    finally
+      LReader.Free;
+    end;
+
+    Check(LManagerV3.Rollback('rev-v2', 'rev-v3', LPublish, 'tester') and
+      (LPublish.Status = psPublished) and
+      (LManagerV3.DefaultRevision = 'rev-v2'),
+      'Rollback from v3 to v2 failed: ' + LPublish.Message);
+
+    { 5. Stage & retire extra v3 revision, then Collect preserves v2 + rev-v3. }
+    LRequest := Request('rev-v3-drop', '', 'rev-v2', smRebuild);
+    LRequest.ModelId := 'muse-clouds-lc';
+    Check(LManagerExtra.Stage(LRequest, LSources, LReceipt) and
+      (LReceipt.Status = ssStaged),
+      'Could not stage rev-v3-drop: ' + LReceipt.Message);
+    Check(LManagerExtra.Publish('rev-v3-drop', 'rev-v2', LPublish, 'tester') and
+      (LPublish.Status = psPublished),
+      'Could not publish rev-v3-drop: ' + LPublish.Message);
+    Check(LManagerV3.Publish('rev-v3', 'rev-v3-drop', LPublish, 'tester') and
+      (LPublish.Status = psPublished),
+      'Could not re-publish rev-v3: ' + LPublish.Message);
+    Check(LManagerV3.Rollback('rev-v2', 'rev-v3', LPublish, 'tester') and
+      (LPublish.Status = psPublished),
+      'Could not roll back to rev-v2: ' + LPublish.Message);
+    Check(LManagerV3.Retain('rev-v2', rkRelease, 'rollback-keep', LError),
+      'Could not retain rollback v2 revision: ' + LError);
+    Check(LManagerV3.Publish('rev-v3', 'rev-v2', LPublish, 'tester') and
+      (LPublish.Status = psPublished),
+      'Could not switch default back to rev-v3: ' + LPublish.Message);
+    Check(LManagerV3.Collect(LCollection, LError) and
+      (LCollection.RemovedRevisions = 1) and
+      (LCollection.RemovedArtifacts >= 3),
+      'Collect did not remove unretained v3 cloud revision/objects: ' + LError);
+
+    LReader := TArgoStore.Create(LManagerV3.ModelRoot, 'rev-v3', 8);
+    try
+      Check((LReader.FullValidation(LError) = rsReady) and
+        (LReader.ReadCloud(1, LCloud, LError) = rsReady) and
+        (LCloud.Sequence = 'crane'),
+        'Collect harmed retained published v3 cloud revision: ' + LError);
+    finally
+      LReader.Free;
+    end;
+    LReader := TArgoStore.Create(LManagerV3.ModelRoot, 'rev-v2', 8);
+    try
+      Check((LReader.FullValidation(LError) = rsReady) and
+        (not LReader.HasClouds),
+        'Collect harmed retained rollback v2 revision: ' + LError);
+    finally
+      LReader.Free;
+    end;
+
+    { 6. Default TRevisionArtifacts.WriteModel fails closed for clouds. }
+    Check(LBuilderV3.BuildModel(LSources, smRebuild, nil, LModel, LStats,
+      LError), LError);
+    LIslandOnly := TIslandOnlyArtifacts.Create;
+    try
+      Check(not LIslandOnly.WriteModel(LManagerV3.ModelRoot, 'muse-clouds-lc',
+        'blocked-v3', LModel, LError) and (LError <> ''),
+        'Base TRevisionArtifacts.WriteModel silently dropped clouds');
+    finally
+      LIslandOnly.Free;
+    end;
+  finally
+    LManagerExtra.Free;
+    LManagerV3.Free;
+    LManagerV2.Free;
+    LArtifacts.Free;
+    LBuilderExtra.Free;
+    LBuilderV3.Free;
+    LBuilderV2.Free;
+  end;
+end;
+
 begin
   if (ParamCount > 0) and (ParamStr(1) = '--hold-lock') then
   begin
@@ -1185,6 +1566,7 @@ begin
   RunLifecycle(ParamStr(1));
   CheckIdentityAndCounters(ParamStr(1) + '-identity');
   CheckIncrementalRetryAndCorruption(ParamStr(1) + '-retry-corrupt');
+  CheckCloudLifecycle(ParamStr(1) + '-clouds');
   CheckLongPaths(ParamStr(1) + '-long');
   WriteLn('PASS Muse revision lifecycle');
 end.

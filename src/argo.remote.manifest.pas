@@ -43,16 +43,14 @@ uses
 
 function KindName(const AKind: TArgoObjectKind): String;
 begin
-  if AKind = aokManifest then
-  begin
-    Result := 'manifest';
-  end
-  else if AKind = aokIndexPage then
-  begin
-    Result := 'index';
-  end
+  case AKind of
+    aokManifest:
+      Result := 'manifest';
+    aokIndexPage:
+      Result := 'index';
+    aokCloudPack:
+      Result := 'cloud';
   else
-  begin
     Result := 'island';
   end;
 end;

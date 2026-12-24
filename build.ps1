@@ -11,9 +11,9 @@ param(
   [switch] $Win64,
   [switch] $CompileScaleProbes,
   [string[]] $Tests = @(
-    'boundary', 'smoke', 'replay', 'benchmark', 'evidence', 'adaptive', 'ranking',
-    'argo', 'routing', 'collapse', 'sessions', 'pipeline', 'lifecycle',
-    'remote'
+    'boundary', 'smoke', 'replay', 'benchmark', 'evidence', 'adaptive',
+    'cloud', 'ranking', 'argo', 'routing', 'collapse', 'sessions', 'pipeline',
+    'lifecycle', 'remote'
   )
 )
 

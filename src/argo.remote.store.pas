@@ -92,6 +92,8 @@ begin
       Result := 'index';
     aokIsland:
       Result := 'island';
+    aokCloudPack:
+      Result := 'cloud';
   end;
 end;
 

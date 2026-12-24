@@ -863,6 +863,147 @@ begin
   end;
 end;
 
+procedure CheckCloudGuidedLookup;
+var
+  LActBase: TActivation;
+  LActCloud: TActivation;
+  LCloudLimits: TCloudLookupLimits;
+  LIndex: Integer;
+  LLimits: TLookupLimits;
+  LModel: TMuseModel;
+  LOptions: TGenerationOptions;
+  LPadding: RawByteString;
+  LPromptMarsh: RawByteString;
+  LPromptSite: RawByteString;
+  LReader: TMemoryModelReader;
+  LReplyMarsh: TReplyGraph;
+  LReplySite: TReplyGraph;
+  LSpan: RawByteString;
+  LDistractorCount: Integer;
+  LStart: Integer;
+  LWidth: Integer;
+begin
+  { Construct >70 prompt-matching interior distractor islands within a compact
+    12-byte padding block so island-only lookup at the default 64-island cap
+    starves target 'l', while cloud-guided lookup opens both distinguishing
+    targets inside 64 islands. }
+  LPadding := '0123456789AB';
+  LModel := Default(TMuseModel);
+  SetLength(LModel.Islands, 76);
+  for LIndex := 0 to High(LModel.Islands) do
+  begin
+    LModel.Islands[LIndex].Id := Cardinal(LIndex + 1);
+  end;
+  AddSpan(LModel.Islands[0], 'marsh');
+  AddSpan(LModel.Islands[1], 'site');
+  AddSpan(LModel.Islands[2], 'the crane ');
+  AddLink(LModel.Islands[2], 4, 'the crane ', '', 's', 5, 5);
+  AddLink(LModel.Islands[2], 5, 'the crane ', '', 'l', 5, 5);
+  AddSpan(LModel.Islands[3], 's');
+  AddSpan(LModel.Islands[4], 'l');
+  LDistractorCount := 0;
+  for LWidth := 1 to 10 do
+  begin
+    for LStart := 1 to Length(LPadding) - LWidth + 1 do
+    begin
+      if LDistractorCount >= 71 then
+      begin
+        Break;
+      end;
+      LSpan := Copy(LPadding, LStart, LWidth);
+      AddSpan(LModel.Islands[5 + LDistractorCount], LSpan);
+      Inc(LDistractorCount);
+    end;
+    if LDistractorCount >= 71 then
+    begin
+      Break;
+    end;
+  end;
+
+  SetLength(LModel.Clouds, 3);
+  LModel.Clouds[0].Id := 1;
+  LModel.Clouds[0].Level := 1;
+  LModel.Clouds[0].Kind := ckSequence;
+  LModel.Clouds[0].Sequence := 'marsh';
+  LModel.Clouds[0].Support := 10;
+  SetLength(LModel.Clouds[0].Members, 1);
+  LModel.Clouds[0].Members[0].Span := 'marsh';
+  LModel.Clouds[0].Members[0].IslandId := 1;
+  LModel.Clouds[0].Members[0].Ordinal := 0;
+
+  LModel.Clouds[1].Id := 2;
+  LModel.Clouds[1].Level := 1;
+  LModel.Clouds[1].Kind := ckSequence;
+  LModel.Clouds[1].Sequence := 'site';
+  LModel.Clouds[1].Support := 10;
+  SetLength(LModel.Clouds[1].Members, 1);
+  LModel.Clouds[1].Members[0].Span := 'site';
+  LModel.Clouds[1].Members[0].IslandId := 2;
+  LModel.Clouds[1].Members[0].Ordinal := 0;
+
+  LModel.Clouds[2].Id := 3;
+  LModel.Clouds[2].Level := 1;
+  LModel.Clouds[2].Kind := ckSequence;
+  LModel.Clouds[2].Sequence := 'the crane ';
+  LModel.Clouds[2].Support := 20;
+  SetLength(LModel.Clouds[2].Members, 1);
+  LModel.Clouds[2].Members[0].Span := 'the crane ';
+  LModel.Clouds[2].Members[0].IslandId := 3;
+  LModel.Clouds[2].Members[0].Ordinal := 0;
+  SetLength(LModel.Clouds[2].Links, 2);
+  LModel.Clouds[2].Links[0].ConditionCloud := 1;
+  LModel.Clouds[2].Links[0].TargetIsland := 4;
+  LModel.Clouds[2].Links[0].TargetSpan := 's';
+  LModel.Clouds[2].Links[0].Scope := clsPrompt;
+  LModel.Clouds[2].Links[0].Support := 10;
+  LModel.Clouds[2].Links[0].Trials := 10;
+  LModel.Clouds[2].Links[0].Weight := 900000;
+  LModel.Clouds[2].Links[0].Hard := True;
+
+  LModel.Clouds[2].Links[1].ConditionCloud := 2;
+  LModel.Clouds[2].Links[1].TargetIsland := 5;
+  LModel.Clouds[2].Links[1].TargetSpan := 'l';
+  LModel.Clouds[2].Links[1].Scope := clsPrompt;
+  LModel.Clouds[2].Links[1].Support := 10;
+  LModel.Clouds[2].Links[1].Trials := 10;
+  LModel.Clouds[2].Links[1].Weight := 900000;
+  LModel.Clouds[2].Links[1].Hard := True;
+
+  LPromptMarsh := 'marsh ' + LPadding + ' the crane ';
+  LPromptSite := 'site ' + LPadding + ' the crane ';
+  LLimits := DefaultLookupLimits;
+  LCloudLimits := DefaultCloudLookupLimits;
+  LReader := TMemoryModelReader.Create('cloud-lookup', 'v1', LModel, 10);
+  try
+    { 'l' does not appear in 'site ... the crane ', so island-only lookup at
+      cap=64 exhausts its reads on Depth=0 interior distractors before reaching
+      target island 5, whereas cloud-guided lookup opens target 5 inside 64. }
+    LActBase := Explore(LReader, LPromptSite, nil, nil, LLimits,
+      Default(TBridgeMask));
+    Check(LActBase.Limited and not HasIsland(LActBase, 5),
+      'Island-only baseline did not starve target under >64 distractors');
+
+    LActCloud := Explore(LReader, LPromptSite, nil, nil, LLimits,
+      Default(TBridgeMask), LCloudLimits, Default(TCloudMask));
+    Check((LActCloud.Reads <= LLimits.Islands) and HasIsland(LActCloud, 3) and
+      HasIsland(LActCloud, 5) and (LActCloud.Clouds.Reads > 0),
+      'Cloud-guided lookup failed to open site target inside 64 islands');
+
+    LOptions := DefaultGenerationOptions;
+    LOptions.CloudLookup := LCloudLimits;
+    LReplyMarsh := Generate(LReader, LPromptMarsh, nil, LOptions);
+    LReplySite := Generate(LReader, LPromptSite, nil, LOptions);
+    Check(LReplyMarsh.HasCandidate and (LReplyMarsh.Reason = grComplete) and
+      (LReplyMarsh.Output = 's') and (LReplyMarsh.Reads <= 64),
+      'Cloud-guided generation missed marsh target at cap=64');
+    Check(LReplySite.HasCandidate and (LReplySite.Reason = grComplete) and
+      (LReplySite.Output = 'l') and (LReplySite.Reads <= 64),
+      'Cloud-guided generation missed site target at cap=64');
+  finally
+    LReader.Free;
+  end;
+end;
+
 var
   LHashBefore: String;
   LRoot: String;
@@ -885,6 +1026,7 @@ begin
   CheckTopologyInvariance(LRoot);
   CheckRouting(LRoot);
   CheckCostsAndBounds(LRoot);
+  CheckCloudGuidedLookup;
   Check(ArtifactsDigest(LRoot) = LHashBefore,
     'Routing changed a persisted model artifact hash');
   WriteLn('PASS Muse adaptive lookup through Argo');

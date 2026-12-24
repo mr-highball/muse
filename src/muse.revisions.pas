@@ -44,6 +44,10 @@ type
     WorkersUsed: Integer;
     InternalStops: Int64;
     EvidenceBytes: Int64;
+    CloudCount: Integer;
+    CloudLinkCount: Integer;
+    PrunedClouds: Int64;
+    PrunedCloudLinks: Int64;
   end;
 
   IRevisionBuildControl = interface
@@ -58,12 +62,17 @@ type
     function Build(const ASources: TRevisionSources; const AMode: TStageMode;
       const AControl: IRevisionBuildControl; out AIslands: TMuseIslands;
       out AStats: TRevisionBuildStats; out AError: String): Boolean; virtual; abstract;
+    function BuildModel(const ASources: TRevisionSources; const AMode: TStageMode;
+      const AControl: IRevisionBuildControl; out AModel: TMuseModel;
+      out AStats: TRevisionBuildStats; out AError: String): Boolean; virtual;
   end;
 
   TRevisionArtifacts = class abstract
   public
     function WriteModel(const ARoot, AModelId, ARevisionId: String;
-      const AIslands: TMuseIslands; out AError: String): Boolean; virtual; abstract;
+      const AIslands: TMuseIslands; out AError: String): Boolean; overload; virtual; abstract;
+    function WriteModel(const ARoot, AModelId, ARevisionId: String;
+      const AModel: TMuseModel; out AError: String): Boolean; overload; virtual;
     function RevisionExists(const ARoot, ARevisionId: String): Boolean; virtual; abstract;
     function ValidateRevision(const ARoot, ARevisionId: String;
       out AError: String): Boolean; virtual; abstract;
@@ -429,6 +438,27 @@ begin
   end;
 end;
 
+function TRevisionBuilder.BuildModel(const ASources: TRevisionSources;
+  const AMode: TStageMode; const AControl: IRevisionBuildControl;
+  out AModel: TMuseModel; out AStats: TRevisionBuildStats;
+  out AError: String): Boolean;
+begin
+  AModel := Default(TMuseModel);
+  Result := Build(ASources, AMode, AControl, AModel.Islands, AStats, AError);
+end;
+
+function TRevisionArtifacts.WriteModel(const ARoot, AModelId,
+  ARevisionId: String; const AModel: TMuseModel;
+  out AError: String): Boolean;
+begin
+  if Length(AModel.Clouds) > 0 then
+  begin
+    AError := 'Revision artifact store does not support cloud models';
+    Exit(False);
+  end;
+  Result := WriteModel(ARoot, AModelId, ARevisionId, AModel.Islands, AError);
+end;
+
 constructor TRevisionManager.Create(const AServiceRoot, AModelId: String;
   const ABuilder: TRevisionBuilder; const AArtifacts: TRevisionArtifacts;
   const ASourceStore: IRevisionSourceStore);
@@ -613,6 +643,46 @@ begin
           Exit(False);
         end;
       end;
+      if LLines.IndexOfName('cloud_count') >= 0 then
+      begin
+        AInfo.Stats.CloudCount :=
+          ParseInteger(LLines.Values['cloud_count'], 'cloud count');
+        if AInfo.Stats.CloudCount < 0 then
+        begin
+          AError := 'Invalid cloud count';
+          Exit(False);
+        end;
+      end;
+      if LLines.IndexOfName('cloud_link_count') >= 0 then
+      begin
+        AInfo.Stats.CloudLinkCount :=
+          ParseInteger(LLines.Values['cloud_link_count'], 'cloud link count');
+        if AInfo.Stats.CloudLinkCount < 0 then
+        begin
+          AError := 'Invalid cloud link count';
+          Exit(False);
+        end;
+      end;
+      if LLines.IndexOfName('pruned_clouds') >= 0 then
+      begin
+        AInfo.Stats.PrunedClouds :=
+          ParseInt64(LLines.Values['pruned_clouds'], 'pruned clouds');
+        if AInfo.Stats.PrunedClouds < 0 then
+        begin
+          AError := 'Invalid pruned cloud count';
+          Exit(False);
+        end;
+      end;
+      if LLines.IndexOfName('pruned_cloud_links') >= 0 then
+      begin
+        AInfo.Stats.PrunedCloudLinks :=
+          ParseInt64(LLines.Values['pruned_cloud_links'], 'pruned cloud links');
+        if AInfo.Stats.PrunedCloudLinks < 0 then
+        begin
+          AError := 'Invalid pruned cloud link count';
+          Exit(False);
+        end;
+      end;
       LAdditionCount := 0;
       AHasAdditions := LLines.IndexOfName('addition_count') >= 0;
       if AHasAdditions then
@@ -757,6 +827,10 @@ begin
     LLines.Values['workers_used'] := IntToStr(AStats.WorkersUsed);
     LLines.Values['internal_stops'] := IntToStr(AStats.InternalStops);
     LLines.Values['evidence_bytes'] := IntToStr(AStats.EvidenceBytes);
+    LLines.Values['cloud_count'] := IntToStr(AStats.CloudCount);
+    LLines.Values['cloud_link_count'] := IntToStr(AStats.CloudLinkCount);
+    LLines.Values['pruned_clouds'] := IntToStr(AStats.PrunedClouds);
+    LLines.Values['pruned_cloud_links'] := IntToStr(AStats.PrunedCloudLinks);
     LLines.Values['addition_count'] := IntToStr(Length(AAdditions));
     for LSource in AAdditions do
     begin
@@ -1176,7 +1250,7 @@ var
   LHasAdditions: Boolean;
   LMatchesSources: Boolean;
   LDefault: String;
-  LIslands: TMuseIslands;
+  LModel: TMuseModel;
   LError: String;
   LCleanup: String;
   LSource: Integer;
@@ -1328,8 +1402,8 @@ begin
         AReceipt.Message := 'Staging cancelled before learning';
         Exit;
       end;
-      if not FBuilder.Build(LSelection, ARequest.Mode, ARequest.Control, LIslands,
-          AReceipt.Stats, LError) then
+      if not FBuilder.BuildModel(LSelection, ARequest.Mode, ARequest.Control,
+          LModel, AReceipt.Stats, LError) then
       begin
         if (ARequest.Control <> nil) and ARequest.Control.Cancelled then
         begin
@@ -1360,7 +1434,7 @@ begin
         end;
       end;
       if not FArtifacts.WriteModel(FRoot, FModelId, ARequest.RevisionId,
-          LIslands, LError) then
+          LModel, LError) then
       begin
         AReceipt.Status := ssStoreFailed;
         AReceipt.Message := LError;
