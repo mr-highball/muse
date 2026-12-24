@@ -1,0 +1,296 @@
+# Muse native service and built-in accounts (M13)
+
+The M13 service wraps `muse.model`, `muse.clouds`, `muse.generation` and
+`muse.context` over pinned Argo v2 and v3 readers behind built-in accounts,
+owner-scoped conversations, an ACID durable store and an explicit loopback
+HTTP wire contract. The browser UI (M14–M16 Nyx) consumes this contract
+without ever touching Argo storage directly.
+
+## Architecture and dependency boundary
+
+- `src/muse.service.crypto.pas` — pure Pascal RFC 7693 BLAKE2b, RFC 9106
+  Argon2id v1.3 (`TArgon2idPasswordHasher`, default OWASP `m=19456, t=2, p=1`,
+  PHC string encoding), OS CSPRNG (`BCryptGenRandom` on Windows,
+  `/dev/urandom` on POSIX), SHA-256 session token digests and constant-time
+  comparisons.
+- `src/muse.service.store.pas` — single-transaction durable binary store
+  (`MUSESVC1` + trailing SHA-256 integrity envelope), protected by an OS file
+  lease (`muse.lifecycle.lock`) and atomic temp-file + flush + replace writes.
+- `src/muse.service.pas` — `TMuseService` core implementing accounts, roles,
+  session invalidation, per-model manager/Argo root registration, owner-scoped
+  branches and turns, atomic turn commit with idempotent `request_id`, lossless
+  v3/v4/v5 checkpoint import/export and admin orphan-pin recovery. Free of HTTP,
+  UI and WFC imports.
+- `src/muse.service.http.pas` — `TMuseServiceHttpHandler`,
+  `TMuseServiceHttpServer` and `TMuseServiceHttpClient` implementing the
+  loopback JSON + Base64 wire contract. Only `src/argo.remote.server.pas` and
+  `src/muse.service.http.pas` are allowed to import `httpdefs`/`fphttpserver`
+  under `src/`.
+- `tools/muse.serviced.lpr` — standalone loopback HTTP service daemon binding
+  strictly to `127.0.0.1`.
+
+## Security, accounts and ownership
+
+1. **One-time local admin bootstrap.** `POST /v1/bootstrap-admin` (or CLI flags
+   `--bootstrap-admin` + `--bootstrap-password-file`) initializes the first
+   administrator account once. Any second bootstrap attempt returns
+   `409 Conflict` (`status: "conflict"`).
+2. **Passwords and sessions.** Passwords are stored exclusively as salted
+   Argon2id PHC strings. Login sessions issue 256-bit random bearer tokens and
+   persist only their SHA-256 digests paired with the account's `session_epoch`.
+   Sign-out revokes that session; password reset, role changes and account
+   disablement increment `session_epoch`, immediately invalidating all prior
+   sessions without deleting any saved branches, turns or checkpoints.
+3. **Authorization before resolution.** Every branch, turn, history, diagnostic
+   and `ctx-*` checkpoint operation authorizes ownership against the signed-in
+   caller before resolving or disclosing whether a handle exists. Foreign and
+   nonexistent handles both return `403 Forbidden` with the exact same opaque
+   error message (`"Resource is not accessible for this account"`).
+4. **Administrator isolation.** Administrative privileges authorize account
+   management, model registration and orphan-pin recovery only. Administrators
+   have **zero** access to another user's private branches, turns, reply graphs,
+   history, diagnostics or checkpoints.
+5. **Server-side secrets and paths.** Credentials, Argon2id password hashes,
+   bearer token digests, Argo peer credentials and local filesystem paths
+   (`ServiceRoot`, `ManagerRoot`, `ArgoRoot`) stay strictly server-side and are
+   never emitted on the wire.
+6. **Loopback transport.** `TMuseServiceHttpServer` and `muse.serviced` bind
+   only to `127.0.0.1`. `TMuseServiceHttpClient` accepts only
+   `http://127.0.0.1:<port>` or `http://localhost:<port>`, disables HTTP
+   redirects and enforces bounded response streams.
+
+## Wire protocol and binary framing
+
+Every HTTP request must carry `X-Muse-Protocol: 1`. Every JSON response sets
+`Cache-Control: no-store`, `Content-Type: application/json; charset=utf-8` and
+`X-Muse-Protocol: 1`, and includes explicit `"status"` and `"error"` fields.
+No Pascal pointers or raw records appear on the wire.
+
+All raw byte payloads (`PromptBytes`, `ReplyBytes`, `TReplyNode` spans and
+Context snapshots) are transported as RFC 4648 Base64 paired with an explicit
+nonnegative integer `byte_length` (or `reply_byte_length`).
+
+- Empty frames (`byte_length: 0`, `payload_base64: ""`) are preserved as valid
+  zero-byte inputs and outputs.
+- All 256 byte values (`0x00..0xFF`), including embedded NULs and invalid UTF-8
+  sequences (such as `tests/fixtures/bytes.md`), round-trip verbatim.
+- Any missing, negative, non-integer or mismatched `byte_length`, or invalid
+  Base64 string, is rejected cleanly with `400 Bad Request`
+  (`status: "invalid_request"`) before invoking inference or mutating state.
+- Every generation request binds an exact `model_id` and `revision_id`; a
+  missing revision returns `404 Not Found` (`status: "not_found"`) and never
+  falls back silently to a default revision.
+
+### Status mapping
+
+| `TServiceStatus` | Wire `"status"` | HTTP code |
+| --- | --- | --- |
+| `ssOk` | `"ok"` | `200` |
+| `ssInvalidRequest` | `"invalid_request"` | `400` |
+| `ssUnauthorized` | `"unauthorized"` | `401` |
+| `ssForbidden` | `"forbidden"` | `403` |
+| `ssNotFound` | `"not_found"` | `404` |
+| `ssConflict` | `"conflict"` | `409` |
+| `ssIncompatible` | `"incompatible"` | `422` |
+| `ssNoCandidate` | `"no_candidate"` | `422` |
+| `ssUnavailable` | `"unavailable"` | `503` |
+| `ssDamaged` | `"damaged"` | `500` |
+| `ssInternalError` | `"internal_error"` | `500` |
+
+### Endpoints
+
+| Method | Path | Auth | Purpose |
+| --- | --- | --- | --- |
+| `GET` | `/v1/health` | None | Protocol readiness probe (`status`, `protocol`) |
+| `POST` | `/v1/bootstrap-admin` | Local one-time | Create initial administrator account |
+| `POST` | `/v1/auth/sign-in` | Credentials | Verify Argon2id password, issue bearer token |
+| `POST` | `/v1/auth/sign-out` | Bearer | Revoke current session token |
+| `GET` | `/v1/auth/me` | Bearer | Return caller's public account metadata |
+| `POST` | `/v1/admin/accounts` | Admin | Create ordinary (`user`) or `admin` account |
+| `GET` | `/v1/admin/accounts` | Admin | List accounts (never exposes password hashes) |
+| `POST` | `/v1/admin/accounts/reset-password` | Admin | Reset password and invalidate sessions |
+| `POST` | `/v1/admin/accounts/role` | Admin | Change role and invalidate prior sessions |
+| `POST` | `/v1/admin/accounts/enabled` | Admin | Enable/disable account and invalidate sessions |
+| `POST` | `/v1/admin/models` | Admin | Register `(model_id, manager_root, argo_root)` |
+| `POST` | `/v1/admin/pins/recover` | Admin | Audited orphan-pin recovery and reconciliation |
+| `GET` | `/v1/models` | Bearer | List registered models and revision IDs (no paths) |
+| `POST` | `/v1/branches` | Bearer | Create an owner-scoped conversation branch |
+| `GET` | `/v1/branches` | Bearer | List caller-owned branches only |
+| `POST` | `/v1/branches/get` | Bearer | Fetch one caller-owned branch (`branch_id`) |
+| `POST` | `/v1/branches/turns` | Bearer | List turns in one caller-owned branch |
+| `POST` | `/v1/turns/get` | Bearer | Fetch one caller-owned turn, graph and diagnostics |
+| `POST` | `/v1/generate` | Bearer | Run pinned Argo v2/v3 start, continue or rebind |
+| `POST` | `/v1/checkpoints/import` | Bearer | Import validated Context v3/v4/v5 checkpoint |
+| `POST` | `/v1/checkpoints/export` | Bearer | Export lossless checkpoint by `turn_id`/`graph_ref` |
+
+## Outcome, atomicity and durability
+
+Generation outcomes follow the
+[context outcome contract](context.md#outcome-and-persistence-contract):
+
+- **Atomic commit & idempotent retry.** On `csReady`, the immutable turn,
+  authored prompt/reply bytes, full `TReplyGraph` (including cloud bindings and
+  diagnostics), generation options, snapshot checkpoint and branch tip update
+  commit together in one locked store transaction. If commit fails midway, the
+  prior parent and branch tip remain untouched and resumable; retrying with the
+  same `request_id` commits once (`idempotent_replay: false`), and subsequent
+  replays return the exact committed turn (`idempotent_replay: true`) with zero
+  duplication. Reusing `request_id` with different parameters returns
+  `409 Conflict`.
+- **Completed empty output vs hard state exhaustion.** A completed empty answer
+  returns `200 OK` with `status: "ok"`, `committed: true`, `has_candidate: true`,
+  `reason: "complete"`, `reply_byte_length: 0`, `reply_base64: ""`. Hard WFC
+  cloud state exhaustion (`max_active_states: 1`) returns `422` with
+  `status: "no_candidate"`, `committed: false`, `has_candidate: false`,
+  `reason: "budget"`, `diagnostic.generation.budget: "extent"`,
+  `diagnostic.generation.search_limited: true`, `graph.cloud_limited: true` and
+  zero graph nodes.
+- **Mid-turn unavailable storage.** When a later read returns `rsUnavailable`
+  after a valid partial candidate was formed, the service commits the exact
+  best-effort bytes with `reason: "unavailable"`,
+  `diagnostic.generation.lookup_unavailable: true` and
+  `diagnostic.generation.read_status: "unavailable"` on the requested revision
+  without repinning.
+- **Lossless v3/v4/v5 checkpoints.** Importing an authentic Context v3 (`513 B`)
+  or v4 (`565 B`) checkpoint preserves its exact canonical wire bytes and
+  `ctx-*` digest on export. Continuing from a v3/v4 checkpoint publishes a
+  Context v5 child referencing the unchanged parent digest across restarts.
+- **Audited orphan-pin recovery.** `POST /v1/admin/pins/recover` returns the
+  exact `TArgoRecoveryOutcome` (`failed_before_removal`,
+  `removed_pending_audit`, `recovered`, `reconciled`, `already_recovered`). A
+  completion-audit flush failure after pin deletion returns HTTP `500` with
+  `outcome: "removed_pending_audit"` until retried and reconciled.
+
+## Synthetic example exchanges
+
+### 1. Local admin bootstrap and sign-in
+
+```http
+POST /v1/bootstrap-admin HTTP/1.1
+Host: 127.0.0.1:45101
+X-Muse-Protocol: 1
+Content-Type: application/json; charset=utf-8
+
+{"username":"admin","password":"Synthetic#Admin!Password"}
+```
+
+```json
+{
+  "status": "ok",
+  "error": "",
+  "account": {
+    "id": 1,
+    "username": "admin",
+    "role": "admin",
+    "enabled": true,
+    "session_epoch": 1,
+    "created_utc": 1766592000
+  }
+}
+```
+
+### 2. Generation with explicit `byte_length` and Base64 payload
+
+```http
+POST /v1/generate HTTP/1.1
+Host: 127.0.0.1:45101
+X-Muse-Protocol: 1
+Authorization: Bearer <opaque-session-token>
+Content-Type: application/json; charset=utf-8
+
+{
+  "branch_id": "branch_1",
+  "parent_turn_id": "turn_1",
+  "request_id": "req_demo_001",
+  "model_id": "v2-alpha",
+  "revision_id": "rev1",
+  "byte_length": 4,
+  "payload_base64": "ZGF3bg==",
+  "use_options": true,
+  "options": {
+    "seed": 42,
+    "max_rounds": 16,
+    "max_bytes": 256,
+    "max_backtracks": 64
+  }
+}
+```
+
+```json
+{
+  "status": "ok",
+  "error": "",
+  "committed": true,
+  "idempotent_replay": false,
+  "turn_id": "turn_2",
+  "branch_id": "branch_1",
+  "parent_turn_id": "turn_1",
+  "model_id": "v2-alpha",
+  "revision_id": "rev1",
+  "graph_ref": "ctx-...",
+  "parent_graph_ref": "ctx-...",
+  "snapshot_version": 5,
+  "reply_byte_length": 1,
+  "reply_base64": "WA==",
+  "has_candidate": true,
+  "reason": "complete"
+}
+```
+
+### 3. Mismatched `byte_length` rejection
+
+```http
+POST /v1/generate HTTP/1.1
+Host: 127.0.0.1:45101
+X-Muse-Protocol: 1
+Authorization: Bearer <opaque-session-token>
+Content-Type: application/json; charset=utf-8
+
+{
+  "model_id": "v2-alpha",
+  "revision_id": "rev1",
+  "byte_length": 5,
+  "payload_base64": "YmFzZQ=="
+}
+```
+
+```json
+{
+  "status": "invalid_request",
+  "error": "Declared byte_length disagrees with decoded payload length"
+}
+```
+
+### 4. Opaque cross-user / admin private-graph denial
+
+```http
+POST /v1/turns/get HTTP/1.1
+Host: 127.0.0.1:45101
+X-Muse-Protocol: 1
+Authorization: Bearer <admin-or-bob-token>
+Content-Type: application/json; charset=utf-8
+
+{"turn_id":"turn_2"}
+```
+
+```json
+{
+  "status": "forbidden",
+  "error": "Resource is not accessible for this account"
+}
+```
+
+## Running the CLI daemon and M13 acceptance test
+
+```powershell
+# Run the full M13 acceptance suite (compiles muse.serviced and tests Win32/Win64)
+./build.ps1 -Rebuild -Tests accounts
+./build.ps1 -Rebuild -Win64 -Tests accounts
+
+# Start the loopback daemon directly
+./build/native/3.3.1/x86_64-win64/bin/muse.serviced.exe `
+  --root E:\muse-service-data `
+  --port 45101 `
+  --bootstrap-admin admin `
+  --bootstrap-password-file E:\secrets\admin-bootstrap.txt
+```

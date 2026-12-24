@@ -1,8 +1,10 @@
 # Muse
 
 Muse is a native Free Pascal experiment in learning structure from raw bytes
-and resolving linked graphs with Wave Function Collapse. This is the first
-native draft through M12. The browser service and Nyx harness are future work.
+and resolving linked graphs with Wave Function Collapse. This is the native
+draft through M13 (core learning, Argo local/remote storage, bounded graph-edit
+evidence and the native account-scoped HTTP service). The Nyx browser UI
+(M14–M19) is future work.
 
 ## Where to start a review
 
@@ -25,9 +27,11 @@ process has no training input.
 | G01 | [Joint constraints on fixed paths](docs/propagation.md) | `propagation,learnedpaths` |
 | G02 | [Withheld combinations and byte analogies](docs/composition.md) | `composition` (optional) |
 | G02 | [Learned transformations and WFC controls](docs/transformations.md) | `transforms` (optional) |
+| G02 | [Bounded disk-backed graph-edit evidence and 3-decoder comparison](docs/edits.md) | `edit,editcompare` |
 | M10 | [Explicit snapshots and sessions](docs/context.md) | `sessions,pipeline` |
 | M11 | [Incremental learning, publication and retention](docs/revisions.md) | `lifecycle` |
 | M12 | [Authenticated peer transport](docs/remote.md) | `remote` |
+| M13 | [Native loopback service, built-in accounts and ACID branch store](docs/service.md) | `accounts` |
 
 The learner streams independent byte sources with bounded evidence tables.
 Explicit learning (`muse.learn.v6.1` plus `muse.clouds.v2`) can consolidate or
@@ -57,8 +61,9 @@ The script resolves `fpc` from PATH. Set `FPC` or supply `-Compiler` to select
 another executable. The explicit parameter takes precedence. In a Git checkout
 the build checks the WFC revision against the repository's gitlink.
 
-The default build runs eighteen native test programs with assertions, range,
-overflow and I/O checks. Use `-Rebuild` to recompile every program and its
+The default build runs twenty-one native test programs with assertions, range,
+overflow and I/O checks, and compiles `muse.atlas` and the `muse.serviced`
+loopback daemon. Use `-Rebuild` to recompile every program and its
 units from source. `-Win64` requires an installed Windows x64 FPC target.
 Add `-CompileScaleProbes` to compile the four optional measurement tools.
 Run a subset during iteration from PowerShell.
@@ -67,13 +72,16 @@ Run a subset during iteration from PowerShell.
 ./build.ps1 -Rebuild -Win64
 ./build.ps1 -Tests boundary,smoke,replay,benchmark
 ./build.ps1 -Tests nextbyte,propagation,learnedpaths -CompileScaleProbes
+./build.ps1 -Tests edit,editcompare
 ./build.ps1 -Tests stopping,composition
 ./build.ps1 -Tests transforms
 ./build.ps1 -Tests sessions,pipeline
 ./build.ps1 -Tests remote
+./build.ps1 -Tests accounts
 ```
 
-The remote check starts and stops a loopback Argo peer on this machine.
+The `remote` check starts and stops a loopback Argo peer on this machine, and
+`accounts` compiles and exercises `muse.serviced` over `127.0.0.1`.
 The native build needs the FPC units for hashing, file access and HTTP.
 A failed compile or test stops the command. Generated units, executables
 and replay receipts go under `build/native/<compiler-version>/<cpu>-<os>/`.
@@ -81,17 +89,26 @@ Each run has its own `checks/<id>/` subdirectory. No external corpus is needed.
 
 ## Native interface
 
-The future service contract uses `muse.model`, `muse.clouds`, `muse.generation`
-and `muse.context` over Argo v2/v3 revisions. For prediction, pass a
-revision-pinned [reader](src/muse.model.pas) to
+The native M13 service ([docs/service.md](docs/service.md)) wraps `muse.model`,
+`muse.clouds`, `muse.generation` and `muse.context` over Argo v2/v3 revisions.
+For prediction, pass a revision-pinned [reader](src/muse.model.pas) to
 [Generate](src/muse.generation.pas), [StartContext](src/muse.context.pas) or
 [ContinueContext](src/muse.context.pas). `TMuseModel` carries islands and
 optional clouds (`src/muse.clouds.pas` for sequence/context discovery and
 matching), and Argo v3 indexes clouds independently of island packs while
-keeping v2 revisions readable. Use `DefaultGenerationOptions` to set the
-initial work limits. The byte strings in those APIs are length-delimited
-`RawByteString` values. Check both `HasCandidate` and `Reason`. A limited reply
-can still have useful bytes. Only explicit learning creates model evidence.
+keeping v2 revisions readable. [muse.edits](src/muse.edits.pas)
+([docs/edits.md](docs/edits.md)) adds a public, WFC-independent, bounded
+disk-backed graph-edit evidence index (`edits.index`) per revision without
+retaining raw training records. The service layer exposes `muse.service`,
+`muse.service.crypto` and `muse.service.store` (WFC-free and HTTP-free core
+accounts, Argon2id hashing, owner-before-resolution authorization and ACID
+`MUSESVC1` storage), paired with the loopback HTTP/JSON+Base64 adapter in
+[muse.service.http](src/muse.service.http.pas) and the standalone
+[muse.serviced](tools/muse.serviced.lpr) daemon binary. Use
+`DefaultGenerationOptions` to set the initial work limits. The byte strings in
+those APIs are length-delimited `RawByteString` values. Check both
+`HasCandidate` and `Reason`. A limited reply can still have useful bytes. Only
+explicit learning creates model evidence.
 
 The [muse.core](src/muse.core.pas) probes below check byte handling and solver
 wiring independently of inference. The probe's search-limit status is a

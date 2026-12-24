@@ -13,7 +13,8 @@ param(
   [string[]] $Tests = @(
     'boundary', 'smoke', 'replay', 'benchmark', 'evidence', 'adaptive',
     'cloud', 'ranking', 'argo', 'routing', 'collapse', 'sessions', 'pipeline',
-    'lifecycle', 'remote', 'nextbyte', 'propagation', 'learnedpaths'
+    'lifecycle', 'remote', 'nextbyte', 'propagation', 'learnedpaths',
+    'edit', 'editcompare', 'accounts'
   )
 )
 
@@ -86,7 +87,8 @@ try {
         }
         & $executable verify "$run/replay.txt"
       }
-      { $_ -in 'argo', 'routing', 'collapse', 'benchmark', 'learnedpaths', 'transforms' } {
+      { $_ -in 'argo', 'routing', 'collapse', 'benchmark', 'learnedpaths',
+          'transforms', 'edit', 'editcompare' } {
         & $executable "$run/$test"
       }
       'sessions' {
@@ -119,6 +121,13 @@ try {
         }
         & $executable "$run/remote" "./$bin/argo.peer$suffix"
       }
+      'accounts' {
+        & $fpc.Source @options 'tools/muse.serviced.lpr'
+        if ($LASTEXITCODE -ne 0) {
+          throw 'Compilation of muse.serviced failed.'
+        }
+        & $executable "$run/accounts" "./$bin/muse.serviced$suffix"
+      }
       default {
         & $executable
       }
@@ -130,6 +139,9 @@ try {
   $tools = @()
   if (Test-Path -LiteralPath 'tools/muse.atlas.lpr' -PathType Leaf) {
     $tools += 'muse.atlas'
+  }
+  if (Test-Path -LiteralPath 'tools/muse.serviced.lpr' -PathType Leaf) {
+    $tools += 'muse.serviced'
   }
   if ($CompileScaleProbes) {
     $tools += 'muse.scale', 'muse.stage-scale', 'argo.scale', 'muse.predict'
