@@ -117,7 +117,7 @@ field empty. Decode and `TContextStore.Add` recompute it. They also reject:
 Earlier snapshot versions below version 3 are intentionally not interpreted
 because they lack fields required to prove the current invariants. A service
 upgrading pre-v3 data should replay its original authored turns against a pinned
-revision and publish a new version 4 snapshot.
+revision and publish a new version 5 snapshot.
 
 Snapshots and store reads are deep copies, so sibling branches cannot mutate a
 parent or one another. The in-memory store is neither an account boundary nor

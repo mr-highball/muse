@@ -127,7 +127,7 @@ budget comparable to Muse. It was developed after observing the native
 failures. Its success demonstrates usable structure on these examples.
 It provides no evidence of general question answering or WFC composition.
 
-**Next experiment.** Trace the candidate set immediately before collapse.
+**[Follow-up experiment](transformations.md).** Trace the candidate set immediately before collapse.
 Check whether each of the two correct fields is independently available,
 whether they can occupy the same path and whether ranking then prefers
 a stored pair. If a field is missing, test a graph proposal supported by

@@ -18,6 +18,7 @@ uses
   muse.analogies,
   muse.checks,
   muse.clouds,
+  muse.compositioncases,
   muse.continuation,
   muse.generation,
   muse.learning,
@@ -26,25 +27,10 @@ uses
   muse.outcomes;
 
 const
-  CFactorCount = 4;
-  CRepeats = 2;
   CSeeds = 2;
 
 type
-  TDomain = (cdStructured, cdQuestion, cdBinary);
   TMode = (cmIslands, cmHints, cmScoring, cmWfc, cmWide);
-  TCombination = record
-    Prompt: RawByteString;
-    Output: RawByteString;
-    First: RawByteString;
-    Second: RawByteString;
-  end;
-  TMatrix = array[0..CFactorCount - 1, 0..CFactorCount - 1] of TCombination;
-  TTraining = record
-    Bytes: TMuseSpans;
-    Prompts: TMuseSpans;
-    Outputs: TMuseSpans;
-  end;
   TModeTotals = record
     Runs: Integer;
     Exact: Integer;
@@ -127,96 +113,6 @@ end;
 function SeedAt(const AIndex: Integer): Cardinal;
 begin
   Result := Cardinal((QWord(AIndex) * 2654435761) and $FFFFFFFF);
-end;
-
-procedure BuildMatrix(const ADomain: TDomain; out AMatrix: TMatrix);
-const
-  CTags: array[0..CFactorCount - 1] of RawByteString = ('A', 'B', 'C', 'D');
-  CColors: array[0..CFactorCount - 1] of RawByteString =
-    ('red', 'blue', 'gold', 'cyan');
-  CThings: array[0..CFactorCount - 1] of RawByteString =
-    ('Sky', 'Ocean', 'Grass', 'Snow');
-  CAnswers: array[0..CFactorCount - 1] of RawByteString =
-    ('blue', 'deep', 'green', 'white');
-  CPlaces: array[0..CFactorCount - 1] of RawByteString =
-    ('Coal', 'Milk', 'Sun', 'Night');
-  CQualities: array[0..CFactorCount - 1] of RawByteString =
-    ('black', 'pale', 'bright', 'dark');
-var
-  LFirst: Integer;
-  LSecond: Integer;
-begin
-  AMatrix := Default(TMatrix);
-  for LFirst := 0 to CFactorCount - 1 do
-  begin
-    for LSecond := 0 to CFactorCount - 1 do
-    begin
-      case ADomain of
-        cdStructured:
-        begin
-          AMatrix[LFirst, LSecond].Prompt := 'M:' + CTags[LFirst] + '+' +
-            CColors[LSecond] + '=>';
-          AMatrix[LFirst, LSecond].Output := '<' + CTags[LFirst] + '>' +
-            CColors[LSecond] + '</' + CTags[LFirst] + '>';
-          AMatrix[LFirst, LSecond].First := CTags[LFirst];
-          AMatrix[LFirst, LSecond].Second := CColors[LSecond];
-        end;
-        cdQuestion:
-        begin
-          AMatrix[LFirst, LSecond].Prompt := 'Q:' + CThings[LFirst] + '+' +
-            CPlaces[LSecond] + '?=>';
-          AMatrix[LFirst, LSecond].Output := CAnswers[LFirst] + '|' +
-            CQualities[LSecond];
-          AMatrix[LFirst, LSecond].First := CAnswers[LFirst];
-          AMatrix[LFirst, LSecond].Second := CQualities[LSecond];
-        end;
-        cdBinary:
-        begin
-          AMatrix[LFirst, LSecond].Prompt := #$F0 +
-            AnsiChar($10 + LFirst) + AnsiChar($20 + LSecond) + #$7E;
-          AMatrix[LFirst, LSecond].Output := #$AA +
-            AnsiChar($40 + LFirst) + AnsiChar($50 + LSecond) + #$55;
-          AMatrix[LFirst, LSecond].First := AnsiChar($40 + LFirst);
-          AMatrix[LFirst, LSecond].Second := AnsiChar($50 + LSecond);
-        end;
-      end;
-    end;
-  end;
-end;
-
-procedure BuildTraining(const AMatrix: TMatrix; const ASplit: Integer;
-  out ATraining: TTraining);
-var
-  LFirst: Integer;
-  LIndex: Integer;
-  LRepeat: Integer;
-  LSecond: Integer;
-begin
-  ATraining := Default(TTraining);
-  SetLength(ATraining.Bytes, 12 * CRepeats);
-  SetLength(ATraining.Prompts, 12);
-  SetLength(ATraining.Outputs, 12);
-  LIndex := 0;
-  for LFirst := 0 to CFactorCount - 1 do
-  begin
-    for LSecond := 0 to CFactorCount - 1 do
-    begin
-      if ((ASplit = 0) and (LSecond = LFirst)) or
-        ((ASplit = 1) and (LSecond = CFactorCount - 1 - LFirst)) then
-      begin
-        Continue;
-      end;
-      ATraining.Prompts[LIndex div CRepeats] := AMatrix[LFirst, LSecond].Prompt;
-      ATraining.Outputs[LIndex div CRepeats] := AMatrix[LFirst, LSecond].Output;
-      for LRepeat := 0 to CRepeats - 1 do
-      begin
-        ATraining.Bytes[LIndex] := AMatrix[LFirst, LSecond].Prompt +
-          AMatrix[LFirst, LSecond].Output;
-        Inc(LIndex);
-      end;
-    end;
-  end;
-  Check(LIndex = Length(ATraining.Bytes), 'Training matrix size changed');
 end;
 
 function ContainsSpan(const AValues: TMuseSpans;
@@ -385,31 +281,6 @@ begin
     end;
   end;
   Result := False;
-end;
-
-procedure PermuteBinaryMatrix(var AMatrix: TMatrix);
-var
-  LFirst: Integer;
-  LSecond: Integer;
-begin
-  for LFirst := 0 to CFactorCount - 1 do
-  begin
-    for LSecond := 0 to CFactorCount - 1 do
-    begin
-      AMatrix[LFirst, LSecond].Prompt[2] :=
-        AnsiChar($30 + CFactorCount - 1 - LFirst);
-      AMatrix[LFirst, LSecond].Prompt[3] :=
-        AnsiChar($60 + ((LSecond + 1) mod CFactorCount));
-      AMatrix[LFirst, LSecond].Output[2] :=
-        AnsiChar($70 + CFactorCount - 1 - LFirst);
-      AMatrix[LFirst, LSecond].Output[3] :=
-        AnsiChar($90 + ((LSecond + 1) mod CFactorCount));
-      AMatrix[LFirst, LSecond].First :=
-        AMatrix[LFirst, LSecond].Output[2];
-      AMatrix[LFirst, LSecond].Second :=
-        AMatrix[LFirst, LSecond].Output[3];
-    end;
-  end;
 end;
 
 procedure Observe(const ADomain: TDomain; const AMatrix: TMatrix;

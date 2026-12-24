@@ -86,7 +86,7 @@ try {
         }
         & $executable verify "$run/replay.txt"
       }
-      { $_ -in 'argo', 'routing', 'collapse', 'benchmark', 'learnedpaths' } {
+      { $_ -in 'argo', 'routing', 'collapse', 'benchmark', 'learnedpaths', 'transforms' } {
         & $executable "$run/$test"
       }
       'sessions' {

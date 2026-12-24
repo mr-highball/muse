@@ -24,12 +24,13 @@ process has no training input.
 | M09 | [Iterative collapse and partial replies](docs/generation.md) | `collapse` |
 | G01 | [Joint constraints on fixed paths](docs/propagation.md) | `propagation,learnedpaths` |
 | G02 | [Withheld combinations and byte analogies](docs/composition.md) | `composition` (optional) |
+| G02 | [Learned transformations and WFC controls](docs/transformations.md) | `transforms` (optional) |
 | M10 | [Explicit snapshots and sessions](docs/context.md) | `sessions,pipeline` |
 | M11 | [Incremental learning, publication and retention](docs/revisions.md) | `lifecycle` |
 | M12 | [Authenticated peer transport](docs/remote.md) | `remote` |
 
 The learner streams independent byte sources with bounded evidence tables.
-Explicit learning (`muse.learn.v6.0` plus `muse.clouds.v1`) can consolidate or
+Explicit learning (`muse.learn.v6.1` plus `muse.clouds.v2`) can consolidate or
 split islands and clouds as relationships change. Topological 3D placement and
 re-relaxed centroids keep island and cloud geometry relabeling-invariant while
 preserving immutable older revisions. [Export a revision](docs/argo.md#atlas-export)
@@ -67,6 +68,7 @@ Run a subset during iteration from PowerShell.
 ./build.ps1 -Tests boundary,smoke,replay,benchmark
 ./build.ps1 -Tests nextbyte,propagation,learnedpaths -CompileScaleProbes
 ./build.ps1 -Tests stopping,composition
+./build.ps1 -Tests transforms
 ./build.ps1 -Tests sessions,pipeline
 ./build.ps1 -Tests remote
 ```
