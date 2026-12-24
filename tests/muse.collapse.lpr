@@ -1697,6 +1697,304 @@ begin
   end;
 end;
 
+procedure CheckSequenceCloudWfc;
+var
+  LFoundSeed: Boolean;
+  LHintsReply: TReplyGraph;
+  LIndex: Integer;
+  LIslandReply: TReplyGraph;
+  LMaskReply: TReplyGraph;
+  LModel: TMuseModel;
+  LOptions: TGenerationOptions;
+  LReader: TMemoryModelReader;
+  LRestoredReply: TReplyGraph;
+  LScoringReply: TReplyGraph;
+  LSeed: Cardinal;
+  LWfcReply: TReplyGraph;
+  LWins: Integer;
+begin
+  { Part 1: Frozen local island proposals (A->B->C vs A->B->D, strictly 50/50
+    at Step 1) with ckSequence cloud C1='ABC'. Step 0 ('B') is identical on
+    both paths; only multi-step (CloudId, StepPos) sequence transitions in
+    WFC's 4th lane differentiate Step 1 ('C' vs 'D') when UseScoring=False. }
+  LModel := Default(TMuseModel);
+  SetLength(LModel.Islands, 4);
+  for LIndex := 0 to 3 do
+  begin
+    LModel.Islands[LIndex].Id := Cardinal(LIndex + 1);
+    LModel.Islands[LIndex].Spans := [Copy('ABCD', LIndex + 1, 1)];
+  end;
+  AddSyntheticLink(LModel.Islands[0], 2, 'B', 10, 0, 0);
+  AddSyntheticLink(LModel.Islands[1], 3, 'C', 5, 5, 5);
+  AddSyntheticLink(LModel.Islands[1], 4, 'D', 5, 5, 5);
+
+  SetLength(LModel.Clouds, 1);
+  LModel.Clouds[0].Id := 1;
+  LModel.Clouds[0].Level := 1;
+  LModel.Clouds[0].Kind := ckSequence;
+  LModel.Clouds[0].Sequence := 'ABC';
+  LModel.Clouds[0].Support := 10;
+  SetLength(LModel.Clouds[0].Members, 3);
+  for LIndex := 0 to 2 do
+  begin
+    LModel.Clouds[0].Members[LIndex].Span := Copy('ABC', LIndex + 1, 1);
+    LModel.Clouds[0].Members[LIndex].IslandId := Cardinal(LIndex + 1);
+    LModel.Clouds[0].Members[LIndex].Ordinal := LIndex;
+  end;
+
+  LReader := TMemoryModelReader.Create('seq-wfc', 'v1', LModel);
+  try
+    LFoundSeed := False;
+    LSeed := 0;
+    for LIndex := 0 to 63 do
+    begin
+      LOptions := DefaultGenerationOptions;
+      LOptions.Seed := Cardinal(LIndex);
+      LIslandReply := Generate(LReader, 'A', nil, LOptions);
+      if LIslandReply.Output = 'BD' then
+      begin
+        LSeed := Cardinal(LIndex);
+        LFoundSeed := True;
+        Break;
+      end;
+    end;
+    Check(LFoundSeed, 'Could not find tied seed favoring BD in baseline');
+
+    { Under the exact same seed, cloud-hints stays BD, while cloud-wfc with
+      frozen local proposals (UseScoring=False, UseInCollapse=True) flips
+      Step 1 from D to C ('BC'). Masking C1 reverts to 'BD'; clearing the mask
+      restores 'BC'. }
+    LOptions := DefaultGenerationOptions;
+    LOptions.Seed := LSeed;
+    LOptions.CloudLookup := DefaultCloudLookupLimits;
+    LOptions.CloudLookup.UseScoring := False;
+    LOptions.CloudLookup.UseInCollapse := False;
+    LHintsReply := Generate(LReader, 'A', nil, LOptions);
+    Check(LHintsReply.HasCandidate and (LHintsReply.Reason = grComplete) and
+      (LHintsReply.Output = 'BD'),
+      'cloud-hints altered frozen local tie without scoring or WFC');
+
+    LOptions.CloudLookup.UseInCollapse := True;
+    LWfcReply := Generate(LReader, 'A', nil, LOptions);
+    Check(LWfcReply.HasCandidate and (LWfcReply.Reason = grComplete) and
+      (LWfcReply.Output = 'BC') and (LWfcReply.Nodes[0].CloudId = 1) and
+      (LWfcReply.Nodes[1].CloudId = 1),
+      'Sequence WFC 4th lane failed to steer Step 1 beyond first byte');
+
+    LOptions.CloudMask.FromCloudId := 1;
+    LMaskReply := Generate(LReader, 'A', nil, LOptions);
+    Check(LMaskReply.HasCandidate and (LMaskReply.Reason = grComplete) and
+      (LMaskReply.Output = 'BD'),
+      'Masking sequence cloud C1 did not revert Step 1 to BD');
+
+    LOptions.CloudMask := Default(TCloudMask);
+    LRestoredReply := Generate(LReader, 'A', nil, LOptions);
+    Check(LRestoredReply.HasCandidate and (LRestoredReply.Output = 'BC'),
+      'Restoring sequence cloud C1 did not recover BC');
+
+    LWins := 0;
+    for LIndex := 0 to 19 do
+    begin
+      LOptions.Seed := Cardinal(LIndex);
+      LWfcReply := Generate(LReader, 'A', nil, LOptions);
+      if LWfcReply.Output = 'BC' then
+      begin
+        Inc(LWins);
+      end;
+    end;
+    Check(LWins = 20, 'Sequence WFC failed to hold BC across 20 seeds');
+  finally
+    LReader.Free;
+  end;
+
+  { Owner compatibility check: changing C1's Step-1 member owner away from
+    island 3 prevents C1 from matching island 3 ('C'). }
+  LModel.Clouds[0].Members[2].IslandId := 99;
+  LReader := TMemoryModelReader.Create('seq-owner', 'v1', LModel);
+  try
+    LOptions := DefaultGenerationOptions;
+    LOptions.Seed := LSeed;
+    LOptions.CloudLookup := DefaultCloudLookupLimits;
+    LOptions.CloudLookup.UseScoring := False;
+    LOptions.CloudLookup.UseInCollapse := True;
+    LWfcReply := Generate(LReader, 'A', nil, LOptions);
+    Check(LWfcReply.HasCandidate and (LWfcReply.Output = 'BD'),
+      'Sequence WFC matched incompatible member owner');
+  finally
+    LReader.Free;
+  end;
+
+  { Part 2: Early path cutoff & full 5-mode separation on A->B (StopChance
+    0.55) -> C with ckSequence cloud C1='ABC'. islands-only, cloud-hints and
+    cloud-scoring all stop early at 'B' (0.55 > 0.45), whereas cloud-wfc
+    retains mid-sequence (C1, 2) past the cutoff and completes 'BC', while
+    masking C1 reverts to 'B' and masking B->C cleanly soft-escapes to 'B'. }
+  LModel := Default(TMuseModel);
+  SetLength(LModel.Islands, 3);
+  for LIndex := 0 to 2 do
+  begin
+    LModel.Islands[LIndex].Id := Cardinal(LIndex + 1);
+    LModel.Islands[LIndex].Spans := [Copy('ABC', LIndex + 1, 1)];
+  end;
+  AddSyntheticLink(LModel.Islands[0], 2, 'B', 20, 0, 11);
+  AddSyntheticLink(LModel.Islands[1], 3, 'C', 9, 0, 9);
+  SetLength(LModel.Clouds, 1);
+  LModel.Clouds[0].Id := 1;
+  LModel.Clouds[0].Level := 1;
+  LModel.Clouds[0].Kind := ckSequence;
+  LModel.Clouds[0].Sequence := 'ABC';
+  LModel.Clouds[0].Support := 10;
+  SetLength(LModel.Clouds[0].Members, 3);
+  for LIndex := 0 to 2 do
+  begin
+    LModel.Clouds[0].Members[LIndex].Span := Copy('ABC', LIndex + 1, 1);
+    LModel.Clouds[0].Members[LIndex].IslandId := Cardinal(LIndex + 1);
+    LModel.Clouds[0].Members[LIndex].Ordinal := LIndex;
+  end;
+
+  LReader := TMemoryModelReader.Create('seq-cutoff', 'v1', LModel);
+  try
+    LOptions := DefaultGenerationOptions;
+    LOptions.Seed := 42;
+    LIslandReply := Generate(LReader, 'A', nil, LOptions);
+    Check(LIslandReply.HasCandidate and (LIslandReply.Output = 'B'),
+      'Baseline did not take premature 1-byte stop B');
+
+    LOptions.CloudLookup := DefaultCloudLookupLimits;
+    LOptions.CloudLookup.UseScoring := False;
+    LOptions.CloudLookup.UseInCollapse := False;
+    LHintsReply := Generate(LReader, 'A', nil, LOptions);
+    Check(LHintsReply.Output = 'B', 'cloud-hints unexpectedly changed B');
+
+    LOptions.CloudLookup.UseScoring := True;
+    LScoringReply := Generate(LReader, 'A', nil, LOptions);
+    Check(LScoringReply.Output = 'B',
+      'cloud-scoring without WFC unexpectedly completed past cutoff');
+
+    LOptions.CloudLookup.UseInCollapse := True;
+    LWfcReply := Generate(LReader, 'A', nil, LOptions);
+    Check(LWfcReply.HasCandidate and (LWfcReply.Reason = grComplete) and
+      (LWfcReply.Output = 'BC') and (LWfcReply.Nodes[0].CloudId = 1) and
+      (LWfcReply.Nodes[1].CloudId = 1),
+      'Sequence WFC did not overcome premature 1-byte stop via (Cloud,StepPos)');
+
+    LOptions.CloudMask.FromCloudId := 1;
+    LMaskReply := Generate(LReader, 'A', nil, LOptions);
+    Check(LMaskReply.HasCandidate and (LMaskReply.Reason = grComplete) and
+      (LMaskReply.Output = 'B'),
+      'Masking sequence cloud did not revert BC to B');
+
+    LOptions.CloudMask := Default(TCloudMask);
+    LOptions.Mask.FromId := 2;
+    LOptions.Mask.ToId := 3;
+    LMaskReply := Generate(LReader, 'A', nil, LOptions);
+    Check(LMaskReply.HasCandidate and (LMaskReply.Reason = grComplete) and
+      (LMaskReply.Output = 'B'),
+      'Sequence cloud mid-sequence soft escape failed when B->C was masked');
+  finally
+    LReader.Free;
+  end;
+end;
+
+procedure CheckStoppingAndRepetition;
+var
+  LIslands: TMuseIslands;
+  LModel: TMuseModel;
+  LOptions: TGenerationOptions;
+  LReader: TMemoryModelReader;
+  LReply: TReplyGraph;
+begin
+  { 1. Ungrounded URL cycle ('[h' -> 'ttp://example.org' -> '/' -> '/example.org'
+    with StopChance=0) must stop cleanly before repeating '//example.org'
+    instead of looping to MaxBytes. }
+  LModel := Default(TMuseModel);
+  SetLength(LModel.Islands, 3);
+  LModel.Islands[0].Id := 1;
+  LModel.Islands[0].Spans := ['[h'];
+  LModel.Islands[1].Id := 2;
+  LModel.Islands[1].Spans := ['ttp://example.org', 'example.org'];
+  LModel.Islands[2].Id := 3;
+  LModel.Islands[2].Spans := ['/'];
+  AddSyntheticLink(LModel.Islands[0], 2, 'ttp://example.org', 10, 0, 0);
+  SetLength(LModel.Islands[1].Links, 1);
+  LModel.Islands[1].Links[0].Cue := 'example.org';
+  LModel.Islands[1].Links[0].Target := 3;
+  LModel.Islands[1].Links[0].Value := '/';
+  LModel.Islands[1].Links[0].Support := 10;
+  LModel.Islands[1].Links[0].Stops := 0;
+  AddSyntheticLink(LModel.Islands[2], 2, '/example.org', 10, 0, 0);
+
+  LReader := TMemoryModelReader.Create('url-loop', 'v1', LModel, 16);
+  try
+    LOptions := DefaultGenerationOptions;
+    LOptions.MaxBytes := 64;
+    LOptions.MaxRounds := 64;
+    LReply := Generate(LReader, '[h', nil, LOptions);
+    Check(LReply.HasCandidate and (LReply.Reason = grRepeated) and
+      (LReply.Output = 'ttp://example.org') and
+      (Pos('//example.org//example.org', LReply.Output) = 0),
+      'Ungrounded URL cycle was not damped before repeating: ' +
+      String(LReply.Output));
+  finally
+    LReader.Free;
+  end;
+
+  { 2. Learned URL without pruning completes exact 21-byte continuation, plus
+    short, deliberate empty and binary exact replies. }
+  LIslands := Train(['[http://example.org/doc', '[http://example.org/doc',
+    'Q:ok', 'Q:ok', 'E:', 'E:', #$00#$FE#$80#$00#$FF, #$00#$FE#$80#$00#$FF],
+    16, 0);
+  LReader := TMemoryModelReader.Create('stop-exact', 'v1', LIslands, 16);
+  try
+    LOptions := DefaultGenerationOptions;
+    LOptions.Lookup.Islands := 128;
+    LOptions.MaxBytes := 64;
+    LOptions.MaxRounds := 64;
+    LReply := Generate(LReader, '[h', nil, LOptions);
+    Check(LReply.HasCandidate and (LReply.Reason = grComplete) and
+      (LReply.Output = 'ttp://example.org/doc'),
+      'Exact URL completion failed: ' + String(LReply.Output));
+    LReply := Generate(LReader, 'Q:', nil, LOptions);
+    Check(LReply.HasCandidate and (LReply.Reason = grComplete) and
+      (LReply.Output = 'ok'), 'Short exact reply failed');
+    LReply := Generate(LReader, 'E:', nil, LOptions);
+    Check(LReply.HasCandidate and (LReply.Reason = grComplete) and
+      (LReply.Output = ''), 'Deliberate empty reply failed');
+    LReply := Generate(LReader, #$00#$FE, nil, LOptions);
+    Check(LReply.HasCandidate and (LReply.Reason = grComplete) and
+      (LReply.Output = #$80#$00#$FF), 'Binary exact reply failed');
+  finally
+    LReader.Free;
+  end;
+
+  { 3. Grounded repeated whitespace (6 spaces), nested markup, and repeated
+    musical motif must all complete intact without false damping. }
+  LIslands := Train(['</comment>'#10'      <text>', '<a><b></b></a>',
+    'M:C4 E4 G4 C4 E4 G4 .'], 16, 0);
+  LReader := TMemoryModelReader.Create('valid-repeats', 'v1', LIslands, 16);
+  try
+    LOptions := DefaultGenerationOptions;
+    LOptions.Lookup.Islands := 128;
+    LOptions.MaxBytes := 64;
+    LOptions.MaxRounds := 64;
+    LReply := Generate(LReader, '</comment>'#10, nil, LOptions);
+    Check(LReply.HasCandidate and (LReply.Reason = grComplete) and
+      (LReply.Output = '      <text>'),
+      'Valid repeated XML indentation spaces were damped: ' +
+      String(LReply.Output));
+    LReply := Generate(LReader, '<a>', nil, LOptions);
+    Check(LReply.HasCandidate and (LReply.Reason = grComplete) and
+      (LReply.Output = '<b></b></a>'),
+      'Valid nested markup was damped: ' + String(LReply.Output));
+    LReply := Generate(LReader, 'M:C4 E4 G4 ', nil, LOptions);
+    Check(LReply.HasCandidate and (LReply.Reason = grComplete) and
+      (LReply.Output = 'C4 E4 G4 .'),
+      'Valid repeated musical motif was damped: ' + String(LReply.Output));
+  finally
+    LReader.Free;
+  end;
+end;
+
 var
   LRoot: String;
 begin
@@ -1719,6 +2017,8 @@ begin
   CheckOwnerFallback;
   CheckExactDistanceOverlap;
   CheckCloudEndToEnd;
+  CheckSequenceCloudWfc;
+  CheckStoppingAndRepetition;
   CheckMass;
   CheckContinuation(LRoot);
   CheckCycle(LRoot);

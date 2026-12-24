@@ -18,7 +18,7 @@ uses
   muse.generation;
 
 const
-  ContextSnapshotVersion = 4;
+  ContextSnapshotVersion = 5;
   MinimumContextSnapshotVersion = 3;
   MaximumContextFrames = 4096;
   MaximumContextBytes = 16 * 1024 * 1024;
@@ -504,6 +504,7 @@ begin
     (ASnapshot.Options.CloudLookup.MaxActiveStates <> 0) or
     ASnapshot.Options.CloudLookup.UseSpatialBias or
     ASnapshot.Options.CloudLookup.UseInCollapse or
+    ASnapshot.Options.CloudLookup.UseScoring or
     (ASnapshot.Options.CloudMask.FromCloudId <> 0) or
     (ASnapshot.Options.CloudMask.ConditionCloudId <> 0) or
     (ASnapshot.Options.CloudMask.ToCloudId <> 0) then
@@ -548,21 +549,27 @@ end;
 
 function EffectiveSnapshotVersion(const ASnapshot: TContextSnapshot): Integer;
 begin
-  if ASnapshot.Version = MinimumContextSnapshotVersion then
+  if (ASnapshot.Version >= MinimumContextSnapshotVersion) and
+    (ASnapshot.Version <= ContextSnapshotVersion) then
   begin
-    Exit(MinimumContextSnapshotVersion);
-  end;
-  if ASnapshot.Version = ContextSnapshotVersion then
-  begin
-    Exit(ContextSnapshotVersion);
+    Exit(ASnapshot.Version);
   end;
   if ASnapshot.Version = 0 then
   begin
-    if (ASnapshot.Reference <> '') and not HasCloudState(ASnapshot) and
-      (ASnapshot.Reference = SnapshotReferenceVersion(ASnapshot,
-      MinimumContextSnapshotVersion)) then
+    if ASnapshot.Reference <> '' then
     begin
-      Exit(MinimumContextSnapshotVersion);
+      if not HasCloudState(ASnapshot) and
+        (ASnapshot.Reference = SnapshotReferenceVersion(ASnapshot,
+        MinimumContextSnapshotVersion)) then
+      begin
+        Exit(MinimumContextSnapshotVersion);
+      end;
+      if (ASnapshot.Options.CloudLookup.UseScoring =
+        ASnapshot.Options.CloudLookup.Enabled) and
+        (ASnapshot.Reference = SnapshotReferenceVersion(ASnapshot, 4)) then
+      begin
+        Exit(4);
+      end;
     end;
     Exit(ContextSnapshotVersion);
   end;
@@ -1273,6 +1280,13 @@ begin
     raise EReadError.Create(
       'Version 3 context snapshot cannot contain cloud state');
   end;
+  if (ASnapshot.Version = 4) and
+    (ASnapshot.Options.CloudLookup.UseScoring <>
+    ASnapshot.Options.CloudLookup.Enabled) then
+  begin
+    raise EReadError.Create(
+      'Version 4 context snapshot cannot encode independent UseScoring state');
+  end;
   if not ValidReference(ASnapshot.ParentReference, True) then
   begin
     raise EReadError.Create('Context parent reference is invalid');
@@ -1351,7 +1365,7 @@ begin
 end;
 
 procedure PutCloudState(var AWriter: TContextWriter;
-  const ASnapshot: TContextSnapshot);
+  const ASnapshot: TContextSnapshot; const AVersion: Integer);
 var
   LCloudId: Cardinal;
   LIndex: Integer;
@@ -1383,10 +1397,14 @@ begin
   AWriter.PutCardinal(ASnapshot.Options.CloudMask.FromCloudId);
   AWriter.PutCardinal(ASnapshot.Options.CloudMask.ConditionCloudId);
   AWriter.PutCardinal(ASnapshot.Options.CloudMask.ToCloudId);
+  if AVersion >= 5 then
+  begin
+    AWriter.PutByte(Ord(ASnapshot.Options.CloudLookup.UseScoring));
+  end;
 end;
 
 procedure GetCloudState(var AReader: TContextReader;
-  var ASnapshot: TContextSnapshot);
+  var ASnapshot: TContextSnapshot; const AVersion: Integer);
 var
   LCount: Integer;
   LDepIndex: Integer;
@@ -1430,6 +1448,15 @@ begin
   ASnapshot.Options.CloudMask.FromCloudId := AReader.GetCardinal;
   ASnapshot.Options.CloudMask.ConditionCloudId := AReader.GetCardinal;
   ASnapshot.Options.CloudMask.ToCloudId := AReader.GetCardinal;
+  if AVersion >= 5 then
+  begin
+    ASnapshot.Options.CloudLookup.UseScoring := AReader.GetBoolean;
+  end
+  else
+  begin
+    ASnapshot.Options.CloudLookup.UseScoring :=
+      ASnapshot.Options.CloudLookup.Enabled;
+  end;
 end;
 
 function EncodeContextSnapshotVersion(const ASnapshot: TContextSnapshot;
@@ -1449,6 +1476,13 @@ begin
   begin
     raise EReadError.Create(
       'Version 3 context snapshot cannot encode cloud state');
+  end;
+  if (AVersion = 4) and
+    (ASnapshot.Options.CloudLookup.UseScoring <>
+    ASnapshot.Options.CloudLookup.Enabled) then
+  begin
+    raise EReadError.Create(
+      'Version 4 context snapshot cannot encode independent UseScoring state');
   end;
   LWriter := Default(TContextWriter);
   for LIndex := 0 to High(CContextMagic) do
@@ -1477,7 +1511,7 @@ begin
   LWriter.PutByte(Ord(ASnapshot.NeutralRebind));
   if AVersion >= 4 then
   begin
-    PutCloudState(LWriter, ASnapshot);
+    PutCloudState(LWriter, ASnapshot, AVersion);
   end;
   Result := LWriter.Finish;
 end;
@@ -1566,7 +1600,7 @@ begin
     ASnapshot.NeutralRebind := LReader.GetBoolean;
     if LVersion >= 4 then
     begin
-      GetCloudState(LReader, ASnapshot);
+      GetCloudState(LReader, ASnapshot, LVersion);
     end;
     ValidateSnapshot(ASnapshot);
     if LReader.Position <> Length(ABytes) then

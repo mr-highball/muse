@@ -97,6 +97,8 @@ type
   end;
 
   TCloudCause = (ccPrompt, ccHistory, ccOutput, ccTransition);
+  TCloudCauses = array of TCloudCause;
+  TIntegerArray = array of Integer;
 
   TCloudHypothesis = record
     CloudId: Cardinal;
@@ -120,6 +122,10 @@ type
     Limited: Boolean;
     Unavailable: Boolean;
     ReadStatus: TReadStatus;
+    CandidateCount: Integer;
+    AdmittedIds: TCloudIds;
+    AdmittedWidths: TIntegerArray;
+    AdmittedCauses: TCloudCauses;
   end;
 
   TCloudLookupLimits = record
@@ -130,6 +136,7 @@ type
     MaxActiveStates: Integer;
     UseSpatialBias: Boolean;
     UseInCollapse: Boolean;
+    UseScoring: Boolean;
   end;
 
   TCloudMask = record
@@ -162,6 +169,11 @@ type
     CloudMerges: Integer;
     CloudSplits: Integer;
     DriftRounds: Integer;
+    SelectedBytes: Int64;
+    ProcessedBytes: Int64;
+    OmittedBytes: Int64;
+    SampledBytes: Int64;
+    TruncatedStages: Integer;
   end;
 
   TCloudLinkIntervention = record
@@ -205,6 +217,7 @@ begin
   Result.MaxActiveStates := 16;
   Result.UseSpatialBias := False;
   Result.UseInCollapse := True;
+  Result.UseScoring := True;
 end;
 
 function DefaultCloudLearnOptions: TCloudLearnOptions;

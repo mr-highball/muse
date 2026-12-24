@@ -634,25 +634,45 @@ var
       begin
         Continue;
       end;
-      { Incomplete sequence cloud at cursor: hint the next member island. }
+      { Incomplete sequence cloud at cursor: hint the cue and next member islands. }
       if not LHyp.Complete and (LHyp.Cause in [ccPrompt, ccOutput]) and
         (LHyp.EndOffset = LStreamLen) and (LHyp.MatchedBytes > 0) then
       begin
+        if CloudSequenceMasked(LCloud.Id, ACloudMask) then
+        begin
+          Continue;
+        end;
         LOffset := 0;
         for LMember in LCloud.Members do
         begin
           if (LMember.Ordinal >= 0) and (LMember.Span <> '') then
           begin
-            if (LOffset <= LHyp.MatchedBytes) and
-              (LOffset + Length(LMember.Span) > LHyp.MatchedBytes) then
+            if (LOffset + Length(LMember.Span) = LHyp.MatchedBytes) and
+              (LMember.IslandId > 0) and (Length(APartial) = 0) and
+              (Length(APrompt) >= Length(LMember.Span)) then
             begin
               LEvent := Default(TReadEvent);
-              LEvent.Cause := rcBridge;
+              LEvent.Cause := rcPrompt;
               LEvent.Depth := 0;
               LEvent.Island := LMember.IslandId;
               LEvent.Span := LMember.Span;
-              LEvent.Weight := 3.2 + LHyp.Score;
+              LEvent.Offset := Length(APrompt) - Length(LMember.Span);
+              LEvent.Weight := 4.0 + LHyp.Score;
               Enqueue(LEvent);
+            end;
+            if (LOffset <= LHyp.MatchedBytes) and
+              (LOffset + Length(LMember.Span) > LHyp.MatchedBytes) then
+            begin
+              if LMember.IslandId > 0 then
+              begin
+                LEvent := Default(TReadEvent);
+                LEvent.Cause := rcBridge;
+                LEvent.Depth := 0;
+                LEvent.Island := LMember.IslandId;
+                LEvent.Span := LMember.Span;
+                LEvent.Weight := 3.2 + LHyp.Score;
+                Enqueue(LEvent);
+              end;
               Break;
             end;
             Inc(LOffset, Length(LMember.Span));

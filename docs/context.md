@@ -71,33 +71,36 @@ read status and budget in diagnostics, away from transcript bytes.
 
 ## Persistence and validation
 
-Snapshot version 4 is length-delimited and binary-safe, including NUL and high
+Snapshot version 5 is length-delimited and binary-safe, including NUL and high
 bytes. The encoder grows its buffer geometrically and the decoder copies byte
 ranges in blocks. Limits are 4,096 frames, 65,536 graph nodes/domain entries,
 64 cloud dependencies per node, 256 active clouds per graph and 16 MiB encoded
 bytes.
 
+Version 5 extends version 4 by persisting `CloudLookup.UseScoring` explicitly
+(supporting independent `cloud-hints` vs `cloud-scoring` vs `cloud-wfc` modes).
 Version 4 extends version 3 by persisting per-node cloud bindings (`CloudId`,
 `PriorCloudId`, `CloudDependencies`), graph cloud metadata (`ActiveClouds`,
-`CloudReads`, `CloudLimited`), and `CloudLookup`/`CloudMask` options.
-`TContextSnapshot.Version` records the decoded wire version (`3` or `4`, with
-`0` defaulting to version `4` unless a cloud-free snapshot carries an authentic
-version 3 `ctx-*` reference). `EncodeContextSnapshot` and `TContextStore.Add`
-preserve the exact version 3 wire representation and reference digest for
-unchanged version 3 checkpoints so direct, stored and separate-process re-exports
-remain readable on restart without silently rewriting old branches.
-`DecodeContextSnapshot`, `TContextStore.Add`, `ContinueContext` and
-`RebindContext` accept version 3 snapshots (validating v3 `ctx-*` digests using
-the v3 encoding and rejecting cloud state on version 3 snapshots). Continuing or
-rebinding from a version 3 parent always publishes a new version 4 snapshot
-whose `ParentReference` points to the immutable version 3 checkpoint. Callers
-that want an upgraded checkpoint without adding a turn can call
-`MigrateContextSnapshot`, which creates a new version 4 identity referencing the
-original version 3 checkpoint as `ParentReference` and is idempotent on
-version 4 inputs. On cross-revision `ContinueContext` or `RebindContext`,
-revision-local cloud and island bindings are stripped and reconstructed solely
-from immutable authored frame bytes; neutral rebinds carry empty `Nodes` and
-`ActiveClouds`.
+`CloudReads`, `CloudLimited`), and `CloudLookup`/`CloudMask` options (defaulting
+`UseScoring := Enabled` when decoding v4 blobs).
+`TContextSnapshot.Version` records the decoded wire version (`3`, `4` or `5`,
+with `0` defaulting to version `5` unless the snapshot carries an authentic
+version 3 or version 4 `ctx-*` reference). `EncodeContextSnapshot` and
+`TContextStore.Add` preserve the exact version 3 or version 4 wire
+representation and reference digest for unchanged checkpoints so direct, stored
+and separate-process re-exports remain readable on restart without silently
+rewriting old branches. `DecodeContextSnapshot`, `TContextStore.Add`,
+`ContinueContext` and `RebindContext` accept versions 3, 4 and 5 (validating
+each version's `ctx-*` digest using its own encoding, rejecting cloud state on
+version 3 and rejecting `UseScoring <> Enabled` on version 4). Continuing or
+rebinding from a version 3 or version 4 parent always publishes a new version 5
+snapshot whose `ParentReference` points to the immutable parent checkpoint.
+Callers that want an upgraded checkpoint without adding a turn can call
+`MigrateContextSnapshot`, which creates a new version 5 identity referencing the
+original checkpoint as `ParentReference` and is idempotent on version 5 inputs.
+On cross-revision `ContinueContext` or `RebindContext`, revision-local cloud and
+island bindings are stripped and reconstructed solely from immutable authored
+frame bytes; neutral rebinds carry empty `Nodes` and `ActiveClouds`.
 A snapshot is accepted only when its complete encoding, including the 68-byte
 `ctx-*` reference, fits the byte limit. Decode, store, continuation and
 rebinding share the same graph, frame, cloud, identity and option validation.

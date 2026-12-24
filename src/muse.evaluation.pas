@@ -41,12 +41,18 @@ type
     TargetCloudId: Cardinal;
     Hard: Boolean;
     Matched: Boolean;
+    FromStepPos: Word;
+    NextStepPos: Word;
+    SequenceLength: Word;
+    IsSequence: Boolean;
   end;
 
 function Observed(const ASpan, APrompt: RawByteString; const AContext: TMuseSpans): Boolean;
 function Strength(const ALink: TIslandLink): Double;
 function SegmentScore(const AProbability, AStopChance: Double; const AStop: Boolean): Double;
 function CloudLinkMasked(const AFromCloudId: Cardinal; const ALink: TCloudLink;
+  const AMask: TCloudMask): Boolean;
+function CloudSequenceMasked(const ACloudId: Cardinal;
   const AMask: TCloudMask): Boolean;
 function EvaluateCloudCandidate(const AClouds: TCloudActivation;
   const ATargetIsland: Cardinal; const AValue: RawByteString;
@@ -395,6 +401,29 @@ begin
   Result := True;
 end;
 
+function CloudSequenceMasked(const ACloudId: Cardinal;
+  const AMask: TCloudMask): Boolean;
+begin
+  if (AMask.FromCloudId = 0) and (AMask.ConditionCloudId = 0) and
+    (AMask.ToCloudId = 0) then
+  begin
+    Exit(False);
+  end;
+  if (AMask.FromCloudId <> 0) and (AMask.FromCloudId <> ACloudId) then
+  begin
+    Exit(False);
+  end;
+  if AMask.ConditionCloudId <> 0 then
+  begin
+    Exit(False);
+  end;
+  if (AMask.ToCloudId <> 0) and (AMask.ToCloudId <> ACloudId) then
+  begin
+    Exit(False);
+  end;
+  Result := True;
+end;
+
 function FindActiveCloudIndex(const AClouds: TMuseClouds;
   const ACloudId: Cardinal): Integer;
 var
@@ -472,6 +501,10 @@ var
   LTrials: Double;
   LWeight: Integer;
   LBetter: Boolean;
+  LMember: TCloudMember;
+  LMemberOffset: Integer;
+  LOwnerOk: Boolean;
+  LNextPos: Integer;
 begin
   Result := Default(TCloudCandidateSignal);
   if (Length(AClouds.Clouds) = 0) or (Length(AClouds.Hypotheses) = 0) then
@@ -494,9 +527,34 @@ begin
         Continue;
       end;
       LCloud := AClouds.Clouds[LGap];
+      if not (LCloud.Kind in [ckSequence, ckHybrid]) or
+        CloudSequenceMasked(LCloud.Id, AMask) then
+      begin
+        Continue;
+      end;
       if (Length(LCloud.Sequence) >= LHyp.MatchedBytes + Length(AValue)) and
         (Copy(LCloud.Sequence, LHyp.MatchedBytes + 1, Length(AValue)) = AValue) then
       begin
+        LOwnerOk := True;
+        LMemberOffset := 0;
+        for LMember in LCloud.Members do
+        begin
+          if (LMember.Ordinal >= 0) and (LMember.Span <> '') then
+          begin
+            if (LMemberOffset = LHyp.MatchedBytes) and
+              (LMember.Span = AValue) and (LMember.IslandId > 0) and
+              (ATargetIsland > 0) and (LMember.IslandId <> ATargetIsland) then
+            begin
+              LOwnerOk := False;
+              Break;
+            end;
+            Inc(LMemberOffset, Length(LMember.Span));
+          end;
+        end;
+        if not LOwnerOk then
+        begin
+          Continue;
+        end;
         LSignal := Max(0.05, Min(1.0, LHyp.Score)) *
           (Double(LHyp.MatchedBytes) / Max(1, Length(LCloud.Sequence)));
         if AUseSpatialBias and ATargetPosition.Placed and LCloud.Position.Placed then
@@ -506,6 +564,7 @@ begin
         end;
         if not Result.Matched or (not Result.Hard and (LSignal > Result.Score)) then
         begin
+          LNextPos := LHyp.MatchedBytes + Length(AValue);
           Result.Matched := True;
           Result.Score := LSignal;
           Result.Weight := Max(1, Min(1000000, Round(LSignal * 1000000)));
@@ -513,6 +572,17 @@ begin
           Result.ConditionCloudId := 0;
           Result.TargetCloudId := LCloud.Id;
           Result.Hard := False;
+          Result.FromStepPos := Word(Min(High(Word), LHyp.MatchedBytes));
+          Result.SequenceLength := Word(Min(High(Word), Length(LCloud.Sequence)));
+          if LNextPos >= Length(LCloud.Sequence) then
+          begin
+            Result.NextStepPos := 0;
+          end
+          else
+          begin
+            Result.NextStepPos := Word(Min(High(Word), LNextPos));
+          end;
+          Result.IsSequence := True;
         end;
       end;
     end;
@@ -632,6 +702,10 @@ begin
         Result.ConditionCloudId := LLink.ConditionCloud;
         Result.TargetCloudId := LLink.TargetCloud;
         Result.Hard := LLink.Hard;
+        Result.FromStepPos := 0;
+        Result.NextStepPos := 0;
+        Result.SequenceLength := 0;
+        Result.IsSequence := False;
       end;
     end;
   end;

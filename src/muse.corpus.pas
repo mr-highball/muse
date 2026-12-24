@@ -59,8 +59,31 @@ type
   TCandidate = record
     Key: TWordKey;
     Mass: Int64;
+    Score: Int64;
   end;
   TCandidates = array of TCandidate;
+  TMultiCondEntry = record
+    GivenSpan: Integer;
+    CueByte: Byte;
+    ValByte: Byte;
+    LinkId: Integer;
+    TrialSlot: Integer;
+  end;
+  TMultiCondEntries = array of TMultiCondEntry;
+  TMultiHitEntry = record
+    GivenSpan: Integer;
+    CueByte: Byte;
+    ValByte: Byte;
+    Support: Int64;
+    Next: Integer;
+  end;
+  TMultiTrialEntry = record
+    GivenSpan: Integer;
+    CueByte: Byte;
+    Trials: Int64;
+    Next: Integer;
+  end;
+  TWorkerPass = (wpDiscover, wpMultiCond, wpCount);
   TRun = record
     Position: Int64;
     Left: Integer;
@@ -92,16 +115,22 @@ type
     Forward: TIds;
     Pairs: TIds;
     Ends: TIds;
+    SpanEnds: TIds;
     SpanCount: Integer;
     LocalCount: Integer;
     EndStart: Integer;
     LinkCount: Integer;
     Conditions: Integer;
     Distance: Integer;
+    MultiDistance: Integer;
     Width: Integer;
     GivenHeads: TIds;
     GivenNext: TIds;
     GivenBytes: TBytes;
+    MultiCueMask: array[0..255] of Boolean;
+    MultiGivenMask: TIds;
+    MultiConds: TMultiCondEntries;
+    MultiCondCount: Integer;
     function FindCondition(const ASlot, AByte: Integer): Integer; inline;
     procedure AddCondition(const ASlot, AByte, ALink: Integer);
 
@@ -126,13 +155,22 @@ type
     FStride: Integer;
     FWidth: Integer;
     FDistance: Integer;
+    FMultiDistance: Integer;
+    FPass: TWorkerPass;
     FTrace: Integer;
     FDict: PDictionary;
     FWords: TWordList;
+    FEndWords: TWordList;
     FBytesSeen: TCounts;
     FPairs: TCounts;
     FEnds: TCounts;
     FSkips: TSkipTable;
+    FMultiHits: array of TMultiHitEntry;
+    FMultiHitCount: Integer;
+    FMultiHitHeads: TIds;
+    FMultiTrials: array of TMultiTrialEntry;
+    FMultiTrialCount: Integer;
+    FMultiTrialHeads: TIds;
     FCount: TCounts;
     FStops: TCounts;
     FHistory: TCounts;
@@ -142,6 +180,7 @@ type
     FLocalTrials: Int64;
     FJointTrials: Int64;
     procedure Discover;
+    procedure DiscoverMultiConds;
     procedure CountEvidence;
   protected
     procedure Execute; override;
@@ -315,12 +354,16 @@ var
   LStep: Integer;
   LPick: Integer;
   LItem: TWordKey;
+  LEndCount: Integer;
+  LEndW: Integer;
 begin
   SetLength(FBytesSeen, 256);
   SetLength(FPairs, CChannels);
   SetLength(FEnds, 256);
   FSkips := nil;
+  FEndWords := nil;
   LCount := 0;
+  LEndCount := 0;
   LItem := Default(TWordKey);
   for LPart in FParts do
   begin
@@ -338,6 +381,20 @@ begin
     if LPart.Last and (LPart.Count > 0) then
     begin
       Inc(FEnds[FBytes[LEnd - 1]]);
+      LEndW := Min(FWidth, Min(LEnd, Integer(Min(Int64(FWidth),
+        LPart.Offset + LPart.Count))));
+      if LEndW >= 2 then
+      begin
+        LItem := Default(TWordKey);
+        LItem.Width := Byte(LEndW);
+        Move(FBytes[LEnd - LEndW], LItem.Bytes[0], LEndW);
+        if LEndCount = Length(FEndWords) then
+        begin
+          SetLength(FEndWords, Max(16, LEndCount * 2));
+        end;
+        FEndWords[LEndCount] := LItem;
+        Inc(LEndCount);
+      end;
     end;
     { One deterministic site per stratum. Vary the phase so periodic
       inputs cannot systematically hide every second transition. }
@@ -370,10 +427,43 @@ begin
   end;
   SetLength(FWords, LCount);
   SortWords(FWords, 0, LCount - 1);
+  SetLength(FEndWords, LEndCount);
+end;
+
+function CohesionScore(const AKey: TWordKey; const AMass: Int64;
+  const AByteCounts: TCounts): Int64;
+var
+  LMinEnd: Int64;
+  LCohesion: Int64;
+begin
+  Result := AMass;
+  if (AKey.Width < 3) or (AMass < 2) or (Length(AByteCounts) < 256) then
+  begin
+    Exit;
+  end;
+  LMinEnd := Min(AByteCounts[AKey.Bytes[0]],
+    AByteCounts[AKey.Bytes[AKey.Width - 1]]);
+  if LMinEnd <= 0 then
+  begin
+    Exit;
+  end;
+  if AMass >= LMinEnd then
+  begin
+    LCohesion := 1000;
+  end
+  else
+  begin
+    LCohesion := (AMass * 1000) div LMinEnd;
+  end;
+  Result := (AMass * (1000 + 4 * LCohesion)) div 1000;
 end;
 
 function Stronger(const A, B: TCandidate): Boolean; inline;
 begin
+  if A.Score <> B.Score then
+  begin
+    Exit(A.Score > B.Score);
+  end;
   if A.Mass <> B.Mass then
   begin
     Exit(A.Mass > B.Mass);
@@ -435,7 +525,8 @@ end;
 
 { Merge sorted samples from every block. Only one page per run, one
   counter per active prefix width and the best K keys remain resident. }
-procedure FoldRuns(const AFile: TStream; var ARuns: TRuns; var AHeap: TCandidates);
+procedure FoldRuns(const AFile: TStream; var ARuns: TRuns;
+  const AByteCounts: TCounts; const AStride: Integer; var AHeap: TCandidates);
 var
   LIds: TIds;
   LCount: Integer;
@@ -497,7 +588,9 @@ var
     for LWidth := LLast.Width downto Max(3, ACommon + 1) do
     begin
       LCandidate.Key.Width := LWidth;
-      LCandidate.Mass := LPrefix[LWidth];
+      LCandidate.Mass := LPrefix[LWidth] * Int64(Max(1, AStride));
+      LCandidate.Score := CohesionScore(LCandidate.Key, LCandidate.Mass,
+        AByteCounts);
       Offer(AHeap, LCandidate);
       LPrefix[LWidth] := 0;
     end;
@@ -719,8 +812,10 @@ begin
 end;
 
 procedure BuildDictionary(var AData: TLearningResult; var ADict: TDictionary;
-  const AByteCounts, APairs, AEndCounts: TCounts; const ASkips: TSkipTable;
-  const AStride: Integer; const AFile: TStream; var ARuns: TRuns);
+  const AByteCounts, APairs, AEndCounts: TCounts;
+  const AEndSpans: TCandidates; const ASkips: TSkipTable;
+  const AStride: Integer; const AFile: TStream; var ARuns: TRuns;
+  out AReserveEnd, AReserveMulti: Integer);
 type
   TSkipCandidate = record
     Key: Cardinal;
@@ -762,6 +857,11 @@ var
   LCueByte: Integer;
   LValByte: Integer;
   LText: RawByteString;
+  LEndSpanLimit: Integer;
+  LMultiCueCount: Integer;
+  LDistinctSucc: Integer;
+  LMaxCueCount: Int64;
+  LNextIdx: Integer;
 
   procedure Insert(const AParent, AValue: Integer; const AText: RawByteString);
   var
@@ -787,15 +887,6 @@ var
     begin
       AData.LinkEvidence[Result].Given := AData.Evidence[AGiven].Span;
     end;
-    ADict.Condition[Result] := ACue;
-  end;
-
-  function NewEndLink(const ACue: Integer): Integer;
-  begin
-    Result := ADict.LinkCount;
-    Inc(ADict.LinkCount);
-    AData.LinkEvidence[Result].Cue := AData.Evidence[ACue].Span;
-    AData.LinkEvidence[Result].Value := '';
     ADict.Condition[Result] := ACue;
   end;
 
@@ -913,6 +1004,7 @@ var
 begin
   ADict.Width := AData.Limits.MaxSpan;
   ADict.Distance := Min(2, AData.Limits.MaxDistance);
+  ADict.MultiDistance := Min(64, AData.Limits.MaxDistance);
   LMax := AData.Limits.MaxEvidence;
   LBudget := AData.Limits.MaxLinks;
   SetLength(AData.Evidence, LMax);
@@ -929,6 +1021,11 @@ begin
   SetLength(ADict.Forward, CChannels);
   SetLength(ADict.Distal, CChannels);
   SetLength(ADict.Ends, 256);
+  SetLength(ADict.SpanEnds, LMax);
+  FillChar(ADict.MultiCueMask, SizeOf(ADict.MultiCueMask), 0);
+  ADict.MultiCondCount := 0;
+  AReserveEnd := 0;
+  AReserveMulti := 0;
   LCount := 64;
   while LCount < LMax do
   begin
@@ -944,6 +1041,7 @@ begin
   begin
     LItem.Key.Bytes[0] := I;
     LItem.Mass := AByteCounts[I];
+    LItem.Score := LItem.Mass;
     Offer(LHeap, LItem);
   end;
   OrderHeap(LHeap);
@@ -957,12 +1055,12 @@ begin
     end;
   end;
   { Fold 3..MaxSpan runs BEFORE filling span slots with rare bigrams so
-    frequent multi-byte spans compete on equal mass footing with bigrams. }
+    cohesive and frequent multi-byte spans compete fairly with bigrams. }
   LMultiHeap := nil;
   if ADict.Width >= 3 then
   begin
-    SetLength(LMultiHeap, Max(LMax, LBudget));
-    FoldRuns(AFile, ARuns, LMultiHeap);
+    SetLength(LMultiHeap, Max(1024, Max(LMax, LBudget)));
+    FoldRuns(AFile, ARuns, AByteCounts, AStride, LMultiHeap);
     OrderHeap(LMultiHeap);
   end;
   LHeap := nil;
@@ -979,11 +1077,12 @@ begin
     LItem.Key.Bytes[0] := I shr 8;
     LItem.Key.Bytes[1] := I and 255;
     LItem.Mass := APairs[I];
+    LItem.Score := LItem.Mass;
     Offer(LHeap, LItem);
   end;
   OrderHeap(LHeap);
-  { Combine bigrams and stride-scaled 3..MaxSpan candidates into one unified
-    mass-ranked order (shorter prefixes first on tie). }
+  { Combine bigrams and cohesion-scored 3..MaxSpan candidates into one unified
+    ranked order (shorter prefixes first on tie). }
   SetLength(LUnified, Length(LHeap) + Length(LMultiHeap));
   LUnifiedCount := 0;
   for LItem in LHeap do
@@ -1002,12 +1101,53 @@ begin
       Break;
     end;
     LUnified[LUnifiedCount] := LItem;
-    LUnified[LUnifiedCount].Mass := LItem.Mass * Int64(Max(1, AStride));
     Inc(LUnifiedCount);
   end;
   if LUnifiedCount > 1 then
   begin
     SortCandidates(0, LUnifiedCount - 1);
+  end;
+  { Detect recurring multi-byte EOF suffixes and ambiguous non-ubiquitous 1B
+    cues before allocating local vs distal link budgets. }
+  LEndSpanLimit := Min(32, LBudget div 32);
+  for I := 0 to High(AEndSpans) do
+  begin
+    if (AEndSpans[I].Mass >= 2) and (AEndSpans[I].Key.Width >= 2) and
+      (AReserveEnd < LEndSpanLimit) then
+    begin
+      Inc(AReserveEnd);
+    end;
+  end;
+  LMultiCueCount := 0;
+  if (AData.Limits.MaxDistance > 2) and (ADict.Width >= 3) then
+  begin
+    LMaxCueCount := Min(Int64(4096), Max(Int64(64), AData.SelectedBytes div 16));
+    for I := 0 to 255 do
+    begin
+      if (ADict.Unigrams[I] < 0) or (AByteCounts[I] < 4) or
+        (AByteCounts[I] > LMaxCueCount) then
+      begin
+        Continue;
+      end;
+      LDistinctSucc := 0;
+      for LNextIdx := 0 to 255 do
+      begin
+        if (ADict.Unigrams[LNextIdx] >= 0) and
+          (APairs[I * 256 + LNextIdx] >= 2) then
+        begin
+          Inc(LDistinctSucc);
+        end;
+      end;
+      if LDistinctSucc >= 2 then
+      begin
+        ADict.MultiCueMask[I] := True;
+        Inc(LMultiCueCount);
+      end;
+    end;
+    if LMultiCueCount > 0 then
+    begin
+      AReserveMulti := Min(32, LBudget div 8);
+    end;
   end;
   { Prepare skip-gram candidates before choosing the distal reserve. }
   LSkipList := nil;
@@ -1046,15 +1186,72 @@ begin
       SortSkips(0, LSkipCount - 1);
     end;
   end;
-  LLocalBudget := LBudget;
+  LLocalBudget := LBudget - AReserveEnd - AReserveMulti;
+  if LLocalBudget < LBudget div 2 then
+  begin
+    LLocalBudget := LBudget div 2;
+    AReserveMulti := Min(AReserveMulti, LBudget - LLocalBudget);
+    AReserveEnd := Min(AReserveEnd, LBudget - LLocalBudget - AReserveMulti);
+  end;
   if (ADict.Distance > 0) and (LSkipCount > 0) then
   begin
-    Dec(LLocalBudget, LBudget div 8);
+    Dec(LLocalBudget, Min(LLocalBudget div 4, LBudget div 8));
   end;
   LDeferred := nil;
   LDeferredCount := 0;
-  { Pass A (Spans): admit 2..MaxSpan spans strictly in unified mass order so
-    high-frequency multi-byte spans are never evicted by count-1 bigrams. }
+  { Reserve recurring multi-byte EOF suffix spans (e.g. deliberate empty 'E:')
+    before noise bigrams fill MaxEvidence. }
+  LEndSpanLimit := Min(32, LMax div 16);
+  LCount := 0;
+  for I := 0 to High(AEndSpans) do
+  begin
+    if (AEndSpans[I].Mass < 2) or (AEndSpans[I].Key.Width < 2) or
+      (LCount >= LEndSpanLimit) or (ADict.SpanCount >= LMax) then
+    begin
+      Continue;
+    end;
+    LParent := ADict.Unigrams[AEndSpans[I].Key.Bytes[0]];
+    if LParent < 0 then
+    begin
+      Continue;
+    end;
+    for J := 1 to AEndSpans[I].Key.Width - 1 do
+    begin
+      LByte := AEndSpans[I].Key.Bytes[J];
+      if (ADict.Unigrams[LByte] < 0) or (ADict.SpanCount >= LMax) then
+      begin
+        LParent := -1;
+        Break;
+      end;
+      if J = 1 then
+      begin
+        LPair := Integer(AEndSpans[I].Key.Bytes[0]) * 256 + LByte;
+        if ADict.Pairs[LPair] = 0 then
+        begin
+          SetString(LText, PAnsiChar(@AEndSpans[I].Key.Bytes[0]), 2);
+          Insert(LParent, LByte, LText);
+          ADict.Pairs[LPair] := LId + 1;
+        end;
+        LParent := ADict.Pairs[LPair] - 1;
+      end
+      else
+      begin
+        LId := ADict.Child(LParent, LByte);
+        if LId < 0 then
+        begin
+          SetString(LText, PAnsiChar(@AEndSpans[I].Key.Bytes[0]), J + 1);
+          Insert(LParent, LByte, LText);
+        end;
+        LParent := LId;
+      end;
+    end;
+    if LParent >= 0 then
+    begin
+      Inc(LCount);
+    end;
+  end;
+  { Pass A (Spans): admit 2..MaxSpan spans strictly in unified ranked order so
+    cohesive multi-byte spans are never evicted by rare bigrams. }
   for I := 0 to LUnifiedCount - 1 do
   begin
     LItem := LUnified[I];
@@ -1077,22 +1274,70 @@ begin
     else
     begin
       LParent := ADict.Unigrams[LItem.Key.Bytes[0]];
-      for J := 1 to LItem.Key.Width - 2 do
-      begin
-        if LParent < 0 then
-        begin
-          Break;
-        end;
-        LParent := ADict.Child(LParent, LItem.Key.Bytes[J]);
-      end;
-      LByte := LItem.Key.Bytes[LItem.Key.Width - 1];
-      if (LParent < 0) or (ADict.Unigrams[LByte] < 0) or
-        (ADict.Child(LParent, LByte) >= 0) then
+      if LParent < 0 then
       begin
         Continue;
       end;
-      SetString(LText, PAnsiChar(@LItem.Key.Bytes[0]), LItem.Key.Width);
-      Insert(LParent, LByte, LText);
+      LCount := 0;
+      for J := 1 to LItem.Key.Width - 1 do
+      begin
+        LByte := LItem.Key.Bytes[J];
+        if ADict.Unigrams[LByte] < 0 then
+        begin
+          LParent := -1;
+          Break;
+        end;
+        if J = 1 then
+        begin
+          LPair := Integer(LItem.Key.Bytes[0]) * 256 + LByte;
+          if ADict.Pairs[LPair] = 0 then
+          begin
+            Inc(LCount);
+          end
+          else
+          begin
+            LParent := ADict.Pairs[LPair] - 1;
+          end;
+        end
+        else if (LCount > 0) or (ADict.Child(LParent, LByte) < 0) then
+        begin
+          Inc(LCount);
+        end
+        else
+        begin
+          LParent := ADict.Child(LParent, LByte);
+        end;
+      end;
+      if (LParent < 0) or (LCount = 0) or (ADict.SpanCount + LCount > LMax) then
+      begin
+        Continue;
+      end;
+      LParent := ADict.Unigrams[LItem.Key.Bytes[0]];
+      for J := 1 to LItem.Key.Width - 1 do
+      begin
+        LByte := LItem.Key.Bytes[J];
+        if J = 1 then
+        begin
+          LPair := Integer(LItem.Key.Bytes[0]) * 256 + LByte;
+          if ADict.Pairs[LPair] = 0 then
+          begin
+            SetString(LText, PAnsiChar(@LItem.Key.Bytes[0]), 2);
+            Insert(LParent, LByte, LText);
+            ADict.Pairs[LPair] := LId + 1;
+          end;
+          LParent := ADict.Pairs[LPair] - 1;
+        end
+        else
+        begin
+          LId := ADict.Child(LParent, LByte);
+          if LId < 0 then
+          begin
+            SetString(LText, PAnsiChar(@LItem.Key.Bytes[0]), J + 1);
+            Insert(LParent, LByte, LText);
+          end;
+          LParent := LId;
+        end;
+      end;
     end;
   end;
   { Pass B (Links): preserve recurring (Mass >= 2) 1-byte transitions first so
@@ -1172,10 +1417,14 @@ begin
   end;
   { Reclaim any unused distal slots for deferred local links before admitting
     distal links if there are fewer distal candidates than reserved slots. }
-  LCount := Min(LSkipCount, LBudget - LLocalBudget);
+  LCount := Min(LSkipCount, LBudget - AReserveEnd - AReserveMulti - LLocalBudget);
+  if LCount < 0 then
+  begin
+    LCount := 0;
+  end;
   for I := 0 to LDeferredCount - 1 do
   begin
-    if ADict.LinkCount >= LBudget - LCount then
+    if ADict.LinkCount >= LBudget - AReserveEnd - AReserveMulti - LCount then
     begin
       Break;
     end;
@@ -1199,7 +1448,7 @@ begin
   begin
     for I := 0 to LSkipCount - 1 do
     begin
-      if ADict.LinkCount >= LBudget then
+      if ADict.LinkCount >= LBudget - AReserveEnd - AReserveMulti then
       begin
         Break;
       end;
@@ -1226,9 +1475,61 @@ begin
       end;
     end;
   end;
-  { Preserve every admitted positive-length continuation before spending any
-    remaining link capacity on one-byte immediate end-of-source evidence. }
+  SetLength(ADict.MultiGivenMask, ADict.SpanCount);
+  SetLength(AData.Evidence, ADict.SpanCount);
+end;
+
+procedure FinishEndLinks(var AData: TLearningResult; var ADict: TDictionary;
+  const AEndCounts: TCounts; const AEndSpans: TCandidates);
+var
+  LHeap: TCandidates;
+  LItem: TCandidate;
+  I: Integer;
+  J: Integer;
+  LByte: Integer;
+  LPair: Integer;
+  LId: Integer;
+
+  function NewEndLink(const ACue: Integer): Integer;
+  begin
+    Result := ADict.LinkCount;
+    Inc(ADict.LinkCount);
+    AData.LinkEvidence[Result].Cue := AData.Evidence[ACue].Span;
+    AData.LinkEvidence[Result].Value := '';
+    ADict.Condition[Result] := ACue;
+  end;
+
+begin
+  { Admit recurring multi-byte EOF cues (e.g. 'E:' with StopChance=1.0)
+    followed by 1-byte immediate end-of-source evidence. }
   ADict.EndStart := ADict.LinkCount;
+  for I := 0 to High(AEndSpans) do
+  begin
+    if (AEndSpans[I].Mass < 2) or (AEndSpans[I].Key.Width < 2) or
+      (ADict.LinkCount >= AData.Limits.MaxLinks) then
+    begin
+      Continue;
+    end;
+    LPair := Integer(AEndSpans[I].Key.Bytes[0]) * 256 +
+      Integer(AEndSpans[I].Key.Bytes[1]);
+    LId := ADict.Pairs[LPair] - 1;
+    if LId < 0 then
+    begin
+      Continue;
+    end;
+    for J := 2 to AEndSpans[I].Key.Width - 1 do
+    begin
+      LId := ADict.Child(LId, AEndSpans[I].Key.Bytes[J]);
+      if LId < 0 then
+      begin
+        Break;
+      end;
+    end;
+    if (LId >= 0) and (ADict.SpanEnds[LId] = 0) then
+    begin
+      ADict.SpanEnds[LId] := 1 + NewEndLink(LId);
+    end;
+  end;
   LHeap := nil;
   SetLength(LHeap, Min(256, AData.Limits.MaxLinks - ADict.LinkCount));
   LItem := Default(TCandidate);
@@ -1241,6 +1542,7 @@ begin
     end;
     LItem.Key.Bytes[0] := I;
     LItem.Mass := AEndCounts[I];
+    LItem.Score := LItem.Mass;
     Offer(LHeap, LItem);
   end;
   OrderHeap(LHeap);
@@ -1254,24 +1556,279 @@ begin
     LByte := LItem.Key.Bytes[0];
     ADict.Ends[LByte] := 1 + NewEndLink(ADict.Unigrams[LByte]);
   end;
-  SetLength(AData.Evidence, ADict.SpanCount);
   SetLength(AData.LinkEvidence, ADict.LinkCount);
 end;
 
-procedure TWorker.CountEvidence;
+procedure TWorker.DiscoverMultiConds;
+const
+  CRingCap = 128;
+  CHitBuckets = 4096;
+  CHitMask = CHitBuckets - 1;
+type
+  TRingItem = record
+    SpanId: Integer;
+    EndPos: Integer;
+  end;
 var
   LPart: TPart;
   I: Integer;
   J: Integer;
+  K: Integer;
+  LBufStart: Integer;
+  LEnd: Integer;
+  LRight: Integer;
+  LLast: Integer;
+  LId: Integer;
+  LPair: Integer;
+  LRing: array[0..CRingCap - 1] of TRingItem;
+  LRingCount: Integer;
+  LReplaceIdx: Integer;
+  LOldestEnd: Integer;
+  LCueByte: Byte;
+  LNextByte: Byte;
+  LDist: Integer;
+
+  procedure PushRing(const ASpanId, AEndPos: Integer);
+  var
+    LI: Integer;
+  begin
+    for LI := 0 to LRingCount - 1 do
+    begin
+      if LRing[LI].SpanId = ASpanId then
+      begin
+        if AEndPos >= LRing[LI].EndPos then
+        begin
+          LRing[LI].EndPos := AEndPos;
+        end;
+        Exit;
+      end;
+    end;
+    if LRingCount < CRingCap then
+    begin
+      LRing[LRingCount].SpanId := ASpanId;
+      LRing[LRingCount].EndPos := AEndPos;
+      Inc(LRingCount);
+      Exit;
+    end;
+    LReplaceIdx := 0;
+    LOldestEnd := LRing[0].EndPos;
+    for LI := 1 to CRingCap - 1 do
+    begin
+      if LRing[LI].EndPos < LOldestEnd then
+      begin
+        LOldestEnd := LRing[LI].EndPos;
+        LReplaceIdx := LI;
+      end;
+    end;
+    LRing[LReplaceIdx].SpanId := ASpanId;
+    LRing[LReplaceIdx].EndPos := AEndPos;
+  end;
+
+  procedure AddHit(const AGiven: Integer; const ACue, AVal: Byte);
+  var
+    LB: Integer;
+    LS: Integer;
+  begin
+    LB := Integer(((QWord(AGiven + 1) * 2654435761) xor
+      (QWord(ACue) * 2246822519) xor (QWord(AVal) * 3266489917)) and
+      QWord(CHitMask));
+    LS := FMultiHitHeads[LB] - 1;
+    while LS >= 0 do
+    begin
+      if (FMultiHits[LS].GivenSpan = AGiven) and
+        (FMultiHits[LS].CueByte = ACue) and (FMultiHits[LS].ValByte = AVal) then
+      begin
+        Inc(FMultiHits[LS].Support);
+        Exit;
+      end;
+      LS := FMultiHits[LS].Next;
+    end;
+    if FMultiHitCount >= 4096 then
+    begin
+      Exit;
+    end;
+    if FMultiHitCount = Length(FMultiHits) then
+    begin
+      SetLength(FMultiHits, Max(64, FMultiHitCount * 2));
+    end;
+    LS := FMultiHitCount;
+    Inc(FMultiHitCount);
+    FMultiHits[LS].GivenSpan := AGiven;
+    FMultiHits[LS].CueByte := ACue;
+    FMultiHits[LS].ValByte := AVal;
+    FMultiHits[LS].Support := 1;
+    FMultiHits[LS].Next := FMultiHitHeads[LB] - 1;
+    FMultiHitHeads[LB] := LS + 1;
+  end;
+
+  procedure AddTrial(const AGiven: Integer; const ACue: Byte);
+  var
+    LB: Integer;
+    LS: Integer;
+  begin
+    LB := Integer(((QWord(AGiven + 1) * 2654435761) xor
+      (QWord(ACue) * 2246822519)) and QWord(CHitMask));
+    LS := FMultiTrialHeads[LB] - 1;
+    while LS >= 0 do
+    begin
+      if (FMultiTrials[LS].GivenSpan = AGiven) and
+        (FMultiTrials[LS].CueByte = ACue) then
+      begin
+        Inc(FMultiTrials[LS].Trials);
+        Exit;
+      end;
+      LS := FMultiTrials[LS].Next;
+    end;
+    if FMultiTrialCount >= 4096 then
+    begin
+      Exit;
+    end;
+    if FMultiTrialCount = Length(FMultiTrials) then
+    begin
+      SetLength(FMultiTrials, Max(64, FMultiTrialCount * 2));
+    end;
+    LS := FMultiTrialCount;
+    Inc(FMultiTrialCount);
+    FMultiTrials[LS].GivenSpan := AGiven;
+    FMultiTrials[LS].CueByte := ACue;
+    FMultiTrials[LS].Trials := 1;
+    FMultiTrials[LS].Next := FMultiTrialHeads[LB] - 1;
+    FMultiTrialHeads[LB] := LS + 1;
+  end;
+
+begin
+  FMultiHitCount := 0;
+  FMultiTrialCount := 0;
+  SetLength(FMultiHitHeads, CHitBuckets);
+  SetLength(FMultiTrialHeads, CHitBuckets);
+  FillChar(FMultiHitHeads[0], Length(FMultiHitHeads) * SizeOf(Integer), 0);
+  FillChar(FMultiTrialHeads[0], Length(FMultiTrialHeads) * SizeOf(Integer), 0);
+  for LPart in FParts do
+  begin
+    LEnd := LPart.Start + LPart.Count;
+    LRight := LEnd + LPart.Right;
+    LBufStart := LPart.Start - Min(LPart.Start,
+      Integer(Min(LPart.Offset, Int64(FMultiDistance))));
+    LRingCount := 0;
+    for I := LBufStart to LEnd - 1 do
+    begin
+      if (I >= LPart.Start) and (I + 1 < LRight) and
+        FDict^.MultiCueMask[FBytes[I]] then
+      begin
+        LCueByte := FBytes[I];
+        LNextByte := FBytes[I + 1];
+        for K := 0 to LRingCount - 1 do
+        begin
+          if LRing[K].EndPos >= I then
+          begin
+            Continue;
+          end;
+          LDist := I - LRing[K].EndPos;
+          if LDist > FMultiDistance then
+          begin
+            Continue;
+          end;
+          AddTrial(LRing[K].SpanId, LCueByte);
+          AddHit(LRing[K].SpanId, LCueByte, LNextByte);
+        end;
+      end;
+      if I + 1 >= LRight then
+      begin
+        Continue;
+      end;
+      LPair := Integer(FBytes[I]) * 256 + Integer(FBytes[I + 1]);
+      LId := FDict^.Pairs[LPair] - 1;
+      if LId < 0 then
+      begin
+        Continue;
+      end;
+      LLast := Min(LRight - 1, I + FWidth - 1);
+      for J := I + 2 to LLast do
+      begin
+        LId := FDict^.Child(LId, FBytes[J]);
+        if LId < 0 then
+        begin
+          Break;
+        end;
+        if J < LEnd then
+        begin
+          PushRing(LId, J);
+        end;
+      end;
+    end;
+  end;
+end;
+
+procedure TWorker.CountEvidence;
+const
+  CRingCap = 128;
+type
+  TRingItem = record
+    SpanId: Integer;
+    EndPos: Integer;
+  end;
+var
+  LPart: TPart;
+  I: Integer;
+  J: Integer;
+  K: Integer;
   LId: Integer;
   LEdge: Integer;
   LPair: Integer;
   LLast: Integer;
   LRight: Integer;
   LEnd: Integer;
+  LBufStart: Integer;
   LSlot: Integer;
   LOrigin: Int64;
   LStop: Boolean;
+  LEndW: Integer;
+  LEndMaxW: Integer;
+  LRing: array[0..CRingCap - 1] of TRingItem;
+  LRingCount: Integer;
+  LReplaceIdx: Integer;
+  LOldestEnd: Integer;
+  LTrialSeen: array[0..CRingCap - 1] of Integer;
+  LTrialSeenCount: Integer;
+  LSeenFlag: Boolean;
+  LMCIdx: Integer;
+  LDist: Integer;
+
+  procedure PushMultiRing(const ASpanId, AEndPos: Integer);
+  var
+    LI: Integer;
+  begin
+    for LI := 0 to LRingCount - 1 do
+    begin
+      if LRing[LI].SpanId = ASpanId then
+      begin
+        if AEndPos >= LRing[LI].EndPos then
+        begin
+          LRing[LI].EndPos := AEndPos;
+        end;
+        Exit;
+      end;
+    end;
+    if LRingCount < CRingCap then
+    begin
+      LRing[LRingCount].SpanId := ASpanId;
+      LRing[LRingCount].EndPos := AEndPos;
+      Inc(LRingCount);
+      Exit;
+    end;
+    LReplaceIdx := 0;
+    LOldestEnd := LRing[0].EndPos;
+    for LI := 1 to CRingCap - 1 do
+    begin
+      if LRing[LI].EndPos < LOldestEnd then
+      begin
+        LOldestEnd := LRing[LI].EndPos;
+        LReplaceIdx := LI;
+      end;
+    end;
+    LRing[LReplaceIdx].SpanId := ASpanId;
+    LRing[LReplaceIdx].EndPos := AEndPos;
+  end;
 
   procedure RecordHit(const AId, APosition: Integer); inline;
   var
@@ -1328,6 +1885,38 @@ begin
     LEnd := LPart.Start + LPart.Count;
     LOrigin := LPart.Offset - LPart.Start;
     LRight := LEnd + LPart.Right;
+    LRingCount := 0;
+    if FDict^.MultiCondCount > 0 then
+    begin
+      LBufStart := LPart.Start - Min(LPart.Start,
+        Integer(Min(LPart.Offset, Int64(FDict^.MultiDistance))));
+      for I := LBufStart to LPart.Start - 1 do
+      begin
+        if I + 1 >= LRight then
+        begin
+          Break;
+        end;
+        LPair := Integer(FBytes[I]) * 256 + Integer(FBytes[I + 1]);
+        LId := FDict^.Pairs[LPair] - 1;
+        if LId < 0 then
+        begin
+          Continue;
+        end;
+        LLast := Min(LRight - 1, I + FWidth - 1);
+        for J := I + 2 to LLast do
+        begin
+          LId := FDict^.Child(LId, FBytes[J]);
+          if LId < 0 then
+          begin
+            Break;
+          end;
+          if (J < LPart.Start) and (FDict^.MultiGivenMask[LId] > 0) then
+          begin
+            PushMultiRing(LId, J);
+          end;
+        end;
+      end;
+    end;
     for I := LPart.Start to LEnd - 1 do
     begin
       LLast := Min(LRight - 1, I + FWidth - 1);
@@ -1346,6 +1935,82 @@ begin
         begin
           RecordHit(FDict^.SpanCount + LEdge, I + 1);
           Inc(FStops[LEdge]);
+        end;
+        LEndMaxW := Min(FWidth, Min(LEnd, Integer(Min(Int64(FWidth),
+          LPart.Offset + LPart.Count))));
+        for LEndW := 2 to LEndMaxW do
+        begin
+          LPair := Integer(FBytes[LEnd - LEndW]) * 256 +
+            Integer(FBytes[LEnd - LEndW + 1]);
+          LId := FDict^.Pairs[LPair] - 1;
+          if LId < 0 then
+          begin
+            Continue;
+          end;
+          for J := 2 to LEndW - 1 do
+          begin
+            LId := FDict^.Child(LId, FBytes[LEnd - LEndW + J]);
+            if LId < 0 then
+            begin
+              Break;
+            end;
+          end;
+          if (LId >= 0) and (FDict^.SpanEnds[LId] > 0) then
+          begin
+            LEdge := FDict^.SpanEnds[LId] - 1;
+            Inc(FLocalTrials);
+            RecordHit(FDict^.SpanCount + LEdge, I + 1);
+            Inc(FStops[LEdge]);
+          end;
+        end;
+      end;
+      if (FDict^.MultiCondCount > 0) and FDict^.MultiCueMask[FBytes[I]] and
+        (I + 1 < LRight) and (LRingCount > 0) then
+      begin
+        FillChar(LTrialSeen, SizeOf(LTrialSeen), 0);
+        LTrialSeenCount := 0;
+        for K := 0 to LRingCount - 1 do
+        begin
+          if LRing[K].EndPos >= I then
+          begin
+            Continue;
+          end;
+          LDist := I - LRing[K].EndPos;
+          if LDist > FDict^.MultiDistance then
+          begin
+            Continue;
+          end;
+          for LMCIdx := 0 to FDict^.MultiCondCount - 1 do
+          begin
+            if (FDict^.MultiConds[LMCIdx].GivenSpan = LRing[K].SpanId) and
+              (FDict^.MultiConds[LMCIdx].CueByte = FBytes[I]) then
+            begin
+              LSlot := FDict^.MultiConds[LMCIdx].TrialSlot;
+              LSeenFlag := False;
+              for J := 0 to LTrialSeenCount - 1 do
+              begin
+                if LTrialSeen[J] = LSlot then
+                begin
+                  LSeenFlag := True;
+                  Break;
+                end;
+              end;
+              if not LSeenFlag then
+              begin
+                if LTrialSeenCount < CRingCap then
+                begin
+                  LTrialSeen[LTrialSeenCount] := LSlot;
+                  Inc(LTrialSeenCount);
+                end;
+                Inc(FHistory[LSlot]);
+              end;
+              if FDict^.MultiConds[LMCIdx].ValByte = FBytes[I + 1] then
+              begin
+                Inc(FJointTrials);
+                RecordEdge(FDict^.MultiConds[LMCIdx].LinkId, I + 1, -1);
+              end;
+            end;
+          end;
         end;
       end;
       if (FDict^.Distance > 0) and (LOrigin + I >= FDict^.Distance) then
@@ -1394,6 +2059,10 @@ begin
           Break;
         end;
         RecordHit(LId, I);
+        if (FDict^.MultiCondCount > 0) and (FDict^.MultiGivenMask[LId] > 0) then
+        begin
+          PushMultiRing(LId, J);
+        end;
         LEdge := FDict^.Edges[LId] - 1;
         if LEdge >= 0 then
         begin
@@ -1406,13 +2075,13 @@ end;
 
 procedure TWorker.Execute;
 begin
-  if Assigned(FDict) then
-  begin
-    CountEvidence;
-  end
-  else
-  begin
-    Discover;
+  case FPass of
+    wpDiscover:
+      Discover;
+    wpMultiCond:
+      DiscoverMultiConds;
+    wpCount:
+      CountEvidence;
   end;
 end;
 
@@ -1428,11 +2097,304 @@ var
   LBytesSeen: TCounts;
   LPairs: TCounts;
   LEndCounts: TCounts;
+  LEndSpans: TCandidates;
   LSkips: TSkipTable;
+  LMultiHits: array of TMultiHitEntry;
+  LMultiHitCount: Integer;
+  LMultiTrials: array of TMultiTrialEntry;
+  LMultiTrialCount: Integer;
+  LReserveEnd: Integer;
+  LReserveMulti: Integer;
   LTrials: TCounts;
   LStride: Integer;
+  LMaxLeft: Integer;
 
-  function Prepare(const AWorker: TWorker): Boolean;
+  procedure AddEndSpan(const AKey: TWordKey);
+  var
+    LI: Integer;
+    LW: Integer;
+    LSub: TWordKey;
+    LFound: Boolean;
+  begin
+    for LW := 2 to AKey.Width do
+    begin
+      LSub := Default(TWordKey);
+      LSub.Width := Byte(LW);
+      Move(AKey.Bytes[AKey.Width - LW], LSub.Bytes[0], LW);
+      LFound := False;
+      for LI := 0 to High(LEndSpans) do
+      begin
+        if CompareKey(LEndSpans[LI].Key, LSub) = 0 then
+        begin
+          Inc(LEndSpans[LI].Mass);
+          LEndSpans[LI].Score := LEndSpans[LI].Mass;
+          LFound := True;
+          Break;
+        end;
+      end;
+      if (not LFound) and (Length(LEndSpans) < 512) then
+      begin
+        LI := Length(LEndSpans);
+        SetLength(LEndSpans, LI + 1);
+        LEndSpans[LI].Key := LSub;
+        LEndSpans[LI].Mass := 1;
+        LEndSpans[LI].Score := 1;
+      end;
+    end;
+  end;
+
+  procedure MergeMultiConds(const AWorker: TWorker);
+  var
+    LI: Integer;
+    LJ: Integer;
+    LFound: Boolean;
+  begin
+    for LI := 0 to AWorker.FMultiTrialCount - 1 do
+    begin
+      LFound := False;
+      for LJ := 0 to LMultiTrialCount - 1 do
+      begin
+        if (LMultiTrials[LJ].GivenSpan = AWorker.FMultiTrials[LI].GivenSpan) and
+          (LMultiTrials[LJ].CueByte = AWorker.FMultiTrials[LI].CueByte) then
+        begin
+          Inc(LMultiTrials[LJ].Trials, AWorker.FMultiTrials[LI].Trials);
+          LFound := True;
+          Break;
+        end;
+      end;
+      if (not LFound) and (LMultiTrialCount < 4096) then
+      begin
+        if LMultiTrialCount = Length(LMultiTrials) then
+        begin
+          SetLength(LMultiTrials, Max(64, LMultiTrialCount * 2));
+        end;
+        LMultiTrials[LMultiTrialCount] := AWorker.FMultiTrials[LI];
+        Inc(LMultiTrialCount);
+      end;
+    end;
+    for LI := 0 to AWorker.FMultiHitCount - 1 do
+    begin
+      LFound := False;
+      for LJ := 0 to LMultiHitCount - 1 do
+      begin
+        if (LMultiHits[LJ].GivenSpan = AWorker.FMultiHits[LI].GivenSpan) and
+          (LMultiHits[LJ].CueByte = AWorker.FMultiHits[LI].CueByte) and
+          (LMultiHits[LJ].ValByte = AWorker.FMultiHits[LI].ValByte) then
+        begin
+          Inc(LMultiHits[LJ].Support, AWorker.FMultiHits[LI].Support);
+          LFound := True;
+          Break;
+        end;
+      end;
+      if (not LFound) and (LMultiHitCount < 4096) then
+      begin
+        if LMultiHitCount = Length(LMultiHits) then
+        begin
+          SetLength(LMultiHits, Max(64, LMultiHitCount * 2));
+        end;
+        LMultiHits[LMultiHitCount] := AWorker.FMultiHits[LI];
+        Inc(LMultiHitCount);
+      end;
+    end;
+  end;
+
+  procedure AdmitMultiConds;
+  type
+    TScoredCond = record
+      GivenSpan: Integer;
+      CueByte: Byte;
+      ValByte: Byte;
+      Support: Int64;
+      Score: Int64;
+    end;
+  var
+    LList: array of TScoredCond;
+    LListCount: Integer;
+    LI: Integer;
+    LJ: Integer;
+    LK: Integer;
+    LSwap: TScoredCond;
+    LTrialCnt: Int64;
+    LBaseSup: Int64;
+    LBaseTot: Int64;
+    LLinkId: Integer;
+    LSlot: Integer;
+    LMaxAdd: Integer;
+  begin
+    LList := nil;
+    LListCount := 0;
+    for LI := 0 to LMultiHitCount - 1 do
+    begin
+      if LMultiHits[LI].Support < 2 then
+      begin
+        Continue;
+      end;
+      if LDict.Forward[Integer(LMultiHits[LI].CueByte) * 256 +
+        Integer(LMultiHits[LI].ValByte)] = 0 then
+      begin
+        Continue;
+      end;
+      LTrialCnt := 0;
+      for LJ := 0 to LMultiTrialCount - 1 do
+      begin
+        if (LMultiTrials[LJ].GivenSpan = LMultiHits[LI].GivenSpan) and
+          (LMultiTrials[LJ].CueByte = LMultiHits[LI].CueByte) then
+        begin
+          LTrialCnt := LMultiTrials[LJ].Trials;
+          Break;
+        end;
+      end;
+      if LTrialCnt < LMultiHits[LI].Support then
+      begin
+        LTrialCnt := LMultiHits[LI].Support;
+      end;
+      LBaseSup := LPairs[Integer(LMultiHits[LI].CueByte) * 256 +
+        Integer(LMultiHits[LI].ValByte)];
+      LBaseTot := LBytesSeen[LMultiHits[LI].CueByte];
+      if (LBaseTot <= 0) or (LBaseSup <= 0) then
+      begin
+        Continue;
+      end;
+      { Shrunk Bayesian lift gate: Support / (Trials + 1) > BaseSup / BaseTot. }
+      if LMultiHits[LI].Support * LBaseTot <= LBaseSup * (LTrialCnt + 1) then
+      begin
+        Continue;
+      end;
+      if LListCount = Length(LList) then
+      begin
+        SetLength(LList, Max(32, LListCount * 2));
+      end;
+      LList[LListCount].GivenSpan := LMultiHits[LI].GivenSpan;
+      LList[LListCount].CueByte := LMultiHits[LI].CueByte;
+      LList[LListCount].ValByte := LMultiHits[LI].ValByte;
+      LList[LListCount].Support := LMultiHits[LI].Support;
+      LList[LListCount].Score := (LMultiHits[LI].Support * 1000000) div
+        (LTrialCnt + 1) +
+        Int64(Length(AData.Evidence[LMultiHits[LI].GivenSpan].Span)) * 50000;
+      Inc(LListCount);
+    end;
+    for LI := 0 to LListCount - 2 do
+    begin
+      for LJ := LI + 1 to LListCount - 1 do
+      begin
+        if (LList[LJ].Score > LList[LI].Score) or
+          ((LList[LJ].Score = LList[LI].Score) and
+          ((LList[LJ].Support > LList[LI].Support) or
+          ((LList[LJ].Support = LList[LI].Support) and
+          (LList[LJ].GivenSpan < LList[LI].GivenSpan)))) then
+        begin
+          LSwap := LList[LI];
+          LList[LI] := LList[LJ];
+          LList[LJ] := LSwap;
+        end;
+      end;
+    end;
+    LMaxAdd := Min(LReserveMulti, AData.Limits.MaxLinks - LReserveEnd -
+      LDict.LinkCount);
+    for LI := 0 to LListCount - 1 do
+    begin
+      if (LDict.MultiCondCount >= LMaxAdd) or
+        (LDict.LinkCount >= AData.Limits.MaxLinks - LReserveEnd) then
+      begin
+        Break;
+      end;
+      LSlot := -1;
+      for LJ := 0 to LDict.MultiCondCount - 1 do
+      begin
+        if (LDict.MultiConds[LJ].GivenSpan = LList[LI].GivenSpan) and
+          (LDict.MultiConds[LJ].CueByte = LList[LI].CueByte) then
+        begin
+          LSlot := LDict.MultiConds[LJ].TrialSlot;
+          Break;
+        end;
+      end;
+      if LSlot < 0 then
+      begin
+        LSlot := LDict.Conditions;
+        Inc(LDict.Conditions);
+      end;
+      LLinkId := LDict.LinkCount;
+      Inc(LDict.LinkCount);
+      AData.LinkEvidence[LLinkId].Cue :=
+        AData.Evidence[LDict.Unigrams[LList[LI].CueByte]].Span;
+      AData.LinkEvidence[LLinkId].Value :=
+        AData.Evidence[LDict.Unigrams[LList[LI].ValByte]].Span;
+      AData.LinkEvidence[LLinkId].Given :=
+        AData.Evidence[LList[LI].GivenSpan].Span;
+      LDict.Condition[LLinkId] := LSlot;
+      SetLength(LDict.MultiConds, LDict.MultiCondCount + 1);
+      LDict.MultiConds[LDict.MultiCondCount].GivenSpan := LList[LI].GivenSpan;
+      LDict.MultiConds[LDict.MultiCondCount].CueByte := LList[LI].CueByte;
+      LDict.MultiConds[LDict.MultiCondCount].ValByte := LList[LI].ValByte;
+      LDict.MultiConds[LDict.MultiCondCount].LinkId := LLinkId;
+      LDict.MultiConds[LDict.MultiCondCount].TrialSlot := LSlot;
+      Inc(LDict.MultiCondCount);
+      LDict.MultiGivenMask[LList[LI].GivenSpan] := 1;
+      { Admit sibling outcomes of the same (GivenSpan, CueByte) so the
+        conditional distribution sums to 1.0 for unbiased collision scoring. }
+      for LJ := 0 to LMultiHitCount - 1 do
+      begin
+        if (LDict.MultiCondCount >= LMaxAdd) or
+          (LDict.LinkCount >= AData.Limits.MaxLinks - LReserveEnd) then
+        begin
+          Break;
+        end;
+        if (LMultiHits[LJ].GivenSpan <> LList[LI].GivenSpan) or
+          (LMultiHits[LJ].CueByte <> LList[LI].CueByte) or
+          (LMultiHits[LJ].ValByte = LList[LI].ValByte) or
+          (LMultiHits[LJ].Support < 1) then
+        begin
+          Continue;
+        end;
+        if LDict.Forward[Integer(LMultiHits[LJ].CueByte) * 256 +
+          Integer(LMultiHits[LJ].ValByte)] = 0 then
+        begin
+          Continue;
+        end;
+        LLinkId := -1;
+        for LK := 0 to LDict.MultiCondCount - 1 do
+        begin
+          if (LDict.MultiConds[LK].GivenSpan = LMultiHits[LJ].GivenSpan) and
+            (LDict.MultiConds[LK].CueByte = LMultiHits[LJ].CueByte) and
+            (LDict.MultiConds[LK].ValByte = LMultiHits[LJ].ValByte) then
+          begin
+            LLinkId := LK;
+            Break;
+          end;
+        end;
+        if LLinkId >= 0 then
+        begin
+          Continue;
+        end;
+        LLinkId := LDict.LinkCount;
+        Inc(LDict.LinkCount);
+        AData.LinkEvidence[LLinkId].Cue :=
+          AData.Evidence[LDict.Unigrams[LMultiHits[LJ].CueByte]].Span;
+        AData.LinkEvidence[LLinkId].Value :=
+          AData.Evidence[LDict.Unigrams[LMultiHits[LJ].ValByte]].Span;
+        AData.LinkEvidence[LLinkId].Given :=
+          AData.Evidence[LMultiHits[LJ].GivenSpan].Span;
+        LDict.Condition[LLinkId] := LSlot;
+        SetLength(LDict.MultiConds, LDict.MultiCondCount + 1);
+        LDict.MultiConds[LDict.MultiCondCount].GivenSpan :=
+          LMultiHits[LJ].GivenSpan;
+        LDict.MultiConds[LDict.MultiCondCount].CueByte :=
+          LMultiHits[LJ].CueByte;
+        LDict.MultiConds[LDict.MultiCondCount].ValByte :=
+          LMultiHits[LJ].ValByte;
+        LDict.MultiConds[LDict.MultiCondCount].LinkId := LLinkId;
+        LDict.MultiConds[LDict.MultiCondCount].TrialSlot := LSlot;
+        Inc(LDict.MultiCondCount);
+      end;
+    end;
+    FillChar(LDict.MultiCueMask, SizeOf(LDict.MultiCueMask), 0);
+    for LI := 0 to LDict.MultiCondCount - 1 do
+    begin
+      LDict.MultiCueMask[LDict.MultiConds[LI].CueByte] := True;
+    end;
+  end;
+
+  function Prepare(const AWorker: TWorker; const APass: TWorkerPass): Boolean;
   var
     LPart: TPart;
     LParts: Integer;
@@ -1445,11 +2407,13 @@ var
     LParts := 0;
     LCount := CBlockSize;
     LAt := 0;
+    AWorker.FPass := APass;
     AWorker.FWidth := AData.Limits.MaxSpan;
     AWorker.FDistance := Min(2, AData.Limits.MaxDistance);
+    AWorker.FMultiDistance := Min(64, AData.Limits.MaxDistance);
     AWorker.FTrace := AData.Limits.MaxProvenance;
     AWorker.FStride := LStride;
-    SetLength(AWorker.FBytes, CBlockSize + DefaultMaximumSpan + 2);
+    SetLength(AWorker.FBytes, CBlockSize + DefaultMaximumSpan + LMaxLeft);
     while (LSource < Length(ASources)) and (LCount > 0) do
     begin
       if not ASources[LSource].Selected or (AData.SourceLengths[LSource] = 0) then
@@ -1458,7 +2422,7 @@ var
         Continue;
       end;
       LRemain := AData.SourceLengths[LSource] - LOffset;
-      LLeft := Min(LOffset, Int64(2));
+      LLeft := Min(LOffset, Int64(LMaxLeft));
       LPart.Source := LSource;
       LPart.Offset := LOffset;
       LPart.Start := LAt + LLeft;
@@ -1504,6 +2468,10 @@ var
     for I := 0 to 255 do
     begin
       Inc(LEndCounts[I], AWorker.FEnds[I]);
+    end;
+    for I := 0 to High(AWorker.FEndWords) do
+    begin
+      AddEndSpan(AWorker.FEndWords[I]);
     end;
     for I := 0 to High(AWorker.FSkips) do
     begin
@@ -1571,7 +2539,7 @@ var
     end;
   end;
 
-  procedure RunPass(const ACounting: Boolean);
+  procedure RunPass(const APass: TWorkerPass);
   var
     LBatch: array of TWorker;
     LCount: Integer;
@@ -1591,13 +2559,13 @@ var
           LJob := TWorker.Create(True);
           LBatch[LCount] := LJob;
           Inc(LCount);
-          if not Prepare(LJob) then
+          if not Prepare(LJob, APass) then
           begin
             Dec(LCount);
             FreeAndNil(LBatch[LCount]);
             Break;
           end;
-          if ACounting then
+          if APass in [wpMultiCond, wpCount] then
           begin
             LJob.FDict := @LDict;
           end;
@@ -1622,13 +2590,13 @@ var
             raise EInOutError.Create('Corpus worker failed: ' +
               LJob.FatalException.ClassName);
           end;
-          if ACounting then
-          begin
-            Merge(LJob);
-          end
-          else
-          begin
-            Store(LJob);
+          case APass of
+            wpDiscover:
+              Store(LJob);
+            wpMultiCond:
+              MergeMultiConds(LJob);
+            wpCount:
+              Merge(LJob);
           end;
         end;
       finally
@@ -1650,22 +2618,36 @@ begin
   AData.SpanObservations := 0;
   AData.Adaptive := True;
   LStride := Max(Int64(1), Min(Int64(128), (AData.SelectedBytes + 262143) div 262144));
+  LMaxLeft := Max(2, Min(64, Max(AData.Limits.MaxSpan, AData.Limits.MaxDistance)));
   SetLength(LBytesSeen, 256);
   SetLength(LPairs, CChannels);
   SetLength(LEndCounts, 256);
+  LEndSpans := nil;
   LSkips := nil;
+  LMultiHits := nil;
+  LMultiHitCount := 0;
+  LMultiTrials := nil;
+  LMultiTrialCount := 0;
+  LReserveEnd := 0;
+  LReserveMulti := 0;
   LDisk := ScratchFile;
   try
-    RunPass(False);
+    RunPass(wpDiscover);
     AData.EvidenceBytes := LDisk.Size;
     BuildDictionary(AData, LDict, LBytesSeen, LPairs, LEndCounts,
-      LSkips, LStride, LDisk, LRuns);
+      LEndSpans, LSkips, LStride, LDisk, LRuns, LReserveEnd, LReserveMulti);
   finally
     LDisk.Free;
   end;
   LRuns := nil;
+  if LReserveMulti > 0 then
+  begin
+    RunPass(wpMultiCond);
+    AdmitMultiConds;
+  end;
+  FinishEndLinks(AData, LDict, LEndCounts, LEndSpans);
   SetLength(LTrials, LDict.Conditions);
-  RunPass(True);
+  RunPass(wpCount);
   AData.PrunedEvidence := AData.SpanObservations;
   for LIndex := 0 to High(AData.Evidence) do
   begin

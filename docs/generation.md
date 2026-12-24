@@ -27,11 +27,20 @@ segment's stop count. A later dead end eliminates that path.
 Each value branches into allowed stop and continuation states. Path scores
 add the logs of the same segment probabilities used by
 [complete-candidate ranking](learning.md). A prefix whose probability is
-already below a complete path cannot overtake it. Search is breadth first.
-`MaxBytes` caps the output, `MaxRounds` caps path depth and `MaxBacktracks`
-limits extra prefix expansions at each depth in aggregate. The solver uses
-the same backtrack bound per solve. One round can complete a one-node path.
-The native draft retains at most 512 proposal states across the whole solve.
+already below a complete path cannot overtake it unless it is continuing an
+active multi-step sequence cloud or hard cloud chain in WFC collapse (bounded
+within 4.0 nats of the current best complete log score so premature 1-byte
+stops do not discard coherent sequence completions before WFC evaluates them).
+Ungrounded multi-step repetition loops (cycles of 1–24 bytes repeating without
+matching cue coverage, conditional support or an active sequence cloud spanning
+the repeat) are damped and terminated with `grRepeated` before emitting
+duplicate cycle copies, while genuine corpus-grounded repetitions (whitespace
+indentation, nested markup and repeated motifs) pass through intact. Search is
+breadth first. `MaxBytes` caps the output, `MaxRounds` caps path depth and
+`MaxBacktracks` limits extra prefix expansions at each depth in aggregate. The
+solver uses the same backtrack bound per solve. One round can complete a
+one-node path. The native draft retains at most 512 proposal states across the
+whole solve.
 
 The [internal WFC adapter](../src/internal/muse.internal.collapse.pas)
 compiles a non-wrapping lattice of size (steps + 1) × 2 × 2 directly for
@@ -45,18 +54,24 @@ and replay on upgrades. No WFC types pass through the library API.
 - Z propagates the decision to continue or finish. The last plane forces
   padding backwards. A live proposal cannot precede padding.
 - The fourth lane encodes bounded active cloud transitions `(PrevState, NextState)`
-  over at most `16` active states (`0` = exclusively uncovered, `1..MaxActiveStates-1`
-  = bounded active cloud IDs). Each transition binds through the step's owner
-  and boundary cells, keeps proposal-specific transition weights distinct even
-  when proposals share the same `(PrevState, NextState)` pair, and enforces
-  temporal continuity (`NextState[t] = PrevState[t+1]`) along `CTime`. Hard
-  cloud links exclude the uncovered fallback and are rejected cleanly if their
-  cloud IDs cannot fit within `MaxActiveStates` (never aliasing onto slot `0`),
-  setting `CloudLimited` and `Diagnostics.SearchLimited` (`gbExtent`) and
-  preserving the best previously feasible bytes with consistent bindings. Soft
-  cloud links preserve their deliberate `(0 -> 0)` uncovered exit even when
-  active cloud state slots are exhausted, clearing unrepresented target cloud
-  metadata so reported bindings always match the resolved WFC state. When
+  over at most `32` active states (`0` = exclusively uncovered, `1..MaxActiveStates-1`
+  = bounded `(CloudId, StepPos)` pairs, where `StepPos = 0` is a completed or
+  contextual cloud and `StepPos > 0` tracks byte progress inside an active
+  `ckSequence` cloud). Each transition binds through the step's owner and
+  boundary cells, keeps proposal-specific transition weights distinct even when
+  proposals share the same `(PrevState, NextState)` pair, and enforces temporal
+  continuity (`NextState[t] = PrevState[t+1]`) along `CTime` so multi-step
+  sequence clouds require adjacent byte positions and compatible member owners.
+  Hard cloud links exclude the uncovered fallback and are rejected cleanly if
+  their cloud states cannot fit within `MaxActiveStates` (never aliasing onto
+  slot `0`), setting `CloudLimited` and `Diagnostics.SearchLimited` (`gbExtent`)
+  and preserving the best previously feasible bytes with consistent bindings.
+  Soft cloud links and incomplete sequence clouds preserve deliberate `(0 -> 0)`
+  and mid-sequence soft exits even when active cloud state slots are exhausted,
+  clearing unrepresented target cloud metadata so reported bindings always match
+  the resolved WFC state. `CloudLookup.UseScoring` is independent of
+  `CloudLookup.Enabled` and `CloudLookup.UseInCollapse`, separating lookup
+  hints, candidate scoring, WFC cloud collapse and spatial bias cleanly. When
   `CloudLookup.Enabled` is false (the default for island-only baselines), all
   states default to `(0 -> 0)` with zero cloud overhead.
 

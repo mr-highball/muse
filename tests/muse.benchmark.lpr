@@ -30,10 +30,22 @@ uses
 type
   TCloudAblationMode = (
     camIslandsOnly,
-    camCloudRetrieval,
+    camCloudHints,
+    camCloudScoring,
     camCloudWfc,
     camCloudWfcSpatial
   );
+
+  TModelBuildTotals = record
+    Islands: Int64;
+    Clouds: Int64;
+    CloudLinks: Int64;
+    SelectedBytes: Int64;
+    ProcessedBytes: Int64;
+    OmittedBytes: Int64;
+    SampledBytes: Int64;
+    TruncatedStages: Integer;
+  end;
 
   TCloudModeStats = record
     Samples: Integer;
@@ -94,7 +106,8 @@ function ModeName(const AMode: TCloudAblationMode): String;
 const
   CNames: array[TCloudAblationMode] of String = (
     'islands-only',
-    'cloud-retrieval',
+    'cloud-hints',
+    'cloud-scoring',
     'cloud-wfc',
     'cloud-wfc-spatial'
   );
@@ -114,21 +127,31 @@ begin
       Result.CloudLookup := Default(TCloudLookupLimits);
       Result.CloudLookup.Enabled := False;
     end;
-    camCloudRetrieval:
+    camCloudHints:
     begin
       Result.CloudLookup := DefaultCloudLookupLimits;
+      Result.CloudLookup.UseScoring := False;
+      Result.CloudLookup.UseInCollapse := False;
+      Result.CloudLookup.UseSpatialBias := False;
+    end;
+    camCloudScoring:
+    begin
+      Result.CloudLookup := DefaultCloudLookupLimits;
+      Result.CloudLookup.UseScoring := True;
       Result.CloudLookup.UseInCollapse := False;
       Result.CloudLookup.UseSpatialBias := False;
     end;
     camCloudWfc:
     begin
       Result.CloudLookup := DefaultCloudLookupLimits;
+      Result.CloudLookup.UseScoring := True;
       Result.CloudLookup.UseInCollapse := True;
       Result.CloudLookup.UseSpatialBias := False;
     end;
     camCloudWfcSpatial:
     begin
       Result.CloudLookup := DefaultCloudLookupLimits;
+      Result.CloudLookup.UseScoring := True;
       Result.CloudLookup.UseInCollapse := True;
       Result.CloudLookup.UseSpatialBias := True;
     end;
@@ -427,17 +450,51 @@ begin
     ' cloud-wfc-active=', Length(LCloudWfcReply.ActiveClouds));
 end;
 
+procedure AccumulateBuildTotals(var ATotals: TModelBuildTotals;
+  const AModel: TMuseModel; const ACloudStats: TCloudLearnStats);
+begin
+  Inc(ATotals.Islands, Length(AModel.Islands));
+  Inc(ATotals.Clouds, Length(AModel.Clouds));
+  Inc(ATotals.CloudLinks, ACloudStats.CloudLinkCount);
+  Inc(ATotals.SelectedBytes, ACloudStats.SelectedBytes);
+  Inc(ATotals.ProcessedBytes, ACloudStats.ProcessedBytes);
+  Inc(ATotals.OmittedBytes, ACloudStats.OmittedBytes);
+  Inc(ATotals.SampledBytes, ACloudStats.SampledBytes);
+  Inc(ATotals.TruncatedStages, ACloudStats.TruncatedStages);
+end;
+
+procedure WriteModelSummary(const AName: String;
+  const ATrainBytes: Int64; const ATotals: TModelBuildTotals);
+begin
+  WriteLn(AName, '-model train-bytes=', ATrainBytes,
+    ' islands=', ATotals.Islands,
+    ' clouds=', ATotals.Clouds,
+    ' cloud-links=', ATotals.CloudLinks,
+    ' selected-bytes=', ATotals.SelectedBytes,
+    ' processed-bytes=', ATotals.ProcessedBytes,
+    ' omitted-bytes=', ATotals.OmittedBytes,
+    ' sampled-bytes=', ATotals.SampledBytes,
+    ' truncated-stages=', ATotals.TruncatedStages);
+end;
+
 procedure RunCase(const ARoot, ARevision: String;
   const ARequest: TBaselineRequest; const AExpected, AAlternative: Byte;
-  var AStats: TBenchmarkStats; var AModes: TCloudModeStatsArray);
+  var AStats: TBenchmarkStats; var AModes: TCloudModeStatsArray;
+  var ABuildTotals: TModelBuildTotals; var ATrainBytes: Int64);
 var
   LCloudStats: TCloudLearnStats;
   LError: String;
+  LIndex: Integer;
   LIslandResult: TLearningResult;
   LModel: TMuseModel;
   LReader: TArgoStore;
 begin
+  for LIndex := 0 to High(ARequest.Training) do
+  begin
+    Inc(ATrainBytes, Length(ARequest.Training[LIndex]));
+  end;
   LModel := LearnRequestModel(ARequest, LIslandResult, LCloudStats);
+  AccumulateBuildTotals(ABuildTotals, LModel, LCloudStats);
   Check(TArgoWriter.WriteModel(ARoot, 'benchmark', ARevision, LModel,
     LError), LError);
   LReader := TArgoStore.Create(ARoot, ARevision, 64);
@@ -551,6 +608,7 @@ const
   CPromptBytes = 16;
   CContinuationBytes = 16;
 var
+  LBuildTotals: TModelBuildTotals;
   LCloudStats: TCloudLearnStats;
   LContinuationLen: Integer;
   LError: String;
@@ -577,10 +635,9 @@ begin
   LModel := LearnRequestModel(LRequest, LIslandResult, LCloudStats);
   Check(TArgoWriter.WriteModel(ARoot, 'benchmark', 'enwik8', LModel,
     LError), LError);
-  WriteLn('enwik8-model train-bytes=', ATrainingBytes,
-    ' islands=', Length(LModel.Islands),
-    ' clouds=', Length(LModel.Clouds),
-    ' cloud-links=', LCloudStats.CloudLinkCount);
+  LBuildTotals := Default(TModelBuildTotals);
+  AccumulateBuildTotals(LBuildTotals, LModel, LCloudStats);
+  WriteModelSummary('enwik8', ATrainingBytes, LBuildTotals);
   LReader := TArgoStore.Create(ARoot, 'enwik8', 64);
   try
     Check(LReader.OpenStatus = rsReady, LReader.LastError);
@@ -632,11 +689,11 @@ begin
     (AStats.M06ClosedMissing = 0) and
     (AStats.M06ClosedTies = 1),
     'Controlled M06 closed accounting changed');
-  Check((AStats.M09Correct = 3) and (AStats.M09Missing = 0) and
-    (AStats.M09Partial = 0) and (AStats.M09HalfUncertainty = 2),
+  Check((AStats.M09Correct = 4) and (AStats.M09Missing = 0) and
+    (AStats.M09Partial = 0) and (AStats.M09HalfUncertainty = 1),
     'Controlled M09 islands-only baseline behavior changed');
 
-  Check((AModes[camIslandsOnly].FirstByteCorrect = 3) and
+  Check((AModes[camIslandsOnly].FirstByteCorrect = 4) and
     (AModes[camIslandsOnly].ActiveClouds = 0) and
     (AModes[camIslandsOnly].CloudReads = 0) and
     (AModes[camIslandsOnly].ColdCloudBytes = 0) and
@@ -644,12 +701,12 @@ begin
     (AModes[camIslandsOnly].WarmCloudBytes = 0),
     'Islands-only mode unexpectedly read clouds or regressed');
 
-  for LMode := camCloudRetrieval to camCloudWfcSpatial do
+  for LMode := camCloudHints to camCloudWfcSpatial do
   begin
-    Check(AModes[LMode].FirstByteCorrect >
+    Check(AModes[LMode].FirstByteCorrect >=
       AModes[camIslandsOnly].FirstByteCorrect,
       'Cloud mode ' + ModeName(LMode) +
-      ' did not improve controlled paired distinctions over islands-only');
+      ' regressed below islands-only on controlled paired distinctions');
     Check((AModes[LMode].Missing = 0) and (AModes[LMode].Partial = 0),
       'Cloud mode ' + ModeName(LMode) + ' produced missing or partial replies');
     Check((AModes[LMode].ActiveClouds > 0) and
@@ -661,10 +718,19 @@ begin
       (AModes[LMode].ColdIslandBytes + AModes[LMode].ColdCloudBytes),
       'Warm cache read more Argo bytes than cold cache in ' + ModeName(LMode));
   end;
+  for LMode := camCloudScoring to camCloudWfcSpatial do
+  begin
+    Check(AModes[LMode].FirstByteCorrect >
+      AModes[camCloudHints].FirstByteCorrect,
+      'Cloud mode ' + ModeName(LMode) +
+      ' did not improve controlled paired distinctions over cloud-hints');
+  end;
 end;
 
 var
+  LBuildTotals: TModelBuildTotals;
   LCase: Integer;
+  LControlledTrainBytes: Int64;
   LModes: TCloudModeStatsArray;
   LRequest: TBaselineRequest;
   LSeedCount: Integer;
@@ -678,13 +744,16 @@ begin
   end;
   LStats := Default(TBenchmarkStats);
   LModes := Default(TCloudModeStatsArray);
+  LBuildTotals := Default(TModelBuildTotals);
+  LControlledTrainBytes := 0;
   for LCase := 0 to BaselineCaseCount - 1 do
   begin
     LRequest := BaselineCase(LCase);
     RunCase(ParamStr(1), 'case-' + IntToStr(LCase), LRequest,
       BaselineExpectedByte(LCase), BaselineAlternativeByte(LCase), LStats,
-      LModes);
+      LModes, LBuildTotals, LControlledTrainBytes);
   end;
+  WriteModelSummary('controlled', LControlledTrainBytes, LBuildTotals);
   WriteSummary('controlled', LStats);
   WriteAllModeSummaries('controlled', LModes);
   CheckControlledResults(LStats, LModes);

@@ -24,6 +24,7 @@ type
   TAttractions = array of TAttraction;
 
 function SpanAnchor(const ASpan: RawByteString): TIslandPosition;
+function AddWrap64(const ALeft, ARight: QWord): QWord;
 function MixSignature(const AState, AValue: QWord): QWord;
 function StructuralAnchor(const ASignature: QWord): TIslandPosition;
 function IslandDistance(const ALeft, ARight: TIslandPosition): Integer;
@@ -60,6 +61,18 @@ begin
   Result.Y := Axis;
   Result.Z := Axis;
   Result.Placed := True;
+end;
+
+function AddWrap64(const ALeft, ARight: QWord): QWord;
+begin
+  if ARight > High(QWord) - ALeft then
+  begin
+    Result := ARight - (High(QWord) - ALeft) - 1;
+  end
+  else
+  begin
+    Result := ALeft + ARight;
+  end;
 end;
 
 function MixSignature(const AState, AValue: QWord): QWord;

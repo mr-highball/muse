@@ -256,6 +256,8 @@ begin
     AStats.WorkersUsed := LResult.WorkersUsed;
     AStats.InternalStops := LResult.InternalStops;
     AStats.EvidenceBytes := LResult.EvidenceBytes;
+    AStats.SelectedBytes := LResult.SelectedBytes;
+    AStats.ProcessedBytes := LResult.SelectedBytes;
     for LIsland in AIslands do
     begin
       Inc(AStats.LinkCount, Length(LIsland.Links));
@@ -333,6 +335,11 @@ begin
       AStats.CloudLinkCount := LCloudStats.CloudLinkCount;
       AStats.PrunedClouds := LCloudStats.PrunedClouds;
       AStats.PrunedCloudLinks := LCloudStats.PrunedCloudLinks;
+      AStats.SelectedBytes := LCloudStats.SelectedBytes;
+      AStats.ProcessedBytes := LCloudStats.ProcessedBytes;
+      AStats.OmittedBytes := LCloudStats.OmittedBytes;
+      AStats.SampledBytes := LCloudStats.SampledBytes;
+      AStats.TruncatedStages := LCloudStats.TruncatedStages;
       if AControl <> nil then
       begin
         AControl.Report('clouds', Length(ASources), Length(ASources));

@@ -18,6 +18,7 @@ uses
   SysUtils,
   argo.hash,
   argo.store,
+  muse.clouds,
   muse.learning,
   muse.evaluation,
   muse.generation,
@@ -228,6 +229,11 @@ begin
   AStats.CloudLinkCount := 2;
   AStats.PrunedClouds := 3;
   AStats.PrunedCloudLinks := 5;
+  AStats.SelectedBytes := 1088;
+  AStats.ProcessedBytes := 1024;
+  AStats.OmittedBytes := 64;
+  AStats.SampledBytes := 128;
+  AStats.TruncatedStages := 1;
 end;
 
 function TIslandOnlyArtifacts.WriteModel(const ARoot, AModelId,
@@ -1095,6 +1101,19 @@ begin
   end;
 end;
 
+function PriorVersionToken(const ACurrent, APreferredPrior,
+  AFallbackPrior: String): String;
+begin
+  if ACurrent <> APreferredPrior then
+  begin
+    Result := APreferredPrior;
+  end
+  else
+  begin
+    Result := AFallbackPrior;
+  end;
+end;
+
 procedure CheckIdentityAndCounters(const ARoot: String);
 const
   CA: array[0..11] of Integer = (1, 3, 1, 4, 1, 6, 1, 2, 3, 1, 2, 4);
@@ -1103,14 +1122,22 @@ var
   LArtifacts: TArgoRevisionArtifacts;
   LBuilder: TLearningRevisionBuilder;
   LBytes: RawByteString;
+  LCloudBuilder: TLearningRevisionBuilder;
+  LCloudManager: TRevisionManager;
+  LCloudOpts: TCloudLearnOptions;
+  LCloudStageFile: String;
   LError: String;
   LFound: Boolean;
+  LFoundCloud: Boolean;
   LIndex: Integer;
   LCount: Integer;
   LInfos: TRevisionInfos;
+  LLegacyClouds: String;
+  LLegacyLearner: String;
   LLimits: TLearningLimits;
   LLines: TStringList;
   LManager: TRevisionManager;
+  LOriginalBuilder: String;
   LPublish: TPublicationReceipt;
   LReader: TArgoStore;
   LReceipt: TStageReceipt;
@@ -1215,6 +1242,86 @@ begin
       end;
     end;
     Check(LFound, 'Legacy v5.1 builder fingerprint was not preserved in listing');
+
+    { Verify cloud-enabled stage rejects stale learner and cloud versions while
+      keeping the immutable prior Argo revision readable and publishable. }
+    LCloudOpts := DefaultCloudLearnOptions;
+    LCloudOpts.Enabled := True;
+    LCloudBuilder := TLearningRevisionBuilder.Create(LLimits, LCloudOpts);
+    LCloudManager := TRevisionManager.Create(ARoot, 'muse-identity-clouds',
+      LCloudBuilder, LArtifacts);
+    try
+      LRequest := Request('legacy-v60', '', '', smRebuild);
+      LRequest.ModelId := 'muse-identity-clouds';
+      Check(LCloudManager.Stage(LRequest, LSources, LReceipt) and
+        (LReceipt.Status = ssStaged) and LReceipt.Validated,
+        'Could not stage cloud identity fixture: ' + LReceipt.Message);
+      LCloudStageFile := NativePath(
+        IncludeTrailingPathDelimiter(LCloudManager.ModelRoot) + 'lifecycle' +
+        PathDelim + 'legacy-v60.stage');
+      LLegacyLearner := PriorVersionToken(LearningVersion,
+        'muse.learn.v6.0', 'muse.learn.v5.2') + ':';
+      LLegacyClouds := ':' + PriorVersionToken(CloudLearningVersion,
+        'muse.clouds.v1', 'muse.clouds.v0') + ':';
+
+      { First downgrade only the cloud version token in .stage metadata. }
+      LLines := TStringList.Create;
+      try
+        LLines.LoadFromFile(LCloudStageFile, TEncoding.UTF8);
+        LOriginalBuilder := LLines.Values['builder'];
+        Check((Pos(LearningVersion + ':', LOriginalBuilder) = 1) and
+          (Pos(':' + CloudLearningVersion + ':enabled=1',
+          LOriginalBuilder) > 0),
+          'Cloud stage builder fingerprint omitted learner/cloud versions');
+        LLines.Values['builder'] := StringReplace(LOriginalBuilder,
+          ':' + CloudLearningVersion + ':', LLegacyClouds, []);
+        LLines.SaveToFile(LCloudStageFile, TEncoding.UTF8);
+      finally
+        LLines.Free;
+      end;
+      Check((not LCloudManager.Stage(LRequest, LSources, LRetry)) and
+        (LRetry.Status = ssConflict),
+        'Retry reused a stage created with an older cloud version');
+
+      { Next downgrade both learner and cloud versions together. }
+      LLines := TStringList.Create;
+      try
+        LLines.LoadFromFile(LCloudStageFile, TEncoding.UTF8);
+        LLines.Values['builder'] := StringReplace(
+          StringReplace(LOriginalBuilder, LearningVersion + ':',
+          LLegacyLearner, []), ':' + CloudLearningVersion + ':',
+          LLegacyClouds, []);
+        LLines.SaveToFile(LCloudStageFile, TEncoding.UTF8);
+      finally
+        LLines.Free;
+      end;
+      Check((not LCloudManager.Stage(LRequest, LSources, LRetry)) and
+        (LRetry.Status = ssConflict),
+        'Retry reused a stage created with stale learner+cloud identity');
+      LReader := TArgoStore.Create(LCloudManager.ModelRoot, 'legacy-v60', 8);
+      try
+        Check((LReader.OpenStatus = rsReady) and
+          (LReader.FullValidation(LError) = rsReady) and
+          (LReader.IslandCount > 0),
+          'Legacy v6.0 immutable revision stopped being readable: ' + LError);
+      finally
+        LReader.Free;
+      end;
+      Check(LCloudManager.Publish('legacy-v60', '', LPublish, 'tester') and
+        (LPublish.Status = psPublished),
+        'Legacy v6.0 immutable revision could not remain publishable');
+      Check(LCloudManager.ListRevisions(LInfos, LError) and
+        (Length(LInfos) = 1),
+        'Could not list legacy cloud identity revision: ' + LError);
+      LFoundCloud := (LInfos[0].RevisionId = 'legacy-v60') and
+        (Pos(LLegacyLearner, LInfos[0].BuilderFingerprint) = 1) and
+        (Pos(LLegacyClouds, LInfos[0].BuilderFingerprint) > 0);
+      Check(LFoundCloud,
+        'Legacy v6.0/clouds.v1 builder fingerprint was not preserved');
+    finally
+      LCloudManager.Free;
+      LCloudBuilder.Free;
+    end;
   finally
     LManager.Free;
     LArtifacts.Free;
@@ -1375,6 +1482,7 @@ var
   LIndex: Integer;
   LInfos: TRevisionInfos;
   LIslandOnly: TIslandOnlyArtifacts;
+  LLines: TStringList;
   LManagerV2: TRevisionManager;
   LManagerV3: TRevisionManager;
   LManagerExtra: TRevisionManager;
@@ -1385,6 +1493,7 @@ var
   LRetry: TStageReceipt;
   LRequest: TStageRequest;
   LSources: TRevisionSources;
+  LStagePath: String;
   LStats: TRevisionBuildStats;
 begin
   Check(not DirectoryExists(ARoot), 'Cloud lifecycle directory must be fresh');
@@ -1407,7 +1516,12 @@ begin
     LRequest.ModelId := 'muse-clouds-lc';
     Check(LManagerV2.Stage(LRequest, LSources, LReceipt) and
       (LReceipt.Status = ssStaged) and LReceipt.Validated and
-      (LReceipt.Stats.CloudCount = 0) and (LReceipt.Stats.CloudLinkCount = 0),
+      (LReceipt.Stats.CloudCount = 0) and (LReceipt.Stats.CloudLinkCount = 0) and
+      (LReceipt.Stats.SelectedBytes = 0) and
+      (LReceipt.Stats.ProcessedBytes = 0) and
+      (LReceipt.Stats.OmittedBytes = 0) and
+      (LReceipt.Stats.SampledBytes = 0) and
+      (LReceipt.Stats.TruncatedStages = 0),
       'Could not stage v2 cloud-lifecycle fixture: ' + LReceipt.Message);
     Check(LManagerV2.Publish('rev-v2', '', LPublish, 'tester') and
       (LPublish.Status = psPublished),
@@ -1420,16 +1534,48 @@ begin
       (LReceipt.Status = ssStaged) and LReceipt.Validated and
       (LReceipt.Stats.CloudCount = 2) and (LReceipt.Stats.CloudLinkCount = 2) and
       (LReceipt.Stats.PrunedClouds = 3) and
-      (LReceipt.Stats.PrunedCloudLinks = 5),
+      (LReceipt.Stats.PrunedCloudLinks = 5) and
+      (LReceipt.Stats.SelectedBytes = 1088) and
+      (LReceipt.Stats.ProcessedBytes = 1024) and
+      (LReceipt.Stats.OmittedBytes = 64) and
+      (LReceipt.Stats.SampledBytes = 128) and
+      (LReceipt.Stats.TruncatedStages = 1),
       'Could not stage v3 cloud revision: ' + LReceipt.Message);
     Check(LManagerV3.Stage(LRequest, LSources, LRetry) and
       (LRetry.Status = ssAlreadyStaged) and LRetry.Validated and
       (LRetry.Stats.CloudCount = 2) and (LRetry.Stats.CloudLinkCount = 2) and
       (LRetry.Stats.PrunedClouds = 3) and
-      (LRetry.Stats.PrunedCloudLinks = 5),
+      (LRetry.Stats.PrunedCloudLinks = 5) and
+      (LRetry.Stats.SelectedBytes = 1088) and
+      (LRetry.Stats.ProcessedBytes = 1024) and
+      (LRetry.Stats.OmittedBytes = 64) and
+      (LRetry.Stats.SampledBytes = 128) and
+      (LRetry.Stats.TruncatedStages = 1),
       'v3 cloud stats did not survive stage persistence retry');
 
-    { 3. Verify ListRevisions exposes v2 + v3 coexistence and stats. }
+    { 3. Verify legacy v2 stage without optional cloud_* keys still loads. }
+    LStagePath := NativePath(IncludeTrailingPathDelimiter(LManagerV2.ModelRoot) +
+      'lifecycle' + PathDelim + 'rev-v2.stage');
+    LLines := TStringList.Create;
+    try
+      LLines.LoadFromFile(LStagePath, TEncoding.UTF8);
+      for LIndex := LLines.Count - 1 downto 0 do
+      begin
+        if (Pos('cloud_selected_bytes=', LLines[LIndex]) = 1) or
+            (Pos('cloud_processed_bytes=', LLines[LIndex]) = 1) or
+            (Pos('cloud_omitted_bytes=', LLines[LIndex]) = 1) or
+            (Pos('cloud_sampled_bytes=', LLines[LIndex]) = 1) or
+            (Pos('cloud_truncated_stages=', LLines[LIndex]) = 1) then
+        begin
+          LLines.Delete(LIndex);
+        end;
+      end;
+      LLines.SaveToFile(LStagePath, TEncoding.UTF8);
+    finally
+      LLines.Free;
+    end;
+
+    { Verify ListRevisions exposes v2 + v3 coexistence and accounting stats. }
     Check(LManagerV3.ListRevisions(LInfos, LError) and (Length(LInfos) = 2),
       'ListRevisions failed for v2+v3 coexistence: ' + LError);
     LFoundV2 := False;
@@ -1439,18 +1585,42 @@ begin
       if LInfos[LIndex].RevisionId = 'rev-v2' then
       begin
         LFoundV2 := (LInfos[LIndex].Stats.CloudCount = 0) and
-          (LInfos[LIndex].Stats.CloudLinkCount = 0);
+          (LInfos[LIndex].Stats.CloudLinkCount = 0) and
+          (LInfos[LIndex].Stats.SelectedBytes = 0) and
+          (LInfos[LIndex].Stats.ProcessedBytes = 0) and
+          (LInfos[LIndex].Stats.OmittedBytes = 0) and
+          (LInfos[LIndex].Stats.SampledBytes = 0) and
+          (LInfos[LIndex].Stats.TruncatedStages = 0);
       end
       else if LInfos[LIndex].RevisionId = 'rev-v3' then
       begin
         LFoundV3 := (LInfos[LIndex].Stats.CloudCount = 2) and
           (LInfos[LIndex].Stats.CloudLinkCount = 2) and
           (LInfos[LIndex].Stats.PrunedClouds = 3) and
-          (LInfos[LIndex].Stats.PrunedCloudLinks = 5);
+          (LInfos[LIndex].Stats.PrunedCloudLinks = 5) and
+          (LInfos[LIndex].Stats.SelectedBytes = 1088) and
+          (LInfos[LIndex].Stats.ProcessedBytes = 1024) and
+          (LInfos[LIndex].Stats.OmittedBytes = 64) and
+          (LInfos[LIndex].Stats.SampledBytes = 128) and
+          (LInfos[LIndex].Stats.TruncatedStages = 1);
       end;
     end;
     Check(LFoundV2 and LFoundV3,
       'ListRevisions omitted v2 or v3 cloud build stats');
+
+    { Verify negative cloud accounting metadata fails closed. }
+    LLines := TStringList.Create;
+    try
+      LLines.LoadFromFile(LStagePath, TEncoding.UTF8);
+      LLines.Values['cloud_omitted_bytes'] := '-1';
+      LLines.SaveToFile(LStagePath, TEncoding.UTF8);
+      Check((not LManagerV3.ListRevisions(LInfos, LError)) and (LError <> ''),
+        'Negative cloud_omitted_bytes was accepted in stage metadata');
+      LLines.Delete(LLines.IndexOfName('cloud_omitted_bytes'));
+      LLines.SaveToFile(LStagePath, TEncoding.UTF8);
+    finally
+      LLines.Free;
+    end;
 
     { 4. Publish v3, inspect Argo v3 store, then rollback to v2. }
     Check(LManagerV3.Publish('rev-v3', 'rev-v2', LPublish, 'tester') and

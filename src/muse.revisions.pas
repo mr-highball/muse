@@ -48,6 +48,11 @@ type
     CloudLinkCount: Integer;
     PrunedClouds: Int64;
     PrunedCloudLinks: Int64;
+    SelectedBytes: Int64;
+    ProcessedBytes: Int64;
+    OmittedBytes: Int64;
+    SampledBytes: Int64;
+    TruncatedStages: Integer;
   end;
 
   IRevisionBuildControl = interface
@@ -683,6 +688,56 @@ begin
           Exit(False);
         end;
       end;
+      if LLines.IndexOfName('cloud_selected_bytes') >= 0 then
+      begin
+        AInfo.Stats.SelectedBytes := ParseInt64(
+          LLines.Values['cloud_selected_bytes'], 'cloud selected bytes');
+        if AInfo.Stats.SelectedBytes < 0 then
+        begin
+          AError := 'Invalid cloud selected byte count';
+          Exit(False);
+        end;
+      end;
+      if LLines.IndexOfName('cloud_processed_bytes') >= 0 then
+      begin
+        AInfo.Stats.ProcessedBytes := ParseInt64(
+          LLines.Values['cloud_processed_bytes'], 'cloud processed bytes');
+        if AInfo.Stats.ProcessedBytes < 0 then
+        begin
+          AError := 'Invalid cloud processed byte count';
+          Exit(False);
+        end;
+      end;
+      if LLines.IndexOfName('cloud_omitted_bytes') >= 0 then
+      begin
+        AInfo.Stats.OmittedBytes := ParseInt64(
+          LLines.Values['cloud_omitted_bytes'], 'cloud omitted bytes');
+        if AInfo.Stats.OmittedBytes < 0 then
+        begin
+          AError := 'Invalid cloud omitted byte count';
+          Exit(False);
+        end;
+      end;
+      if LLines.IndexOfName('cloud_sampled_bytes') >= 0 then
+      begin
+        AInfo.Stats.SampledBytes := ParseInt64(
+          LLines.Values['cloud_sampled_bytes'], 'cloud sampled bytes');
+        if AInfo.Stats.SampledBytes < 0 then
+        begin
+          AError := 'Invalid cloud sampled byte count';
+          Exit(False);
+        end;
+      end;
+      if LLines.IndexOfName('cloud_truncated_stages') >= 0 then
+      begin
+        AInfo.Stats.TruncatedStages := ParseInteger(
+          LLines.Values['cloud_truncated_stages'], 'cloud truncated stages');
+        if AInfo.Stats.TruncatedStages < 0 then
+        begin
+          AError := 'Invalid cloud truncated stage count';
+          Exit(False);
+        end;
+      end;
       LAdditionCount := 0;
       AHasAdditions := LLines.IndexOfName('addition_count') >= 0;
       if AHasAdditions then
@@ -831,6 +886,11 @@ begin
     LLines.Values['cloud_link_count'] := IntToStr(AStats.CloudLinkCount);
     LLines.Values['pruned_clouds'] := IntToStr(AStats.PrunedClouds);
     LLines.Values['pruned_cloud_links'] := IntToStr(AStats.PrunedCloudLinks);
+    LLines.Values['cloud_selected_bytes'] := IntToStr(AStats.SelectedBytes);
+    LLines.Values['cloud_processed_bytes'] := IntToStr(AStats.ProcessedBytes);
+    LLines.Values['cloud_omitted_bytes'] := IntToStr(AStats.OmittedBytes);
+    LLines.Values['cloud_sampled_bytes'] := IntToStr(AStats.SampledBytes);
+    LLines.Values['cloud_truncated_stages'] := IntToStr(AStats.TruncatedStages);
     LLines.Values['addition_count'] := IntToStr(Length(AAdditions));
     for LSource in AAdditions do
     begin

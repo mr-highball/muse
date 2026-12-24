@@ -1076,12 +1076,14 @@ var
     AData[AOffset + 3] := Byte((AValue shr 24) and $FF);
   end;
 
-  function StripSingleNodeV4Tail(const AV4: TBytes): TBytes;
+  function StripSingleNodeTailToV3(const AV5: TBytes): TBytes;
   var
     LTailBytes: Integer;
   begin
-    LTailBytes := 12 + 9 + 31;
-    Result := Copy(AV4, 0, Length(AV4) - LTailBytes);
+    { For a 1-node cloud-free snapshot, v5 appends:
+      node(12) + graph(9) + options(31) + useScoring(1) = 53 bytes. }
+    LTailBytes := 12 + 9 + 32;
+    Result := Copy(AV5, 0, Length(AV5) - LTailBytes);
     PutU32(Result, 8, MinimumContextSnapshotVersion);
   end;
 
@@ -1102,15 +1104,15 @@ begin
     Check(LReply.Graph.Output = 'boat', 'Restart fixture has no real output');
     WriteBytes(APath, EncodeContextSnapshot(LReply));
 
-    { Emit an authentic v3 snapshot and a v4 child branching from it for
-      separate-process v3 re-encode and lineage verification. }
+    { Emit an authentic v3 snapshot and a current-version child branching from
+      it for separate-process v3 re-encode and lineage verification. }
     LV3 := CopyContextSnapshot(LParent);
     LV3.Reference := '';
-    LRefBytes := StripSingleNodeV4Tail(EncodeContextSnapshot(LV3));
+    LRefBytes := StripSingleNodeTailToV3(EncodeContextSnapshot(LV3));
     TSHA256.DigestHexa(LRefBytes, LV3Digest);
     LV3Ref := 'ctx-' + LowerCase(LV3Digest);
     LV3.Reference := LV3Ref;
-    LV3Bytes := StripSingleNodeV4Tail(EncodeContextSnapshot(LV3));
+    LV3Bytes := StripSingleNodeTailToV3(EncodeContextSnapshot(LV3));
     WriteBytes(APath + '.v3', LV3Bytes);
     Check(DecodeContextSnapshot(LV3Bytes, LV3, LReference),
       'Restart v3 fixture failed to decode: ' + LReference);
@@ -1273,6 +1275,10 @@ var
   LV3NoRef: TBytes;
   LV3Ref: String;
   LV4Bytes: TBytes;
+  LV4Digest: AnsiString;
+  LV4NoRef: TBytes;
+  LV4Ref: String;
+  LV5Bytes: TBytes;
   LIndex: Integer;
   LPos: Integer;
 
@@ -1285,15 +1291,21 @@ var
     AData[AOffset + 3] := Byte((AValue shr 24) and $FF);
   end;
 
-  function StripV4Tail(const AV4: TBytes): TBytes;
+  function StripV5TailToV3(const AV5: TBytes): TBytes;
   var
     LTailBytes: Integer;
   begin
-    { For a 1-node cloud-free snapshot, v4 appends:
-      node(4+4+4=12) + graph(4+4+1=9) + options(1+4*4+2+3*4=31) = 52 bytes. }
-    LTailBytes := 12 + 9 + 31;
-    Result := Copy(AV4, 0, Length(AV4) - LTailBytes);
+    { For a 1-node cloud-free snapshot, v5 appends:
+      node(12) + graph(9) + options(31) + useScoring(1) = 53 bytes. }
+    LTailBytes := 12 + 9 + 32;
+    Result := Copy(AV5, 0, Length(AV5) - LTailBytes);
     PutU32(Result, 8, 3);
+  end;
+
+  function StripV5TailToV4(const AV5: TBytes): TBytes;
+  begin
+    Result := Copy(AV5, 0, Length(AV5) - 1);
+    PutU32(Result, 8, 4);
   end;
 
 begin
@@ -1308,11 +1320,11 @@ begin
     { Build an authentic v3 snapshot blob (version=3, v3 SHA-256 reference). }
     LFailed := CopyContextSnapshot(LParent);
     LFailed.Reference := '';
-    LV3NoRef := StripV4Tail(EncodeContextSnapshot(LFailed));
+    LV3NoRef := StripV5TailToV3(EncodeContextSnapshot(LFailed));
     TSHA256.DigestHexa(LV3NoRef, LV3Digest);
     LV3Ref := 'ctx-' + LowerCase(LV3Digest);
     LFailed.Reference := LV3Ref;
-    LV3Bytes := StripV4Tail(EncodeContextSnapshot(LFailed));
+    LV3Bytes := StripV5TailToV3(EncodeContextSnapshot(LFailed));
 
     Check(DecodeContextSnapshot(LV3Bytes, LDecoded, LError),
       'Failed to decode authentic v3 snapshot: ' + LError);
@@ -1411,7 +1423,51 @@ begin
       (LDiagnostic.Status = csInvalidSnapshot),
       'MigrateContextSnapshot accepted version/digest mismatch');
 
-    { Verify v4 cloud-bearing snapshot round-trip preserves all cloud fields. }
+    { Verify authentic v4 snapshot round-trip, default UseScoring = Enabled,
+      exact v4 re-encode preservation, explicit migration to v5, and rejection
+      of independent UseScoring on v4. }
+    LFailed := CopyContextSnapshot(LParent);
+    LFailed.Reference := '';
+    LFailed.Options.CloudLookup := DefaultCloudLookupLimits;
+    LV4NoRef := StripV5TailToV4(EncodeContextSnapshot(LFailed));
+    TSHA256.DigestHexa(LV4NoRef, LV4Digest);
+    LV4Ref := 'ctx-' + LowerCase(LV4Digest);
+    LFailed.Reference := LV4Ref;
+    LV4Bytes := StripV5TailToV4(EncodeContextSnapshot(LFailed));
+    Check(DecodeContextSnapshot(LV4Bytes, LDecoded, LError) and
+      (LDecoded.Version = 4) and (LDecoded.Reference = LV4Ref) and
+      LDecoded.Options.CloudLookup.Enabled and
+      LDecoded.Options.CloudLookup.UseScoring,
+      'Authentic v4 snapshot failed decode or lost UseScoring default: ' +
+      LError);
+    LReencoded := EncodeContextSnapshot(LDecoded);
+    Check(SameByteArrays(LReencoded, LV4Bytes) and
+      DecodeContextSnapshot(LReencoded, LDecoded2, LError) and
+      (LDecoded2.Version = 4) and (LDecoded2.Reference = LV4Ref),
+      'Authentic v4 re-encode did not preserve exact v4 representation');
+    Check(LStore.Add(LDecoded) = LV4Ref, 'Store rejected authentic v4');
+    Check(MigrateContextSnapshot(LDecoded, LMigrated, LDiagnostic) and
+      (LMigrated.Version = ContextSnapshotVersion) and
+      (LMigrated.ParentReference = LV4Ref) and
+      (LMigrated.Reference <> LV4Ref),
+      'Explicit v4-to-v5 migration failed');
+    CheckSnapshotRoundTrip(LMigrated);
+    LFailed := CopyContextSnapshot(LDecoded);
+    LFailed.Reference := '';
+    LFailed.Options.CloudLookup.UseScoring := False;
+    LRejected := False;
+    try
+      LStore.Add(LFailed);
+    except
+      on EReadError do
+      begin
+        LRejected := True;
+      end;
+    end;
+    Check(LRejected, 'Version 4 accepted independent UseScoring=False');
+
+    { Verify v5 cloud-bearing snapshot round-trip preserves all cloud fields
+      including independent UseScoring=False (cloud-hints mode). }
     LFailed := CopyContextSnapshot(LParent);
     LFailed.Reference := '';
     LFailed.Graph.Nodes[0].CloudId := 7;
@@ -1421,14 +1477,16 @@ begin
     LFailed.Graph.CloudReads := 4;
     LFailed.Graph.CloudLimited := True;
     LFailed.Options.CloudLookup := DefaultCloudLookupLimits;
+    LFailed.Options.CloudLookup.UseScoring := False;
     LFailed.Options.CloudMask.FromCloudId := 3;
     LFailed.Options.CloudMask.ConditionCloudId := 5;
     LFailed.Options.CloudMask.ToCloudId := 7;
     LFailed.Reference := LStore.Add(LFailed);
-    LV4Bytes := EncodeContextSnapshot(LFailed);
-    Check(DecodeContextSnapshot(LV4Bytes, LDecoded, LError),
-      'Failed to decode v4 cloud snapshot: ' + LError);
-    Check((LDecoded.Graph.Nodes[0].CloudId = 7) and
+    LV5Bytes := EncodeContextSnapshot(LFailed);
+    Check(DecodeContextSnapshot(LV5Bytes, LDecoded, LError),
+      'Failed to decode v5 cloud snapshot: ' + LError);
+    Check((LDecoded.Version = ContextSnapshotVersion) and
+      (LDecoded.Graph.Nodes[0].CloudId = 7) and
       (LDecoded.Graph.Nodes[0].PriorCloudId = 3) and
       (Length(LDecoded.Graph.Nodes[0].CloudDependencies) = 3) and
       (LDecoded.Graph.Nodes[0].CloudDependencies[1] = 5) and
@@ -1437,9 +1495,10 @@ begin
       (LDecoded.Graph.CloudReads = 4) and
       LDecoded.Graph.CloudLimited and
       LDecoded.Options.CloudLookup.Enabled and
+      (not LDecoded.Options.CloudLookup.UseScoring) and
       LDecoded.Options.CloudLookup.UseInCollapse and
       (LDecoded.Options.CloudMask.ConditionCloudId = 5),
-      'v4 cloud snapshot round-trip lost cloud state');
+      'v5 cloud snapshot round-trip lost cloud state or UseScoring');
 
     { Reject invalid zero cloud IDs, negative cloud reads/limits, and neutral
       rebinds carrying active clouds. }
@@ -1496,12 +1555,14 @@ var
   LBase: TReplyGraph;
   LBranchA: TContextSnapshot;
   LBranchA1: TContextSnapshot;
+  LBranchAMasked: TContextSnapshot;
   LBranchB: TContextSnapshot;
   LBranchB1: TContextSnapshot;
   LDawn: TReplyGraph;
   LDiagnostic: TContextDiagnostic;
   LIndex: Integer;
   LLayout: TReplyGraph;
+  LMaskOptions: TGenerationOptions;
   LModelV1: TMuseModel;
   LModelV2: TMuseModel;
   LOptions: TGenerationOptions;
@@ -1662,6 +1723,16 @@ begin
       LDiagnostic) and (LBranchB.Graph.Output = 'T') and
       (LBranchB.Graph.Nodes[0].CloudId = 5),
       'Sibling cloud branch was polluted or lost cloud conditioning');
+    { Two-turn identical suffix ('V') with masked cloud condition on dawn
+      branch drops dawn cloud binding without altering prior turn snapshot. }
+    LMaskOptions := LOptions;
+    LMaskOptions.CloudMask.FromCloudId := 3;
+    LMaskOptions.CloudMask.ConditionCloudId := 1;
+    Check(ContinueContext(LReaderV1, 'V', LMaskOptions, LBranchA1,
+      LBranchAMasked, LDiagnostic) and
+      (LBranchAMasked.ParentReference = LBranchA1.Reference) and
+      (LBranchAMasked.Graph.Nodes[0].CloudId = 0),
+      'Masked two-turn continuation retained masked history cloud binding');
     Check(SameByteArrays(EncodeContextSnapshot(LParent), LParentBytes),
       'Cloud branching mutated its shared parent snapshot');
     CheckSnapshotRoundTrip(LBranchA);

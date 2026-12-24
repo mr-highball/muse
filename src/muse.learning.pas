@@ -16,7 +16,7 @@ uses
   muse.model;
 
 const
-  LearningVersion = 'muse.learn.v6.0';
+  LearningVersion = 'muse.learn.v6.1';
   DefaultMaximumSpan = 16;
   DefaultMaximumDistance = 16;
   DefaultMaximumEvidence = 65536;
@@ -785,8 +785,10 @@ var
   LLatticeScore: Int64;
   LSize: TIndices;
   LChoice: TIndices;
+  LTied: array of Boolean;
   LBest: array of Int64;
   LGroupSig: array of QWord;
+  LNextSig: array of QWord;
   LInDeg: TIndices;
   LOutDeg: TIndices;
   LDistSrc: TIndices;
@@ -819,6 +821,12 @@ var
   LGroupEdges: TAttractions;
   LGroupEdgeCount: Integer;
   LSig: QWord;
+  LWlRound: Integer;
+  LInSum: QWord;
+  LInXor: QWord;
+  LOutSum: QWord;
+  LOutXor: QWord;
+  LColor: QWord;
 
   procedure Attract(const ALeft, ARight: Integer; const ASupport: Int64;
     const AContainment: Boolean);
@@ -879,15 +887,29 @@ var
 
   procedure Consider(const ALeft, ARight: Integer; const AStrength: Int64);
   begin
-    if (AStrength > LBest[ALeft]) or
-      ((AStrength = LBest[ALeft]) and
-      ((LChoice[ALeft] < 0) or
-      (LGroupSig[ARight] < LGroupSig[LChoice[ALeft]]) or
-      ((LGroupSig[ARight] = LGroupSig[LChoice[ALeft]]) and
-      (ARight < LChoice[ALeft])))) then
+    if AStrength > LBest[ALeft] then
     begin
       LBest[ALeft] := AStrength;
       LChoice[ALeft] := ARight;
+      LTied[ALeft] := False;
+    end
+    else if AStrength = LBest[ALeft] then
+    begin
+      if LChoice[ALeft] < 0 then
+      begin
+        LChoice[ALeft] := ARight;
+        LTied[ALeft] := False;
+      end
+      else if LGroupSig[ARight] < LGroupSig[LChoice[ALeft]] then
+      begin
+        LChoice[ALeft] := ARight;
+        LTied[ALeft] := False;
+      end
+      else if (LGroupSig[ARight] = LGroupSig[LChoice[ALeft]]) and
+        (ARight <> LChoice[ALeft]) then
+      begin
+        LTied[ALeft] := True;
+      end;
     end;
   end;
 
@@ -965,7 +987,9 @@ begin
   SetLength(LSize, Length(AGroup));
   SetLength(LBest, Length(AGroup));
   SetLength(LChoice, Length(AGroup));
+  SetLength(LTied, Length(AGroup));
   SetLength(LGroupSig, Length(AGroup));
+  SetLength(LNextSig, Length(AGroup));
   SetLength(LInDeg, Length(AGroup));
   SetLength(LOutDeg, Length(AGroup));
   SetLength(LFwdHead, Length(AGroup));
@@ -1008,8 +1032,9 @@ begin
       AddDirected(ASources[LIndex], ATargets[LIndex]);
     end;
   end;
-  { Relabeling-invariant structural coordinates derived purely from graph
-    topology (span length, in/out degrees, BFS source/sink distances). }
+  { Relabeling-invariant 2-round Weisfeiler-Leman structural coordinates
+    derived purely from graph topology (span length, in/out degrees, BFS
+    source/sink distances, and order-invariant neighbor color multisets). }
   RunBfs(LFwdHead, LFwdNext, LFwdTo, LInDeg, LDistSrc);
   RunBfs(LRevHead, LRevNext, LRevTo, LOutDeg, LDistSink);
   for LIndex := 0 to High(AGroup) do
@@ -1020,7 +1045,47 @@ begin
     LSig := MixSignature(LSig, QWord(LDistSrc[LIndex]));
     LSig := MixSignature(LSig, QWord(LDistSink[LIndex]));
     LGroupSig[LIndex] := LSig;
-    APoints[LIndex] := StructuralAnchor(LSig);
+  end;
+  for LWlRound := 1 to 2 do
+  begin
+    for LIndex := 0 to High(AGroup) do
+    begin
+      LInSum := 0;
+      LInXor := 0;
+      LEdgeIdx := LRevHead[LIndex] - 1;
+      while LEdgeIdx >= 0 do
+      begin
+        LColor := MixSignature(QWord($9E3779B97F4A7C15),
+          LGroupSig[LRevTo[LEdgeIdx]]);
+        LInSum := AddWrap64(LInSum, LColor);
+        LInXor := LInXor xor LColor;
+        LEdgeIdx := LRevNext[LEdgeIdx];
+      end;
+      LOutSum := 0;
+      LOutXor := 0;
+      LEdgeIdx := LFwdHead[LIndex] - 1;
+      while LEdgeIdx >= 0 do
+      begin
+        LColor := MixSignature(QWord($BF58476D1CE4E5B9),
+          LGroupSig[LFwdTo[LEdgeIdx]]);
+        LOutSum := AddWrap64(LOutSum, LColor);
+        LOutXor := LOutXor xor LColor;
+        LEdgeIdx := LFwdNext[LEdgeIdx];
+      end;
+      LSig := MixSignature(LGroupSig[LIndex], LInSum);
+      LSig := MixSignature(LSig, LInXor);
+      LSig := MixSignature(LSig, LOutSum);
+      LSig := MixSignature(LSig, LOutXor);
+      LNextSig[LIndex] := LSig;
+    end;
+    for LIndex := 0 to High(AGroup) do
+    begin
+      LGroupSig[LIndex] := LNextSig[LIndex];
+    end;
+  end;
+  for LIndex := 0 to High(AGroup) do
+  begin
+    APoints[LIndex] := StructuralAnchor(LGroupSig[LIndex]);
   end;
 
   SetLength(LEdges, LEdgeCount);
@@ -1042,6 +1107,7 @@ begin
     begin
       LBest[LIndex] := 0;
       LChoice[LIndex] := -1;
+      LTied[LIndex] := False;
     end;
     for LIndex := 0 to LEdgeCount - 1 do
     begin
@@ -1110,8 +1176,13 @@ begin
     end;
     for LLeft := 0 to High(AGroup) do
     begin
+      if LTied[LLeft] then
+      begin
+        Continue;
+      end;
       LRight := LChoice[LLeft];
-      if (LRight > LLeft) and (LChoice[LRight] = LLeft) then
+      if (LRight > LLeft) and (not LTied[LRight]) and
+        (LChoice[LRight] = LLeft) then
       begin
         APoints[LLeft] := Centroid(APoints[LLeft], APoints[LRight],
           LSize[LLeft], LSize[LRight]);
@@ -1270,7 +1341,8 @@ begin
     LLink.Target := LGroup[LTarget[LIndex]] + 1;
     LLink.Cue := AData.LinkEvidence[LIndex].Cue;
     LLink.Given := AData.LinkEvidence[LIndex].Given;
-    LLink.ExactDistance := AData.Adaptive and (LLink.Given <> '');
+    LLink.ExactDistance := AData.Adaptive and (LLink.Given <> '') and
+      (Length(LLink.Given) = 1);
     LLink.MaxDistance := AData.Limits.MaxDistance;
     if LLink.ExactDistance then
     begin

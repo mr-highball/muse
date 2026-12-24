@@ -14,12 +14,16 @@ uses
   cthreads,
   {$ENDIF}
   Classes,
+  Math,
   SysUtils,
   argo.store,
   muse.baseline,
   muse.cases,
   muse.clouds,
+  muse.evaluation,
+  muse.generation,
   muse.learning,
+  muse.lookup,
   muse.model,
   muse.spatial;
 
@@ -50,6 +54,22 @@ type
     property IslandReads: Integer read FIslandReads;
     property CloudProbes: Integer read FCloudProbes;
     property CloudReads: Integer read FCloudReads;
+  end;
+
+  TSyntheticLateStream = class(TStream)
+  private
+    FPos: Int64;
+    FSize: Int64;
+    FLateOffset: Int64;
+    FMarker: RawByteString;
+    FRepeats: Integer;
+    FTile: TBytes;
+  public
+    constructor Create(const ASize, ALateOffset: Int64;
+      const AMarker: RawByteString; const ARepeats: Integer);
+    function Read(var ABuffer; ACount: Integer): Integer; override;
+    function Seek(const AOffset: Int64; AOrigin: TSeekOrigin): Int64; override;
+    function Write(const ABuffer; ACount: Integer): Integer; override;
   end;
 
 procedure Check(const ACondition: Boolean; const AMessage: String);
@@ -190,6 +210,109 @@ begin
     AIds[I] := FModel.Clouds[I].Id;
   end;
   Result := rsReady;
+end;
+
+constructor TSyntheticLateStream.Create(const ASize, ALateOffset: Int64;
+  const AMarker: RawByteString; const ARepeats: Integer);
+var
+  I: Integer;
+  LState: Cardinal;
+begin
+  inherited Create;
+  FPos := 0;
+  FSize := ASize;
+  FLateOffset := ALateOffset;
+  FMarker := AMarker;
+  FRepeats := ARepeats;
+  SetLength(FTile, 65536);
+  LState := 2463534242;
+  for I := 0 to High(FTile) do
+  begin
+    LState := Cardinal((QWord(LState) * 1664525 + 1013904223) and $FFFFFFFF);
+    FTile[I] := Byte(LState shr 24);
+  end;
+end;
+
+function TSyntheticLateStream.Read(var ABuffer; ACount: Integer): Integer;
+var
+  LBuf: PByte;
+  LOffset: Integer;
+  LChunk: Integer;
+  LP: Int64;
+  LMarkerEnd: Int64;
+  LTileOff: Integer;
+  LRel: Int64;
+  LI: Integer;
+begin
+  if (ACount <= 0) or (FPos >= FSize) then
+  begin
+    Exit(0);
+  end;
+  Result := Integer(Min(Int64(ACount), FSize - FPos));
+  LBuf := @ABuffer;
+  LMarkerEnd := FLateOffset + Int64(FRepeats) * Length(FMarker);
+  LOffset := 0;
+  while LOffset < Result do
+  begin
+    LP := FPos + LOffset;
+    if (LP >= FLateOffset) and (LP < LMarkerEnd) then
+    begin
+      LChunk := Integer(Min(Int64(Result - LOffset), LMarkerEnd - LP));
+      for LI := 0 to LChunk - 1 do
+      begin
+        LRel := (LP + LI - FLateOffset) mod Length(FMarker);
+        LBuf[LOffset + LI] := Byte(FMarker[Integer(LRel) + 1]);
+      end;
+      Inc(LOffset, LChunk);
+    end
+    else
+    begin
+      LTileOff := Integer(LP and 65535);
+      LChunk := Min(Result - LOffset, 65536 - LTileOff);
+      if (LP < FLateOffset) and (LP + LChunk > FLateOffset) then
+      begin
+        LChunk := Integer(FLateOffset - LP);
+      end;
+      Move(FTile[LTileOff], LBuf[LOffset], LChunk);
+      LI := (16 - Integer(LP and 15)) and 15;
+      while LI < LChunk do
+      begin
+        LBuf[LOffset + LI] := LBuf[LOffset + LI] xor
+          Byte(((LP + LI) shr 16) and $FF);
+        Inc(LI, 16);
+      end;
+      Inc(LOffset, LChunk);
+    end;
+  end;
+  Inc(FPos, Result);
+end;
+
+function TSyntheticLateStream.Seek(const AOffset: Int64;
+  AOrigin: TSeekOrigin): Int64;
+begin
+  case AOrigin of
+    soBeginning:
+      FPos := AOffset;
+    soCurrent:
+      FPos := FPos + AOffset;
+    soEnd:
+      FPos := FSize + AOffset;
+  end;
+  if FPos < 0 then
+  begin
+    FPos := 0;
+  end;
+  if FPos > FSize then
+  begin
+    FPos := FSize;
+  end;
+  Result := FPos;
+end;
+
+function TSyntheticLateStream.Write(const ABuffer; ACount: Integer): Integer;
+begin
+  Result := 0;
+  raise EWriteError.Create('Synthetic late stream is read-only');
 end;
 
 function BytesToRaw(const ABytes: TBytes): RawByteString;
@@ -1172,9 +1295,368 @@ begin
   WriteLn('C03 geometry, relabeling invariance & island remap: OK');
 end;
 
+procedure CheckWave2FullCorpusAndSpecificity;
+const
+  CNoiseBytes = 1100000;
+  CTokenRepeats = 2000;
+  CToken: RawByteString = 'UNLIKELY_TOKEN_987';
+  C65MiB: Int64 = 65 * 1024 * 1024;
+  CLateOff: Int64 = 64 * 1024 * 1024 + 524288;
+  CLateMarker: RawByteString = 'LATE_65MIB_DIAG_CUE_42!';
+var
+  LModel0: TMuseModel;
+  LModelPad: TMuseModel;
+  LIR0: TLearningResult;
+  LIRPad: TLearningResult;
+  LStats0: TCloudLearnStats;
+  LStatsPad: TCloudLearnStats;
+  LHist0: Integer;
+  LHistPad: Integer;
+  LCtx0: Integer;
+  LCtxPad: Integer;
+  LByteIslands: TMuseIslands;
+  LOpts: TCloudLearnOptions;
+  LOrderSources: array[0..1] of TLearningSource;
+  LOrderStatsA: TCloudLearnStats;
+  LOrderStatsB: TCloudLearnStats;
+  LCloudsA: TMuseClouds;
+  LCloudsB: TMuseClouds;
+  LLateStream: TSyntheticLateStream;
+  LLateSource: TLearningSource;
+  LLateStats: TCloudLearnStats;
+  LLateClouds: TMuseClouds;
+  LKeyModel: TMuseModel;
+  LCraneModel: TMuseModel;
+  LSymModel: TMuseModel;
+  LSymPerm: TMuseModel;
+  LSymRefl: TMuseModel;
+  LSymTrans: TMuseModel;
+  LKeyReader: TMemoryModelReader;
+  LCraneReader: TMemoryModelReader;
+  LSymReader: TMemoryModelReader;
+  LGenOpts: TGenerationOptions;
+  LReply: TReplyGraph;
+  LCache: TCloudExplorationCache;
+  LMask: TCloudMask;
+  LAct: TCloudActivation;
+  LFoundMarker: Boolean;
+  I: Integer;
+  LModeIdx: Integer;
+
+  function CountHistoryAndContext(const AClouds: TMuseClouds;
+    out AContext: Integer): Integer;
+  var
+    LC: TMuseCloud;
+    LL: TCloudLink;
+  begin
+    Result := 0;
+    AContext := 0;
+    for LC in AClouds do
+    begin
+      if LC.Kind in [ckContext, ckHybrid] then
+      begin
+        Inc(AContext);
+      end;
+      for LL in LC.Links do
+      begin
+        if LL.Scope = clsHistory then
+        begin
+          Inc(Result);
+        end;
+      end;
+    end;
+  end;
+
+  function MakeNoiseStream: TMemoryStream;
+  var
+    LBuf: TBytes;
+    LCount: Integer;
+    LIdx: Integer;
+    LLeft: Integer;
+    LState: Cardinal;
+  begin
+    Result := TMemoryStream.Create;
+    SetLength(LBuf, 8192);
+    LState := 1;
+    LLeft := CNoiseBytes;
+    while LLeft > 0 do
+    begin
+      LCount := Min(Length(LBuf), LLeft);
+      for LIdx := 0 to LCount - 1 do
+      begin
+        LState := Cardinal((QWord(LState) * 1664525 + 1013904223) and $FFFFFFFF);
+        LBuf[LIdx] := Byte(LState shr 24);
+      end;
+      Result.WriteBuffer(LBuf[0], LCount);
+      Dec(LLeft, LCount);
+    end;
+    Result.Position := 0;
+  end;
+
+  function MakeTokenStream: TMemoryStream;
+  var
+    LIdx: Integer;
+  begin
+    Result := TMemoryStream.Create;
+    for LIdx := 1 to CTokenRepeats do
+    begin
+      Result.WriteBuffer(CToken[1], Length(CToken));
+    end;
+    Result.Position := 0;
+  end;
+
+  function HasSeq(const AClouds: TMuseClouds;
+    const ANeedle: RawByteString): Boolean;
+  var
+    LC: TMuseCloud;
+  begin
+    for LC in AClouds do
+    begin
+      if Pos(ANeedle, LC.Sequence) > 0 then
+      begin
+        Exit(True);
+      end;
+    end;
+    Result := False;
+  end;
+
+  function GenModeOpts(const AModeIdx: Integer): TGenerationOptions;
+  begin
+    Result := DefaultGenerationOptions;
+    Result.Lookup.Islands := 64;
+    Result.CloudLookup := DefaultCloudLookupLimits;
+    case AModeIdx of
+      0:
+      begin
+        Result.CloudLookup.UseInCollapse := False;
+        Result.CloudLookup.UseSpatialBias := False;
+      end;
+      1:
+      begin
+        Result.CloudLookup.UseInCollapse := True;
+        Result.CloudLookup.UseSpatialBias := False;
+      end;
+    else
+      Result.CloudLookup.UseInCollapse := True;
+      Result.CloudLookup.UseSpatialBias := True;
+    end;
+  end;
+
+begin
+  { 1. Threshold parity across 128 KiB (no 131,072 B history/context cliff). }
+  LModel0 := BuildModelFromExamples([
+    'Remember amber token.', 'Which key? >a',
+    'Remember blue token.', 'Which key? >b',
+    'Remember amber token.', 'Which key? >a',
+    'Remember blue token.', 'Which key? >b'
+  ], 16, 32, 1, LIR0, LStats0);
+  LModelPad := BuildModelFromExamples([
+    'Remember amber token.', 'Which key? >a',
+    'Remember blue token.', 'Which key? >b',
+    'Remember amber token.', 'Which key? >a',
+    'Remember blue token.', 'Which key? >b',
+    StringOfChar('Q', 131000)
+  ], 16, 32, 1, LIRPad, LStatsPad);
+  LHist0 := CountHistoryAndContext(LModel0.Clouds, LCtx0);
+  LHistPad := CountHistoryAndContext(LModelPad.Clouds, LCtxPad);
+  Check((LHist0 > 0) and (LHist0 = LHistPad) and
+    (LCtx0 > 0) and (LCtx0 = LCtxPad),
+    '131 KiB padding broke cross-turn history links or context clouds');
+  Check((LStatsPad.SelectedBytes = LStatsPad.ProcessedBytes) and
+    (LStatsPad.OmittedBytes = 0) and (LStatsPad.TruncatedStages = 0) and
+    (LStatsPad.ScratchBytes > 0),
+    'Padded cloud run accounting or scratch spool mismatch');
+
+  { 2. Order invariance across 1.1 MB noise before vs after recurring token. }
+  SetLength(LByteIslands, 1);
+  LByteIslands[0].Id := 1;
+  SetLength(LByteIslands[0].Spans, 256);
+  for I := 0 to 255 do
+  begin
+    LByteIslands[0].Spans[I] := RawByteString(AnsiChar(I));
+  end;
+  LOpts := DefaultCloudLearnOptions;
+  LOpts.MaxClouds := 64;
+  LOpts.MaxSequenceBytes := 24;
+  LOpts.MaxMembersPerCloud := 24;
+  LOpts.MaxGapBytes := 16;
+  LOpts.MaxScratchBytes := 2 * 1024 * 1024;
+  LOpts.Workers := 1;
+  LOrderSources[0].ContentId := 'noise';
+  LOrderSources[0].Selected := True;
+  LOrderSources[0].Stream := MakeNoiseStream;
+  LOrderSources[1].ContentId := 'token';
+  LOrderSources[1].Selected := True;
+  LOrderSources[1].Stream := MakeTokenStream;
+  try
+    LCloudsA := LearnClouds(LOrderSources, LByteIslands, LOpts, LOrderStatsA);
+  finally
+    LOrderSources[0].Stream.Free;
+    LOrderSources[1].Stream.Free;
+  end;
+  LOrderSources[0].ContentId := 'token';
+  LOrderSources[0].Stream := MakeTokenStream;
+  LOrderSources[1].ContentId := 'noise';
+  LOrderSources[1].Stream := MakeNoiseStream;
+  try
+    LCloudsB := LearnClouds(LOrderSources, LByteIslands, LOpts, LOrderStatsB);
+  finally
+    LOrderSources[0].Stream.Free;
+    LOrderSources[1].Stream.Free;
+  end;
+  Check(HasSeq(LCloudsA, CToken) and HasSeq(LCloudsB, CToken),
+    'Recurring token after 1.1 MB noise was dropped by candidate pool');
+  Check((LOrderStatsA.OmittedBytes = 0) and (LOrderStatsA.TruncatedStages = 0) and
+    (LOrderStatsA.SelectedBytes = LOrderStatsA.ProcessedBytes) and
+    (LOrderStatsB.OmittedBytes = 0) and (LOrderStatsB.TruncatedStages = 0),
+    'Order-invariance cloud run reported unexpected omissions');
+
+  { 3. Full-corpus streaming past the old 64 MiB truncation wall (65 MiB). }
+  LLateStream := TSyntheticLateStream.Create(C65MiB, CLateOff,
+    CLateMarker, 4000);
+  try
+    LLateSource := Default(TLearningSource);
+    LLateSource.ContentId := 'late-65mib';
+    LLateSource.Selected := True;
+    LLateSource.Stream := LLateStream;
+    LOpts := DefaultCloudLearnOptions;
+    LOpts.MaxClouds := 64;
+    LOpts.MaxSequenceBytes := 24;
+    LOpts.MaxMembersPerCloud := 24;
+    LOpts.Workers := 4;
+    LLateClouds := LearnClouds([LLateSource], LByteIslands, LOpts, LLateStats);
+    LFoundMarker := HasSeq(LLateClouds, CLateMarker);
+    Check(LFoundMarker,
+      'Recurring marker at 64.5 MiB (beyond 64 MiB) was not discovered');
+    Check((LLateStats.SelectedBytes = C65MiB) and
+      (LLateStats.ProcessedBytes = C65MiB) and
+      (LLateStats.OmittedBytes = 0) and
+      (LLateStats.SampledBytes > 0) and
+      (LLateStats.TruncatedStages = 0) and
+      (LLateStats.ScratchBytes > 0),
+      '65 MiB full-corpus cloud streaming accounting mismatch');
+  finally
+    LLateStream.Free;
+  end;
+
+  { 4. Hallway keys unseen filler & crane unseen gap across all cloud modes,
+       plus MatchClouds retrieval diagnostics contract. }
+  LKeyModel := BuildModelFromExamples([
+    'An amber key. Which key? >a',
+    'Use amber. Which key? >a',
+    'Keep amber. Which key? >a',
+    'A blue key. Which key? >b',
+    'Use blue. Which key? >b',
+    'Keep blue. Which key? >b'
+  ], 16, 32, 1, LIR0, LStats0);
+  LCraneModel := BuildModelFromExamples([
+    'By the marsh the crane s',
+    'Near the marsh the crane s',
+    'At the marsh the crane s',
+    'By the site the crane l',
+    'Near the site the crane l',
+    'At the site the crane l'
+  ], 16, 32, 1, LIRPad, LStatsPad);
+  LKeyReader := TMemoryModelReader.Create('key-gap', 'v2', LKeyModel, 16);
+  LCraneReader := TMemoryModelReader.Create('crane-gap', 'v2', LCraneModel, 16);
+  try
+    ResetCloudCache(LCache);
+    LMask := Default(TCloudMask);
+    LAct := MatchClouds(LKeyReader, 'I chose amber down the hall. Which key? >',
+      nil, nil, DefaultCloudLookupLimits, LMask, LCache);
+    Check((LAct.CandidateCount >= Length(LAct.AdmittedIds)) and
+      (Length(LAct.AdmittedIds) = Length(LAct.Clouds)) and
+      (Length(LAct.AdmittedWidths) = Length(LAct.Clouds)) and
+      (Length(LAct.AdmittedCauses) = Length(LAct.Clouds)) and
+      (Length(LAct.Clouds) > 0),
+      'MatchClouds retrieval diagnostics arrays are inconsistent');
+    for LModeIdx := 0 to 2 do
+    begin
+      LGenOpts := GenModeOpts(LModeIdx);
+      LReply := Generate(LKeyReader,
+        'I chose amber down the hall. Which key? >', nil, LGenOpts);
+      Check(LReply.Output = 'a',
+        'Hallway key amber->a failed in mode ' + IntToStr(LModeIdx));
+      LReply := Generate(LKeyReader,
+        'I chose blue down the hall. Which key? >', nil, LGenOpts);
+      Check(LReply.Output = 'b',
+        'Hallway key blue->b failed in mode ' + IntToStr(LModeIdx));
+      LReply := Generate(LCraneReader,
+        'Beyond the marsh across the misty hills the crane ', nil, LGenOpts);
+      Check(LReply.Output = 's',
+        'Unseen crane marsh->s failed in mode ' + IntToStr(LModeIdx));
+      LReply := Generate(LCraneReader,
+        'Beyond the site across the misty hills the crane ', nil, LGenOpts);
+      Check(LReply.Output = 'l',
+        'Unseen crane site->l failed in mode ' + IntToStr(LModeIdx));
+    end;
+  finally
+    LKeyReader.Free;
+    LCraneReader.Free;
+  end;
+
+  { 5. Truly symmetric balanced siblings ('cue >x' / 'cue >y') must keep
+       exact 0.500000 uncertainty under UseSpatialBias across learned,
+       permuted, translated, and reflected placements. }
+  LSymModel := BuildModelFromExamples([
+    'cue >x', 'cue >y', 'cue >x', 'cue >y',
+    'cue >x', 'cue >y', 'cue >x', 'cue >y'
+  ], 16, 32, 1, LIR0, LStats0);
+  LSymPerm := BuildModelFromExamples([
+    'cue >y', 'cue >x', 'cue >y', 'cue >x',
+    'cue >y', 'cue >x', 'cue >y', 'cue >x'
+  ], 16, 32, 1, LIRPad, LStatsPad);
+  LSymTrans := LSymModel;
+  LSymTrans.Islands := Copy(LSymModel.Islands);
+  LSymTrans.Clouds := Copy(LSymModel.Clouds);
+  for I := 0 to High(LSymTrans.Islands) do
+  begin
+    Inc(LSymTrans.Islands[I].Position.X, 500000);
+  end;
+  for I := 0 to High(LSymTrans.Clouds) do
+  begin
+    Inc(LSymTrans.Clouds[I].Position.X, 500000);
+  end;
+  LSymRefl := LSymModel;
+  LSymRefl.Islands := Copy(LSymModel.Islands);
+  LSymRefl.Clouds := Copy(LSymModel.Clouds);
+  for I := 0 to High(LSymRefl.Islands) do
+  begin
+    LSymRefl.Islands[I].Position.X := -LSymRefl.Islands[I].Position.X;
+  end;
+  for I := 0 to High(LSymRefl.Clouds) do
+  begin
+    LSymRefl.Clouds[I].Position.X := -LSymRefl.Clouds[I].Position.X;
+  end;
+  LGenOpts := GenModeOpts(2);
+  for LModeIdx := 0 to 3 do
+  begin
+    case LModeIdx of
+      0:
+        LSymReader := TMemoryModelReader.Create('sym', 'learned', LSymModel, 16);
+      1:
+        LSymReader := TMemoryModelReader.Create('sym', 'perm', LSymPerm, 16);
+      2:
+        LSymReader := TMemoryModelReader.Create('sym', 'trans', LSymTrans, 16);
+    else
+      LSymReader := TMemoryModelReader.Create('sym', 'refl', LSymRefl, 16);
+    end;
+    try
+      LReply := Generate(LSymReader, 'cue >', nil, LGenOpts);
+      Check(Abs(LReply.Uncertainty - 0.5) < 1e-12,
+        'Symmetric balanced spatial bias broke 0.500000 uncertainty on mode ' +
+        IntToStr(LModeIdx));
+    finally
+      LSymReader.Free;
+    end;
+  end;
+  WriteLn('Wave 2 full-corpus streaming, specificity & spatial symmetry: OK');
+end;
+
 begin
   CheckC02SequenceDiscovery;
   CheckC03ContextualLinksAndXor;
   CheckC03GeometryAndRelabeling;
+  CheckWave2FullCorpusAndSpecificity;
   WriteLn('PASS Muse clouds');
 end.

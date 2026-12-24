@@ -16,7 +16,7 @@ uses
   muse.learning;
 
 const
-  CloudLearningVersion = 'muse.clouds.v1';
+  CloudLearningVersion = 'muse.clouds.v2';
 
 type
   TCloudSpanEntry = record
@@ -86,7 +86,11 @@ uses
 const
   CCloudBlockSize = 1048576;
   CCloudMemoryTape = 131072;
+  CWorkerCandidatePool = 16384;
+  CGlobalCandidatePool = 32768;
   CMaxCandidatePool = 16384;
+  CMaxXorOccurrences = 4096;
+  CMaxSourceClouds = 256;
   CWeightScale = 1000000;
   CMaxPairCues = 24;
 
@@ -115,8 +119,10 @@ type
 
   TSourceSlice = record
     SourceIndex: Integer;
+    StreamStart: Int64;
     TapeOffset: Int64;
     Length: Int64;
+    UseTape: Boolean;
   end;
   TSourceSlices = array of TSourceSlice;
 
@@ -148,7 +154,10 @@ type
     Heads: array of Integer;
     Items: array of TRawCandidate;
     Count: Integer;
-    procedure Init(const ACapacity: Integer);
+    MaxPool: Integer;
+    procedure Init(const ACapacity: Integer;
+      const AMaxPool: Integer = CWorkerCandidatePool);
+    procedure Compact;
     function AddOrUpdate(const ABytes: RawByteString; const ASource: Integer;
       const AOffset: Int64; const ALeftByte, ARightByte: Integer;
       const AWeight: Int64): Integer;
@@ -228,6 +237,7 @@ type
     FMaxSeq: Integer;
     FMaxGap: Integer;
     FStride: Integer;
+    FSampledBytes: Int64;
     FMap: TCandidateMap;
   protected
     procedure Execute; override;
@@ -263,18 +273,9 @@ type
   TXorOccurrence = record
     SrcCloud: Integer;
     NextByte: Byte;
-    Cues: array of RawByteString;
+    Cues: array of Byte;
     CueEnds: array of Integer;
     SrcStart: Integer;
-  end;
-
-  TPairCueStat = record
-    FirstSpan: RawByteString;
-    SecondSpan: RawByteString;
-    NextByte: Byte;
-    Support: Int64;
-    MinDistance: Integer;
-    MaxDistance: Integer;
   end;
 
 destructor TDeleteOnCloseStream.Destroy;
@@ -521,12 +522,101 @@ begin
   Result := False;
 end;
 
-procedure TCandidateMap.Init(const ACapacity: Integer);
+procedure TCandidateMap.Init(const ACapacity: Integer;
+  const AMaxPool: Integer);
 begin
   Count := 0;
+  MaxPool := Max(64, AMaxPool);
   SetLength(Heads, NextPowerOfTwo(Max(64, ACapacity * 2)));
   FillChar(Heads[0], Length(Heads) * SizeOf(Integer), 0);
   SetLength(Items, Max(64, ACapacity));
+end;
+
+procedure TCandidateMap.Compact;
+var
+  I: Integer;
+  LMinSup: Int64;
+  LMaxSup: Int64;
+  LKeep: Integer;
+  LBucket: Integer;
+  LMask: Cardinal;
+  LPass: Integer;
+begin
+  if Count <= 0 then
+  begin
+    Exit;
+  end;
+  { Deterministic Misra-Gries heavy-hitter compaction: subtract the minimum
+    support so late recurring patterns displace early noise regardless of
+    source order while preserving relabeling invariance. }
+  for LPass := 1 to 2 do
+  begin
+    if Count <= 0 then
+    begin
+      Break;
+    end;
+    LMinSup := Items[0].Support;
+    LMaxSup := Items[0].Support;
+    for I := 1 to Count - 1 do
+    begin
+      if Items[I].Support < LMinSup then
+      begin
+        LMinSup := Items[I].Support;
+      end;
+      if Items[I].Support > LMaxSup then
+      begin
+        LMaxSup := Items[I].Support;
+      end;
+    end;
+    if LMinSup < 1 then
+    begin
+      LMinSup := 1;
+    end;
+    LKeep := 0;
+    if LMinSup = LMaxSup then
+    begin
+      for I := 0 to Count - 1 do
+      begin
+        if (LKeep < MaxPool div 2) and
+          ((Length(Items[I].Bytes) >= 4) or ((I and 1) = 0)) then
+        begin
+          if LKeep <> I then
+          begin
+            Items[LKeep] := Items[I];
+          end;
+          Inc(LKeep);
+        end;
+      end;
+    end
+    else
+    begin
+      for I := 0 to Count - 1 do
+      begin
+        if Items[I].Support > LMinSup then
+        begin
+          Dec(Items[I].Support, LMinSup);
+          if LKeep <> I then
+          begin
+            Items[LKeep] := Items[I];
+          end;
+          Inc(LKeep);
+        end;
+      end;
+    end;
+    Count := LKeep;
+    if Count <= (MaxPool * 3) div 4 then
+    begin
+      Break;
+    end;
+  end;
+  FillChar(Heads[0], Length(Heads) * SizeOf(Integer), 0);
+  LMask := Cardinal(High(Heads));
+  for I := 0 to Count - 1 do
+  begin
+    LBucket := Integer(HashRaw(Items[I].Bytes) and LMask);
+    Items[I].Next := Heads[LBucket] - 1;
+    Heads[LBucket] := I + 1;
+  end;
 end;
 
 function TCandidateMap.Find(const ABytes: RawByteString): Integer;
@@ -588,7 +678,11 @@ begin
     end;
     Exit(LSlot);
   end;
-  if Count >= CMaxCandidatePool then
+  if Count >= MaxPool then
+  begin
+    Compact;
+  end;
+  if Count >= MaxPool then
   begin
     Exit(-1);
   end;
@@ -670,9 +764,9 @@ begin
       LSlot := Items[LSlot].Next;
     end;
   end;
-  if Count >= CMaxCandidatePool then
+  if Count >= MaxPool then
   begin
-    Exit(-1);
+    Compact;
   end;
   SetString(LSpan, PAnsiChar(@ABuffer[AStart]), ALength);
   Result := AddOrUpdate(LSpan, ASource, AOffset, ALeftByte, ARightByte, AWeight);
@@ -845,12 +939,21 @@ function HashContextKey(const ASrc, ACond: Integer; const ANextByte: Byte;
   const ATargetCloud: Integer; const AScope: TCloudLinkScope): Cardinal;
 var
   LHash: QWord;
+  LKeyTarget: Integer;
 begin
+  if ACond >= 0 then
+  begin
+    LKeyTarget := -1;
+  end
+  else
+  begin
+    LKeyTarget := ATargetCloud;
+  end;
   LHash := 2166136261;
   LHash := ((LHash xor QWord(ASrc + 1)) * 16777619) and $FFFFFFFF;
   LHash := ((LHash xor QWord(ACond + 2)) * 16777619) and $FFFFFFFF;
   LHash := ((LHash xor QWord(ANextByte)) * 16777619) and $FFFFFFFF;
-  LHash := ((LHash xor QWord(ATargetCloud + 2)) * 16777619) and $FFFFFFFF;
+  LHash := ((LHash xor QWord(LKeyTarget + 2)) * 16777619) and $FFFFFFFF;
   LHash := ((LHash xor QWord(Ord(AScope) + 1)) * 16777619) and $FFFFFFFF;
   Result := Cardinal(LHash);
 end;
@@ -873,6 +976,7 @@ var
   LNewHeads: array of Integer;
   I: Integer;
   LMask: Cardinal;
+  LMatchTarget: Boolean;
 begin
   if Length(Heads) = 0 then
   begin
@@ -883,12 +987,23 @@ begin
   LSlot := Heads[LBucket] - 1;
   while LSlot >= 0 do
   begin
+    if ACond >= 0 then
+    begin
+      LMatchTarget := True;
+    end
+    else
+    begin
+      LMatchTarget := Items[LSlot].TargetCloud = ATargetCloud;
+    end;
     if (Items[LSlot].SrcCloud = ASrc) and (Items[LSlot].CondCloud = ACond) and
-      (Items[LSlot].NextByte = ANextByte) and
-      (Items[LSlot].TargetCloud = ATargetCloud) and
+      (Items[LSlot].NextByte = ANextByte) and LMatchTarget and
       (Items[LSlot].Scope = AScope) then
     begin
       Inc(Items[LSlot].Support, ADelta);
+      if (ACond >= 0) and (Items[LSlot].TargetCloud <> ATargetCloud) then
+      begin
+        Items[LSlot].TargetCloud := -1;
+      end;
       if ADistance < Items[LSlot].MinDistance then
       begin
         Items[LSlot].MinDistance := ADistance;
@@ -901,7 +1016,7 @@ begin
     end;
     LSlot := Items[LSlot].Next;
   end;
-  if Count >= CMaxCandidatePool * 4 then
+  if Count >= CMaxCandidatePool * 8 then
   begin
     Exit;
   end;
@@ -985,7 +1100,7 @@ begin
     end;
     LSlot := Items[LSlot].Next;
   end;
-  if Count >= CMaxCandidatePool * 4 then
+  if Count >= CMaxCandidatePool * 8 then
   begin
     Exit;
   end;
@@ -1057,8 +1172,11 @@ var
   LPair: Integer;
   LUsePairFilter: Boolean;
   LTotalBytes: Integer;
+  LStepToggle: Integer;
+  LLocalStride: Integer;
 begin
-  FMap.Init(512);
+  FMap.Init(512, CWorkerCandidatePool);
+  FSampledBytes := 0;
   LTotalBytes := 0;
   for LPart in FParts do
   begin
@@ -1095,8 +1213,18 @@ begin
     LEnd := LStart + LPart.Count;
     LRight := LEnd + LPart.RightGuard;
     I := LStart;
+    LStepToggle := 0;
+    if LPart.Count <= 4096 then
+    begin
+      LLocalStride := 1;
+    end
+    else
+    begin
+      LLocalStride := FStride;
+    end;
     while I < LEnd do
     begin
+      Inc(FSampledBytes);
       if I + 1 < LRight then
       begin
         LPair := Integer(FBuffer[I]) * 256 + Integer(FBuffer[I + 1]);
@@ -1132,7 +1260,22 @@ begin
           end;
         end;
       end;
-      Inc(I, FStride);
+      if LLocalStride <= 1 then
+      begin
+        Inc(I);
+      end
+      else
+      begin
+        if (LStepToggle and 1) = 0 then
+        begin
+          Inc(I, LLocalStride);
+        end
+        else
+        begin
+          Inc(I, LLocalStride + 1);
+        end;
+        Inc(LStepToggle);
+      end;
     end;
     Inc(LAt, LPart.LeftGuard + LPart.Count + LPart.RightGuard);
   end;
@@ -1618,12 +1761,15 @@ begin
 end;
 
 function ComputeLinkWeight(const ASupport, ATrials, ABaseSupport,
-  ABaseTotal: Int64): Integer;
+  ABaseTotal, ACondSupport: Int64; const ACondLen: Integer;
+  const ATotalBytes: Int64): Integer;
 var
   LShrunk: Int64;
   LPBase: Int64;
   LPCond: Int64;
   LLift: Int64;
+  LSpec: Int64;
+  LDensity: Int64;
   LScore: Int64;
 begin
   if (ASupport <= 0) or (ATrials <= 0) or (ABaseTotal <= 0) then
@@ -1642,6 +1788,34 @@ begin
     LLift := 0;
   end;
   LScore := (LShrunk * (500000 + LLift div 2)) div CWeightScale;
+  { Specificity scaling: prefer longer low-density cues over ubiquitous short
+    fragments while keeping rare 1-byte binary cues eligible. }
+  if ACondLen >= 4 then
+  begin
+    LSpec := 1000;
+  end
+  else if ACondLen = 3 then
+  begin
+    LSpec := 920;
+  end
+  else if ACondLen = 2 then
+  begin
+    LSpec := 800;
+  end
+  else
+  begin
+    LSpec := 850;
+  end;
+  if (ACondSupport > 0) and (ATotalBytes > 0) then
+  begin
+    LDensity := (ACondSupport * 250) div Max(Int64(64), ATotalBytes);
+    if LDensity > 1000 then
+    begin
+      LDensity := 1000;
+    end;
+    LSpec := (LSpec * 1000) div (1000 + LDensity);
+  end;
+  LScore := (LScore * LSpec) div 1000;
   if LScore < 0 then
   begin
     LScore := 0;
@@ -1654,7 +1828,7 @@ begin
 end;
 
 function CloudCentroidFromMembers(const ACloud: TMuseCloud;
-  const AMap: TSpanOwnerMap; const ACloudIndex: Integer): TIslandPosition;
+  const AMap: TSpanOwnerMap): TIslandPosition;
 var
   LSumX: Int64;
   LSumY: Int64;
@@ -1689,12 +1863,14 @@ begin
     Result.Placed := True;
     Exit;
   end;
-  { Relabeling-invariant structural anchor fallback when islands are unplaced. }
+  { Permutation- and relabeling-invariant structural anchor fallback when
+    member islands are unplaced (zero array-index order bias). }
   LSig := MixSignature(QWord(Length(ACloud.Sequence)),
     QWord(Length(ACloud.Members)));
   LSig := MixSignature(LSig, QWord(Ord(ACloud.Kind) + 1));
   LSig := MixSignature(LSig, QWord(ACloud.Support));
-  LSig := MixSignature(LSig, QWord(ACloudIndex + 1));
+  LSig := MixSignature(LSig, QWord(ACloud.DescriptionGain));
+  LSig := MixSignature(LSig, QWord(Length(ACloud.Links)));
   Result := StructuralAnchor(LSig);
 end;
 
@@ -1735,6 +1911,13 @@ var
   LConflictConds: array of Cardinal;
   LTargetIdx: Integer;
   LNewLink: TCloudLink;
+  LIa: Cardinal;
+  LIb: Cardinal;
+  LPa: TIslandPosition;
+  LPb: TIslandPosition;
+  LScanMax: Integer;
+  LSynCap: Integer;
+  LSplitCap: Integer;
 
   function RawContains(const AHaystack, ANeedle: RawByteString): Boolean;
   var
@@ -1754,27 +1937,33 @@ var
     Result := False;
   end;
 
-  procedure AddUniqueMember(var AMembers: TCloudMembers;
-    const ASource: TCloudMember);
+  procedure AddWholeMember(var AMembers: TCloudMembers;
+    const ASpan: RawByteString; const AIslandId: Cardinal;
+    const ASupport: Int64);
   var
     LI: Integer;
     LSlot: Integer;
   begin
-    if Length(AMembers) >= AOptions.MaxMembersPerCloud then
+    if (Length(AMembers) >= AOptions.MaxMembersPerCloud) or (ASpan = '') or
+      (AIslandId = 0) then
     begin
       Exit;
     end;
     for LI := 0 to High(AMembers) do
     begin
-      if AMembers[LI].Span = ASource.Span then
+      if AMembers[LI].Span = ASpan then
       begin
         Exit;
       end;
     end;
     LSlot := Length(AMembers);
     SetLength(AMembers, LSlot + 1);
-    AMembers[LSlot] := ASource;
+    AMembers[LSlot].Span := ASpan;
+    AMembers[LSlot].IslandId := AIslandId;
     AMembers[LSlot].Ordinal := -1;
+    AMembers[LSlot].Support := ASupport;
+    AMembers[LSlot].Trials := ASupport;
+    AMembers[LSlot].Weight := CWeightScale;
   end;
 
   procedure AddAttraction(const ALeft, ARight: Integer; const AWeight: Int64);
@@ -1965,7 +2154,7 @@ begin
   SetLength(LPoints, Length(AClouds));
   for I := 0 to High(AClouds) do
   begin
-    LPoints[I] := CloudCentroidFromMembers(AClouds[I], AMap, I);
+    LPoints[I] := CloudCentroidFromMembers(AClouds[I], AMap);
     AClouds[I].Position := LPoints[I];
   end;
   BuildCloudEdges;
@@ -2069,121 +2258,125 @@ begin
     CompactAndRemap;
   end;
   { Merge disjoint zero-conflict contextual cue clouds that predict the same
-    (Trigger, TargetSpan) into a shared unordered ckContext equivalence cloud. }
+    (Trigger, TargetSpan) into a shared unordered ckContext equivalence cloud.
+    Only whole owned sequences (>= 3 bytes) enter an OR-equivalence cloud so
+    short 2-byte prefix anchors can never misfire on unrelated fillers. }
   LSynAdded := nil;
-  if Length(AClouds) <= 512 then
+  LScanMax := Min(Length(AClouds), 512);
+  LSynCap := Min(256, Max(0, AOptions.MaxClouds - Length(AClouds)));
+  for I := 0 to LScanMax - 1 do
   begin
-    for I := 0 to High(AClouds) do
+    if (AClouds[I].Kind <> ckSequence) or (Length(AClouds[I].Links) < 2) or
+      (Length(LSynAdded) >= LSynCap) then
     begin
-      if (AClouds[I].Kind <> ckSequence) or (Length(AClouds[I].Links) < 2) then
+      Continue;
+    end;
+    for J := 0 to High(AClouds[I].Links) - 1 do
+    begin
+      if Length(LSynAdded) >= LSynCap then
+      begin
+        Break;
+      end;
+      LLinkA := AClouds[I].Links[J];
+      if (LLinkA.ConditionCloud = 0) or (LLinkA.Scope <> clsPrompt) or
+        (LLinkA.Conflict > 0) or (LLinkA.Support < AOptions.MinSupport) or
+        (LLinkA.TargetSpan = '') then
       begin
         Continue;
       end;
-      for J := 0 to High(AClouds[I].Links) - 1 do
+      LCondA := Integer(LLinkA.ConditionCloud) - 1;
+      if (LCondA < 0) or (LCondA > High(AClouds)) or
+        (AClouds[LCondA].Kind <> ckSequence) then
       begin
-        LLinkA := AClouds[I].Links[J];
-        if (LLinkA.ConditionCloud = 0) or (LLinkA.Scope <> clsPrompt) or
-          (LLinkA.Conflict > 0) or (LLinkA.Support < AOptions.MinSupport) or
-          (LLinkA.TargetSpan = '') then
+        Continue;
+      end;
+      LSeqA := AClouds[LCondA].Sequence;
+      if (Length(LSeqA) < 3) or (not AMap.Find(LSeqA, LIa, LPa)) or (LIa = 0) then
+      begin
+        Continue;
+      end;
+      for K := J + 1 to High(AClouds[I].Links) do
+      begin
+        if (Length(LSynAdded) >= LSynCap) or
+          (Length(AClouds) + Length(LSynAdded) >= AOptions.MaxClouds) then
         begin
-          Continue;
-        end;
-        LCondA := Integer(LLinkA.ConditionCloud) - 1;
-        if (LCondA < 0) or (LCondA > High(AClouds)) or
-          (AClouds[LCondA].Kind <> ckSequence) then
-        begin
-          Continue;
-        end;
-        LSeqA := AClouds[LCondA].Sequence;
-        for K := J + 1 to High(AClouds[I].Links) do
-        begin
-          if Length(AClouds) + Length(LSynAdded) >= AOptions.MaxClouds then
-          begin
-            Break;
-          end;
-          LLinkB := AClouds[I].Links[K];
-          if (LLinkB.ConditionCloud = 0) or
-            (LLinkB.ConditionCloud = LLinkA.ConditionCloud) or
-            (LLinkB.Scope <> clsPrompt) or (LLinkB.Conflict > 0) or
-            (LLinkB.Support < AOptions.MinSupport) or
-            (LLinkB.TargetSpan <> LLinkA.TargetSpan) then
-          begin
-            Continue;
-          end;
-          LCondB := Integer(LLinkB.ConditionCloud) - 1;
-          if (LCondB < 0) or (LCondB > High(AClouds)) or
-            (AClouds[LCondB].Kind <> ckSequence) then
-          begin
-            Continue;
-          end;
-          LSeqB := AClouds[LCondB].Sequence;
-          if RawContains(LSeqA, LSeqB) or RawContains(LSeqB, LSeqA) then
-          begin
-            Continue;
-          end;
-          { Deduplicate equivalent cue pair across overlapping triggers. }
-          LSynExists := False;
-          for LSynIdx := 0 to High(LSynAdded) do
-          begin
-            if (Length(LSynAdded[LSynIdx].Members) >= 2) and
-              ((LSynAdded[LSynIdx].Members[0].Span =
-              AClouds[LCondA].Members[0].Span) or
-              (LSynAdded[LSynIdx].Members[0].Span = LSeqA)) and
-              ((LSynAdded[LSynIdx].Members[1].Span =
-              AClouds[LCondB].Members[0].Span) or
-              (LSynAdded[LSynIdx].Members[1].Span = LSeqB)) then
-            begin
-              LSynExists := True;
-              Break;
-            end;
-          end;
-          if LSynExists then
-          begin
-            Continue;
-          end;
-          LSynCloud := Default(TMuseCloud);
-          LSynCloud.Id := Cardinal(Length(AClouds) + Length(LSynAdded) + 1);
-          LSynCloud.Level := 1;
-          LSynCloud.Kind := ckContext;
-          LSynCloud.Sequence := '';
-          LSynCloud.Support := AClouds[LCondA].Support + AClouds[LCondB].Support;
-          LSynCloud.DescriptionGain := AClouds[LCondA].DescriptionGain +
-            AClouds[LCondB].DescriptionGain;
-          LSynCloud.Position := Centroid(AClouds[LCondA].Position,
-            AClouds[LCondB].Position, Max(Int64(1), AClouds[LCondA].Support),
-            Max(Int64(1), AClouds[LCondB].Support));
-          for M := 0 to High(AClouds[LCondA].Members) do
-          begin
-            AddUniqueMember(LSynCloud.Members, AClouds[LCondA].Members[M]);
-          end;
-          for M := 0 to High(AClouds[LCondB].Members) do
-          begin
-            AddUniqueMember(LSynCloud.Members, AClouds[LCondB].Members[M]);
-          end;
-          if Length(LSynCloud.Members) < 2 then
-          begin
-            Continue;
-          end;
-          SetLength(LSynAdded, Length(LSynAdded) + 1);
-          LSynAdded[High(LSynAdded)] := LSynCloud;
-          if Length(AClouds[I].Links) < AOptions.MaxLinksPerCloud then
-          begin
-            LNewLink := LLinkA;
-            LNewLink.ConditionCloud := LSynCloud.Id;
-            LNewLink.Support := LLinkA.Support + LLinkB.Support;
-            LNewLink.Trials := LLinkA.Trials + LLinkB.Trials;
-            LNewLink.Conflict := 0;
-            LNewLink.MinDistance := Min(LLinkA.MinDistance, LLinkB.MinDistance);
-            LNewLink.MaxDistance := Max(LLinkA.MaxDistance, LLinkB.MaxDistance);
-            LNewLink.Weight := Max(LLinkA.Weight, LLinkB.Weight);
-            LNewLink.Hard := LNewLink.TargetCloud = 0;
-            SetLength(AClouds[I].Links, Length(AClouds[I].Links) + 1);
-            AClouds[I].Links[High(AClouds[I].Links)] := LNewLink;
-          end;
-          Inc(AStats.CloudMerges);
-          LChanged := True;
           Break;
         end;
+        LLinkB := AClouds[I].Links[K];
+        if (LLinkB.ConditionCloud = 0) or
+          (LLinkB.ConditionCloud = LLinkA.ConditionCloud) or
+          (LLinkB.Scope <> clsPrompt) or (LLinkB.Conflict > 0) or
+          (LLinkB.Support < AOptions.MinSupport) or
+          (LLinkB.TargetSpan <> LLinkA.TargetSpan) then
+        begin
+          Continue;
+        end;
+        LCondB := Integer(LLinkB.ConditionCloud) - 1;
+        if (LCondB < 0) or (LCondB > High(AClouds)) or
+          (AClouds[LCondB].Kind <> ckSequence) then
+        begin
+          Continue;
+        end;
+        LSeqB := AClouds[LCondB].Sequence;
+        if (Length(LSeqB) < 3) or (not AMap.Find(LSeqB, LIb, LPb)) or
+          (LIb = 0) or RawContains(LSeqA, LSeqB) or
+          RawContains(LSeqB, LSeqA) then
+        begin
+          Continue;
+        end;
+        LSynExists := False;
+        for LSynIdx := 0 to High(LSynAdded) do
+        begin
+          if (Length(LSynAdded[LSynIdx].Members) = 2) and
+            (((LSynAdded[LSynIdx].Members[0].Span = LSeqA) and
+            (LSynAdded[LSynIdx].Members[1].Span = LSeqB)) or
+            ((LSynAdded[LSynIdx].Members[0].Span = LSeqB) and
+            (LSynAdded[LSynIdx].Members[1].Span = LSeqA))) then
+          begin
+            LSynExists := True;
+            Break;
+          end;
+        end;
+        if LSynExists then
+        begin
+          Continue;
+        end;
+        LSynCloud := Default(TMuseCloud);
+        LSynCloud.Id := Cardinal(Length(AClouds) + Length(LSynAdded) + 1);
+        LSynCloud.Level := 1;
+        LSynCloud.Kind := ckContext;
+        LSynCloud.Sequence := '';
+        LSynCloud.Support := AClouds[LCondA].Support + AClouds[LCondB].Support;
+        LSynCloud.DescriptionGain := AClouds[LCondA].DescriptionGain +
+          AClouds[LCondB].DescriptionGain;
+        LSynCloud.Position := Centroid(AClouds[LCondA].Position,
+          AClouds[LCondB].Position, Max(Int64(1), AClouds[LCondA].Support),
+          Max(Int64(1), AClouds[LCondB].Support));
+        AddWholeMember(LSynCloud.Members, LSeqA, LIa, AClouds[LCondA].Support);
+        AddWholeMember(LSynCloud.Members, LSeqB, LIb, AClouds[LCondB].Support);
+        if Length(LSynCloud.Members) < 2 then
+        begin
+          Continue;
+        end;
+        SetLength(LSynAdded, Length(LSynAdded) + 1);
+        LSynAdded[High(LSynAdded)] := LSynCloud;
+        if Length(AClouds[I].Links) < AOptions.MaxLinksPerCloud then
+        begin
+          LNewLink := LLinkA;
+          LNewLink.ConditionCloud := LSynCloud.Id;
+          LNewLink.Support := LLinkA.Support + LLinkB.Support;
+          LNewLink.Trials := LLinkA.Trials + LLinkB.Trials;
+          LNewLink.Conflict := 0;
+          LNewLink.MinDistance := Min(LLinkA.MinDistance, LLinkB.MinDistance);
+          LNewLink.MaxDistance := Max(LLinkA.MaxDistance, LLinkB.MaxDistance);
+          LNewLink.Weight := Max(LLinkA.Weight, LLinkB.Weight);
+          LNewLink.Hard := LNewLink.TargetCloud = 0;
+          SetLength(AClouds[I].Links, Length(AClouds[I].Links) + 1);
+          AClouds[I].Links[High(AClouds[I].Links)] := LNewLink;
+        end;
+        Inc(AStats.CloudMerges);
+        LChanged := True;
+        Break;
       end;
     end;
   end;
@@ -2203,9 +2396,11 @@ begin
     targets on a trigger. }
   LSplitAdded := nil;
   LConflictConds := nil;
-  for I := 0 to High(AClouds) do
+  LSplitCap := Min(256, Max(0, AOptions.MaxClouds - Length(AClouds)));
+  for I := 0 to Min(High(AClouds), 511) do
   begin
-    if Length(AClouds) + Length(LSplitAdded) >= AOptions.MaxClouds then
+    if (Length(LSplitAdded) >= LSplitCap) or
+      (Length(AClouds) + Length(LSplitAdded) >= AOptions.MaxClouds) then
     begin
       Break;
     end;
@@ -2469,6 +2664,7 @@ var
   LSlices: TSourceSlices;
   LBlocks: TBlockSlices;
   LTotalBytes: Int64;
+  LTotalSelected: Int64;
   LUseDisk: Boolean;
   LBuffer: array[0..16383] of Byte;
   LRead: Integer;
@@ -2517,70 +2713,177 @@ var
   LBestSup: Int64;
   LHasUnresolved: Boolean;
 
+  procedure ReadSourceWindow(const ASliceIdx: Integer; const AOffset: Int64;
+    const ACount: Integer; var ABuffer: TBytes; const ADestOffset: Integer);
+  var
+    LStream: TStream;
+  begin
+    if ACount <= 0 then
+    begin
+      Exit;
+    end;
+    if LSlices[ASliceIdx].UseTape then
+    begin
+      LTape.Position := LSlices[ASliceIdx].TapeOffset + AOffset;
+      LTape.ReadBuffer(ABuffer[ADestOffset], ACount);
+    end
+    else
+    begin
+      LStream := ASources[LSlices[ASliceIdx].SourceIndex].Stream;
+      LStream.Position := LSlices[ASliceIdx].StreamStart + AOffset;
+      LStream.ReadBuffer(ABuffer[ADestOffset], ACount);
+    end;
+  end;
+
   procedure BuildTapeAndBlocks;
   var
     LSrcIdx: Integer;
     LSrcBytes: Int64;
+    LStreamStart: Int64;
+    LStreamSize: Int64;
+    LLo: Int64;
+    LHi: Int64;
+    LMid: Int64;
+    LProbeByte: Byte;
+    LSeekable: Boolean;
     LSliceIdx: Integer;
     LPos: Int64;
     LBlockIdx: Integer;
     LChunk: Int64;
     LMem: TMemoryStream;
+    LTapeBytes: Int64;
+    LOmittedHere: Boolean;
   begin
     LTotalBytes := 0;
+    LTotalSelected := 0;
+    LTapeBytes := 0;
     LSlices := nil;
     LUseDisk := False;
-    LTape := TMemoryStream.Create;
+    LOmittedHere := False;
+    LTape := nil;
     for LSrcIdx := 0 to High(ASources) do
     begin
       if (not ASources[LSrcIdx].Selected) or (ASources[LSrcIdx].Stream = nil) then
       begin
         Continue;
       end;
-      if LTotalBytes >= LOptions.MaxScratchBytes then
-      begin
-        Break;
+      LSeekable := False;
+      LStreamStart := 0;
+      LStreamSize := 0;
+      try
+        LStreamStart := ASources[LSrcIdx].Stream.Position;
+        LStreamSize := ASources[LSrcIdx].Stream.Size;
+        if (LStreamStart >= 0) and (LStreamSize >= LStreamStart) then
+        begin
+          { Verify the actual readable end in case the stream overrides Read
+            with a prefix cap (e.g. TPrefixStream) without overriding Size. }
+          if LStreamSize > LStreamStart then
+          begin
+            ASources[LSrcIdx].Stream.Position := LStreamSize - 1;
+            if ASources[LSrcIdx].Stream.Read(LProbeByte, 1) <> 1 then
+            begin
+              LLo := LStreamStart;
+              LHi := LStreamSize;
+              while LLo < LHi do
+              begin
+                LMid := LLo + (LHi - LLo) div 2;
+                ASources[LSrcIdx].Stream.Position := LMid;
+                if ASources[LSrcIdx].Stream.Read(LProbeByte, 1) = 1 then
+                begin
+                  LLo := LMid + 1;
+                end
+                else
+                begin
+                  LHi := LMid;
+                end;
+              end;
+              LStreamSize := LLo;
+            end;
+            ASources[LSrcIdx].Stream.Position := LStreamStart;
+          end;
+          LSeekable := True;
+        end;
+      except
+        on EStreamError do
+        begin
+          LSeekable := False;
+        end;
       end;
-      LSrcBytes := 0;
       LSliceIdx := Length(LSlices);
       SetLength(LSlices, LSliceIdx + 1);
       LSlices[LSliceIdx].SourceIndex := LSrcIdx;
-      LSlices[LSliceIdx].TapeOffset := LTotalBytes;
-      repeat
-        LRemain := LOptions.MaxScratchBytes - LTotalBytes;
-        if LRemain <= 0 then
+      LSlices[LSliceIdx].StreamStart := LStreamStart;
+      LSlices[LSliceIdx].TapeOffset := LTapeBytes;
+      if LSeekable then
+      begin
+        { Stream directly in bounded 1 MiB windows over the full selected
+          source without 64 MiB prefix truncation. }
+        LSrcBytes := LStreamSize - LStreamStart;
+        LSlices[LSliceIdx].UseTape := False;
+        LSlices[LSliceIdx].Length := LSrcBytes;
+        Inc(LTotalSelected, LSrcBytes);
+        Inc(LTotalBytes, LSrcBytes);
+      end
+      else
+      begin
+        if LTape = nil then
         begin
-          Break;
+          LTape := TMemoryStream.Create;
         end;
-        LRead := ASources[LSrcIdx].Stream.Read(LBuffer[0],
-          Integer(Min(Int64(SizeOf(LBuffer)), LRemain)));
-        if LRead <= 0 then
-        begin
-          Break;
-        end;
-        if (not LUseDisk) and (LTotalBytes + LRead > CCloudMemoryTape) then
-        begin
-          LMem := TMemoryStream(LTape);
-          LTape := CreateCloudScratchFile;
-          if LMem.Size > 0 then
+        LSlices[LSliceIdx].UseTape := True;
+        LSrcBytes := 0;
+        repeat
+          LRead := ASources[LSrcIdx].Stream.Read(LBuffer[0], SizeOf(LBuffer));
+          if LRead <= 0 then
           begin
-            LMem.Position := 0;
-            LTape.CopyFrom(LMem, LMem.Size);
+            Break;
           end;
-          LMem.Free;
-          LUseDisk := True;
-        end;
-        LTape.WriteBuffer(LBuffer[0], LRead);
-        Inc(LTotalBytes, LRead);
-        Inc(LSrcBytes, LRead);
-      until False;
-      LSlices[LSliceIdx].Length := LSrcBytes;
+          Inc(LTotalSelected, LRead);
+          LRemain := LOptions.MaxScratchBytes - LTapeBytes;
+          if LRemain <= 0 then
+          begin
+            Inc(AStats.OmittedBytes, LRead);
+            LOmittedHere := True;
+            Continue;
+          end;
+          if LRead > LRemain then
+          begin
+            Inc(AStats.OmittedBytes, LRead - LRemain);
+            LOmittedHere := True;
+            LRead := Integer(LRemain);
+          end;
+          if (not LUseDisk) and (LTapeBytes + LRead > CCloudMemoryTape) then
+          begin
+            LMem := TMemoryStream(LTape);
+            LTape := CreateCloudScratchFile;
+            if LMem.Size > 0 then
+            begin
+              LMem.Position := 0;
+              LTape.CopyFrom(LMem, LMem.Size);
+            end;
+            LMem.Free;
+            LUseDisk := True;
+          end;
+          LTape.WriteBuffer(LBuffer[0], LRead);
+          Inc(LTapeBytes, LRead);
+          Inc(LTotalBytes, LRead);
+          Inc(LSrcBytes, LRead);
+        until False;
+        LSlices[LSliceIdx].Length := LSrcBytes;
+      end;
     end;
-    if LUseDisk then
+    AStats.SelectedBytes := LTotalSelected;
+    AStats.ProcessedBytes := LTotalBytes;
+    if LOmittedHere then
+    begin
+      Inc(AStats.TruncatedStages);
+    end;
+    if LUseDisk and (LTape <> nil) then
     begin
       AStats.ScratchBytes := LTape.Size;
     end;
-    { Partition tape into deterministic source-aligned blocks <= 1 MiB. }
+    { Partition all selected sources into deterministic source-aligned <= 1 MiB
+      blocks covering 100% of every seekable source. }
     LBlocks := nil;
     LBlockIdx := 0;
     for LSliceIdx := 0 to High(LSlices) do
@@ -2631,8 +2934,8 @@ var
     for LB := AFirst to ALast do
     begin
       LNeed := LBlocks[LB].LeftGuard + LBlocks[LB].Count + LBlocks[LB].RightGuard;
-      LTape.Position := LBlocks[LB].TapeOffset - LBlocks[LB].LeftGuard;
-      LTape.ReadBuffer(ABuffer[LAt], LNeed);
+      ReadSourceWindow(LBlocks[LB].SourceSlot,
+        LBlocks[LB].SourceOffset - LBlocks[LB].LeftGuard, LNeed, ABuffer, LAt);
       Inc(LAt, LNeed);
     end;
   end;
@@ -2646,69 +2949,156 @@ var
     LIdx: Integer;
     LItem: TRawCandidate;
     LSlot: Integer;
+    LRunScratch: TStream;
+    LSpoolCount: Int64;
+    LSpoolIdx: Int64;
+    LRecLen: Word;
+    LLeftD: Byte;
+    LRightD: Byte;
+    LLeftB: SmallInt;
+    LRightB: SmallInt;
+    LRecBytes: RawByteString;
+    LRecSup: Int64;
+    LRecSrc: Integer;
+    LRecOff: Int64;
+
+    procedure FoldCandidate(const ABytes: RawByteString; const ASrc: Integer;
+      const AOff: Int64; const ALeftB, ARightB, ALeftD, ARightD: Integer;
+      const ASup: Int64);
+    begin
+      LSlot := LCandMap.AddOrUpdate(ABytes, ASrc, AOff, ALeftB, ARightB, ASup);
+      if LSlot >= 0 then
+      begin
+        if ARightD >= 2 then
+        begin
+          LCandMap.Items[LSlot].RightDistinct := 2;
+        end;
+        if ALeftD >= 2 then
+        begin
+          LCandMap.Items[LSlot].LeftDistinct := 2;
+        end;
+      end;
+    end;
+
   begin
-    LCandMap.Init(512);
+    LCandMap.Init(512, CGlobalCandidatePool);
     if Length(LBlocks) = 0 then
     begin
       Exit;
     end;
     LStride := Integer(Max(Int64(1),
       Min(Int64(128), (LTotalBytes + 65535) div 65536)));
-    LBlock := 0;
-    while LBlock < Length(LBlocks) do
+    LRunScratch := nil;
+    LSpoolCount := 0;
+    if LTotalBytes > CCloudMemoryTape then
     begin
-      LBatch := Min(LOptions.Workers, Length(LBlocks) - LBlock);
-      SetLength(LWorkers, LBatch);
-      try
-        for LW := 0 to LBatch - 1 do
-        begin
-          LWorkers[LW] := TDiscoverWorker.Create(True);
-          LWorkers[LW].FMaxSeq := LOptions.MaxSequenceBytes;
-          LWorkers[LW].FMaxGap := LOptions.MaxGapBytes;
-          LWorkers[LW].FStride := LStride;
-          ReadBlocksToWorker(LBlock + LW, LBlock + LW,
-            LWorkers[LW].FBuffer, LWorkers[LW].FParts);
-          LWorkers[LW].Start;
-        end;
-        for LW := 0 to LBatch - 1 do
-        begin
-          LWorkers[LW].WaitFor;
-          if Assigned(LWorkers[LW].FatalException) then
+      LRunScratch := CreateCloudScratchFile;
+    end;
+    try
+      LBlock := 0;
+      while LBlock < Length(LBlocks) do
+      begin
+        LBatch := Min(LOptions.Workers, Length(LBlocks) - LBlock);
+        SetLength(LWorkers, LBatch);
+        try
+          for LW := 0 to LBatch - 1 do
           begin
-            if LWorkers[LW].FatalException is Exception then
-            begin
-              raise EInOutError.Create('Cloud discovery worker failed: ' +
-                Exception(LWorkers[LW].FatalException).Message);
-            end;
-            raise EInOutError.Create('Cloud discovery worker failed');
+            LWorkers[LW] := TDiscoverWorker.Create(True);
+            LWorkers[LW].FMaxSeq := LOptions.MaxSequenceBytes;
+            LWorkers[LW].FMaxGap := LOptions.MaxGapBytes;
+            LWorkers[LW].FStride := LStride;
+            ReadBlocksToWorker(LBlock + LW, LBlock + LW,
+              LWorkers[LW].FBuffer, LWorkers[LW].FParts);
+            LWorkers[LW].Start;
           end;
-          { Merge in deterministic block order for exact worker parity. }
-          for LIdx := 0 to LWorkers[LW].FMap.Count - 1 do
+          for LW := 0 to LBatch - 1 do
           begin
-            LItem := LWorkers[LW].FMap.Items[LIdx];
-            LSlot := LCandMap.AddOrUpdate(LItem.Bytes, LItem.FirstSource,
-              LItem.FirstOffset, LItem.LastLeftByte, LItem.LastRightByte,
-              LItem.Support);
-            if LSlot >= 0 then
+            LWorkers[LW].WaitFor;
+            if Assigned(LWorkers[LW].FatalException) then
             begin
-              if LItem.RightDistinct >= 2 then
+              if LWorkers[LW].FatalException is Exception then
               begin
-                LCandMap.Items[LSlot].RightDistinct := 2;
+                raise EInOutError.Create('Cloud discovery worker failed: ' +
+                  Exception(LWorkers[LW].FatalException).Message);
               end;
-              if LItem.LeftDistinct >= 2 then
+              raise EInOutError.Create('Cloud discovery worker failed');
+            end;
+            Inc(AStats.SampledBytes, LWorkers[LW].FSampledBytes);
+            { Deterministic block-order spool or fold for exact worker parity. }
+            for LIdx := 0 to LWorkers[LW].FMap.Count - 1 do
+            begin
+              LItem := LWorkers[LW].FMap.Items[LIdx];
+              if (LRunScratch <> nil) and
+                (LRunScratch.Size + Int64(Length(LItem.Bytes)) + 32 <=
+                LOptions.MaxScratchBytes) then
               begin
-                LCandMap.Items[LSlot].LeftDistinct := 2;
+                LRecLen := Word(Length(LItem.Bytes));
+                LLeftD := Byte(Min(2, LItem.LeftDistinct));
+                LRightD := Byte(Min(2, LItem.RightDistinct));
+                LLeftB := SmallInt(LItem.LastLeftByte);
+                LRightB := SmallInt(LItem.LastRightByte);
+                LRunScratch.WriteBuffer(LRecLen, SizeOf(LRecLen));
+                if LRecLen > 0 then
+                begin
+                  LRunScratch.WriteBuffer(LItem.Bytes[1], LRecLen);
+                end;
+                LRunScratch.WriteBuffer(LItem.Support, SizeOf(LItem.Support));
+                LRunScratch.WriteBuffer(LItem.FirstSource,
+                  SizeOf(LItem.FirstSource));
+                LRunScratch.WriteBuffer(LItem.FirstOffset,
+                  SizeOf(LItem.FirstOffset));
+                LRunScratch.WriteBuffer(LLeftD, SizeOf(LLeftD));
+                LRunScratch.WriteBuffer(LRightD, SizeOf(LRightD));
+                LRunScratch.WriteBuffer(LLeftB, SizeOf(LLeftB));
+                LRunScratch.WriteBuffer(LRightB, SizeOf(LRightB));
+                Inc(LSpoolCount);
+              end
+              else
+              begin
+                FoldCandidate(LItem.Bytes, LItem.FirstSource, LItem.FirstOffset,
+                  LItem.LastLeftByte, LItem.LastRightByte, LItem.LeftDistinct,
+                  LItem.RightDistinct, LItem.Support);
               end;
             end;
+          end;
+        finally
+          for LW := 0 to LBatch - 1 do
+          begin
+            LWorkers[LW].Free;
           end;
         end;
-      finally
-        for LW := 0 to LBatch - 1 do
+        Inc(LBlock, LBatch);
+      end;
+      if LRunScratch <> nil then
+      begin
+        if LRunScratch.Size > AStats.ScratchBytes then
         begin
-          LWorkers[LW].Free;
+          AStats.ScratchBytes := LRunScratch.Size;
+        end;
+        LRunScratch.Position := 0;
+        LSpoolIdx := 0;
+        while LSpoolIdx < LSpoolCount do
+        begin
+          LRunScratch.ReadBuffer(LRecLen, SizeOf(LRecLen));
+          SetLength(LRecBytes, LRecLen);
+          if LRecLen > 0 then
+          begin
+            LRunScratch.ReadBuffer(LRecBytes[1], LRecLen);
+          end;
+          LRunScratch.ReadBuffer(LRecSup, SizeOf(LRecSup));
+          LRunScratch.ReadBuffer(LRecSrc, SizeOf(LRecSrc));
+          LRunScratch.ReadBuffer(LRecOff, SizeOf(LRecOff));
+          LRunScratch.ReadBuffer(LLeftD, SizeOf(LLeftD));
+          LRunScratch.ReadBuffer(LRightD, SizeOf(LRightD));
+          LRunScratch.ReadBuffer(LLeftB, SizeOf(LLeftB));
+          LRunScratch.ReadBuffer(LRightB, SizeOf(LRightB));
+          FoldCandidate(LRecBytes, LRecSrc, LRecOff, LLeftB, LRightB,
+            LLeftD, LRightD, LRecSup);
+          Inc(LSpoolIdx);
         end;
       end;
-      Inc(LBlock, LBatch);
+    finally
+      LRunScratch.Free;
     end;
   end;
 
@@ -2802,7 +3192,7 @@ var
                   Break;
                 end;
               end;
-              if not LFound then
+              if (not LFound) and (Length(LSourceClouds[LSlot]) < CMaxSourceClouds) then
               begin
                 SetLength(LSourceClouds[LSlot], Length(LSourceClouds[LSlot]) + 1);
                 LSourceClouds[LSlot][High(LSourceClouds[LSlot])] :=
@@ -2843,9 +3233,13 @@ var
     LSliceIdx: Integer;
     LPrior: Integer;
     LFrameDist: Integer;
-    LSrcBuf: TBytes;
+    LChunkBuf: TBytes;
+    LOffset: Int64;
+    LChunk: Integer;
+    LRight: Integer;
     LPos: Integer;
-    LLen: Integer;
+    LScan: Integer;
+    LNode: Integer;
     LId: Integer;
     LNextB: Byte;
     LCondIdx: Integer;
@@ -2853,64 +3247,80 @@ var
     LPriorHasTrigger: Boolean;
     LK: Integer;
   begin
-    if (LOptions.MaxHistoryFrames <= 0) or (Length(LSlices) < 2) or
-      (LTotalBytes > CCloudMemoryTape) then
+    if (LOptions.MaxHistoryFrames <= 0) or (Length(LSlices) < 2) then
     begin
       Exit;
     end;
+    LChunkBuf := nil;
     for LSliceIdx := 1 to High(LSlices) do
     begin
       if LSlices[LSliceIdx].Length <= 0 then
       begin
         Continue;
       end;
-      SetLength(LSrcBuf, Integer(LSlices[LSliceIdx].Length));
-      LTape.Position := LSlices[LSliceIdx].TapeOffset;
-      LTape.ReadBuffer(LSrcBuf[0], Length(LSrcBuf));
-      for LPos := 0 to High(LSrcBuf) do
+      LOffset := 0;
+      while LOffset < LSlices[LSliceIdx].Length do
       begin
-        for LLen := LSeqMatcher.MinLen to
-          Min(LSeqMatcher.MaxLen, Length(LSrcBuf) - LPos) do
+        LChunk := Integer(Min(Int64(CCloudBlockSize),
+          LSlices[LSliceIdx].Length - LOffset));
+        LRight := Integer(Min(Int64(LSeqMatcher.MaxLen),
+          LSlices[LSliceIdx].Length - (LOffset + LChunk)));
+        if Length(LChunkBuf) < LChunk + LRight then
         begin
-          LId := LSeqMatcher.FindSlice(LSrcBuf, LPos, LLen);
-          if (LId < 0) or (not LIsAmbiguous[LId]) or
-            LHasSingleZeroConflict[LId] or
-            (LPos + LLen >= Length(LSrcBuf)) then
+          SetLength(LChunkBuf, LChunk + LRight);
+        end;
+        ReadSourceWindow(LSliceIdx, LOffset, LChunk + LRight, LChunkBuf, 0);
+        for LPos := 0 to LChunk - 1 do
+        begin
+          LNode := 0;
+          LScan := LPos;
+          while (LScan < LChunk + LRight) and
+            (LScan - LPos < LSeqMatcher.MaxLen) do
           begin
-            Continue;
-          end;
-          LNextB := LSrcBuf[LPos + LLen];
-          for LFrameDist := 1 to Min(LOptions.MaxHistoryFrames, LSliceIdx) do
-          begin
-            LPrior := LSliceIdx - LFrameDist;
-            { Stop at an earlier episode of the same trigger so prior answered
-              turns and independent training examples do not bleed across. }
-            LPriorHasTrigger := False;
-            for LK := 0 to High(LSourceClouds[LPrior]) do
-            begin
-              if LSourceClouds[LPrior][LK] = LId then
-              begin
-                LPriorHasTrigger := True;
-                Break;
-              end;
-            end;
-            if LPriorHasTrigger then
+            LNode := LSeqMatcher.Step(LNode, LChunkBuf[LScan]);
+            if LNode < 0 then
             begin
               Break;
             end;
-            for LCondIdx := 0 to High(LSourceClouds[LPrior]) do
+            LId := LSeqMatcher.TrieCloud[LNode];
+            if (LId >= 0) and LIsAmbiguous[LId] and
+              (not LHasSingleZeroConflict[LId]) and
+              (LScan + 1 < LChunk + LRight) then
             begin
-              LCond := LSourceClouds[LPrior][LCondIdx];
-              if LCond = LId then
+              LNextB := LChunkBuf[LScan + 1];
+              for LFrameDist := 1 to Min(LOptions.MaxHistoryFrames, LSliceIdx) do
               begin
-                Continue;
+                LPrior := LSliceIdx - LFrameDist;
+                LPriorHasTrigger := False;
+                for LK := 0 to High(LSourceClouds[LPrior]) do
+                begin
+                  if LSourceClouds[LPrior][LK] = LId then
+                  begin
+                    LPriorHasTrigger := True;
+                    Break;
+                  end;
+                end;
+                if LPriorHasTrigger then
+                begin
+                  Break;
+                end;
+                for LCondIdx := 0 to High(LSourceClouds[LPrior]) do
+                begin
+                  LCond := LSourceClouds[LPrior][LCondIdx];
+                  if LCond = LId then
+                  begin
+                    Continue;
+                  end;
+                  LLinksAgg.AddHit(LId, LCond, LNextB, -1, clsHistory,
+                    LFrameDist, 1);
+                  LTrialsAgg.AddTrial(LId, LCond, clsHistory, 1);
+                end;
               end;
-              LLinksAgg.AddHit(LId, LCond, LNextB, -1, clsHistory,
-                LFrameDist, 1);
-              LTrialsAgg.AddTrial(LId, LCond, clsHistory, 1);
             end;
+            Inc(LScan);
           end;
         end;
+        Inc(LOffset, LChunk);
       end;
     end;
   end;
@@ -2982,8 +3392,11 @@ var
           Continue;
         end;
         LBaseCount := LNextBytes[LCloudIdx][LLinksAgg.Items[LAggIdx].NextByte];
+        { Shrunk Bayesian lift gate: Support / (Trials + 1) > Base / Total
+          eliminates noisy 2-vs-1 fragments and lucky distractors while keeping
+          clean 2/2, counterexample 2/4, and multi-target split cues. }
         if LLinksAgg.Items[LAggIdx].Support * LNextTotals[LCloudIdx] <=
-          LBaseCount * LTrials then
+          LBaseCount * (LTrials + 1) then
         begin
           Continue;
         end;
@@ -3002,7 +3415,10 @@ var
         LLink.MinDistance := LLinksAgg.Items[LAggIdx].MinDistance;
         LLink.MaxDistance := LLinksAgg.Items[LAggIdx].MaxDistance;
         LLink.Weight := ComputeLinkWeight(LLink.Support, LLink.Trials,
-          LBaseCount, LNextTotals[LCloudIdx]);
+          LBaseCount, LNextTotals[LCloudIdx],
+          LSupport[LLinksAgg.Items[LAggIdx].CondCloud],
+          Length(LSeqStrings[LLinksAgg.Items[LAggIdx].CondCloud]),
+          LTotalBytes);
         LLink.Hard := (LConflict = 0) and (LLink.Support >= LOptions.MinSupport) and
           (LLink.TargetCloud = 0);
         if (LConflict = 0) and (LLink.Support >= LOptions.MinSupport) then
@@ -3039,39 +3455,56 @@ var
   end;
 
   procedure DiscoverMultiCueContextClouds;
+  const
+    CMaxXorSlots = 32;
+    CPairMatrix = CMaxXorSlots * CMaxXorSlots;
   var
     LSliceIdx: Integer;
-    LSrcBuf: TBytes;
+    LChunkBuf: TBytes;
+    LOffset: Int64;
+    LLeftG: Integer;
+    LChunk: Integer;
+    LRightG: Integer;
     LPos: Integer;
-    LLen: Integer;
+    LScan: Integer;
+    LNode: Integer;
     LId: Integer;
+    LSuper: Integer;
+    LIsResolvedSuffix: Boolean;
     LOccs: array of TXorOccurrence;
     LOccCount: Integer;
+    LPerTriggerOcc: array of Integer;
+    LTriggerActive: array of Boolean;
     LWinStart: Integer;
     LCuePos: Integer;
     LCueSpan: RawByteString;
     LCueIsland: Cardinal;
     LCuePos3D: TIslandPosition;
+    LByteOwned: array[0..255] of Boolean;
     LUnresolved: Integer;
-    LCandSpan: array of RawByteString;
-    LCandCount: array of Integer;
-    LCandTarget: array of Integer;
-    LCandConflict: array of Boolean;
-    LCandLen: Integer;
+    LCandOrder: array[0..255] of Byte;
+    LCandOrderLen: Integer;
+    LCandCount: array[0..255] of Integer;
+    LCandTarget: array[0..255] of SmallInt;
+    LCandConflict: array[0..255] of Boolean;
+    LSeenByte: array[0..255] of Boolean;
+    LSlotOfByte: array[0..255] of SmallInt;
+    LByteOfSlot: array[0..CMaxXorSlots - 1] of Byte;
+    LSlotCount: Integer;
+    LPairTarget: array[0..CPairMatrix - 1] of SmallInt;
+    LPairSupport: array[0..CPairMatrix - 1] of Integer;
+    LPairMinDist: array[0..CPairMatrix - 1] of Integer;
+    LPairMaxDist: array[0..CPairMatrix - 1] of Integer;
     LOccIdx: Integer;
     LA: Integer;
     LB: Integer;
-    LS1: RawByteString;
-    LS2: RawByteString;
-    LPairs: array of TPairCueStat;
-    LPairCount: Integer;
+    LB1: Byte;
+    LB2: Byte;
+    LS1: Integer;
+    LS2: Integer;
     LPIdx: Integer;
-    LFound: Boolean;
-    LHasConflict: Boolean;
+    LOtherSlot: Integer;
     LHasCompetitor: Boolean;
-    LS1Idx: Integer;
-    LS2Idx: Integer;
-    LCompIdx: Integer;
     LNewCloud: TMuseCloud;
     LNewLink: TCloudLink;
     LI1: Cardinal;
@@ -3081,35 +3514,10 @@ var
     LPos2: TIslandPosition;
     LPosT: TIslandPosition;
     LDist: Integer;
+    LSpan1: RawByteString;
+    LSpan2: RawByteString;
     LTgtByteSpan: RawByteString;
-    LSeenInOcc: array of RawByteString;
-
-    function FindOrAddCue(const ASpan: RawByteString): Integer;
-    var
-      LI: Integer;
-    begin
-      for LI := 0 to LCandLen - 1 do
-      begin
-        if LCandSpan[LI] = ASpan then
-        begin
-          Exit(LI);
-        end;
-      end;
-      if LCandLen >= 128 then
-      begin
-        Exit(-1);
-      end;
-      Result := LCandLen;
-      Inc(LCandLen);
-      SetLength(LCandSpan, LCandLen);
-      SetLength(LCandCount, LCandLen);
-      SetLength(LCandTarget, LCandLen);
-      SetLength(LCandConflict, LCandLen);
-      LCandSpan[Result] := ASpan;
-      LCandCount[Result] := 0;
-      LCandTarget[Result] := -1;
-      LCandConflict[Result] := False;
-    end;
+    LOccByteIdx: Integer;
 
     function FindExistingContextCloud(const AClouds: TMuseClouds;
       const AS1, AS2: RawByteString): Cardinal;
@@ -3130,126 +3538,206 @@ var
     end;
 
   begin
-    { Discover non-adjacent ordered 2-cue compositional context clouds when
-      an ambiguous sequence cloud has no single-cloud resolution (e.g. XOR). }
-    if (LTotalBytes > CCloudMemoryTape) or (Length(Result) = 0) then
+    { Discover non-adjacent ordered 2-cue compositional context clouds in
+      bounded streaming windows when an ambiguous sequence cloud has no
+      single-cloud resolution (e.g. XOR), without any 131 KiB corpus cliff. }
+    if Length(Result) = 0 then
     begin
       Exit;
     end;
+    SetLength(LTriggerActive, Length(LIsAmbiguous));
+    SetLength(LPerTriggerOcc, Length(LIsAmbiguous));
     LUnresolved := 0;
     for LId := 0 to High(LIsAmbiguous) do
     begin
+      LTriggerActive[LId] := False;
+      LPerTriggerOcc[LId] := 0;
       if LIsAmbiguous[LId] and (not LHasSingleZeroConflict[LId]) and
-        (LNextTotals[LId] >= 4) then
+        (LNextTotals[LId] >= 4) and (LUnresolved < 64) then
       begin
-        Inc(LUnresolved);
+        { Skip short suffixes of an already-resolved longer trigger (e.g. 'e '
+          inside ' the crane ') so single-byte pair discovery focuses on
+          genuinely unresolved triggers such as XOR. }
+        LIsResolvedSuffix := False;
+        if Length(LSeqStrings[LId]) > 0 then
+        begin
+          for LSuper := 0 to High(LIsAmbiguous) do
+          begin
+            if (LSuper <> LId) and LHasSingleZeroConflict[LSuper] and
+              (Length(LSeqStrings[LSuper]) > Length(LSeqStrings[LId])) and
+              CompareMem(@LSeqStrings[LSuper][Length(LSeqStrings[LSuper]) -
+              Length(LSeqStrings[LId]) + 1], @LSeqStrings[LId][1],
+              Length(LSeqStrings[LId])) then
+            begin
+              LIsResolvedSuffix := True;
+              Break;
+            end;
+          end;
+        end;
+        if not LIsResolvedSuffix then
+        begin
+          LTriggerActive[LId] := True;
+          Inc(LUnresolved);
+        end;
       end;
     end;
     if LUnresolved = 0 then
     begin
       Exit;
     end;
+    for LA := 0 to 255 do
+    begin
+      LCueSpan := RawByteString(AnsiChar(LA));
+      LByteOwned[LA] := LMap.Find(LCueSpan, LCueIsland, LCuePos3D) and
+        (LCueIsland > 0);
+    end;
     LOccs := nil;
     LOccCount := 0;
+    LChunkBuf := nil;
     for LSliceIdx := 0 to High(LSlices) do
     begin
-      if LSlices[LSliceIdx].Length <= 0 then
+      if (LSlices[LSliceIdx].Length <= 0) or
+        (LOccCount >= CMaxXorOccurrences) then
       begin
         Continue;
       end;
-      SetLength(LSrcBuf, Integer(LSlices[LSliceIdx].Length));
-      LTape.Position := LSlices[LSliceIdx].TapeOffset;
-      LTape.ReadBuffer(LSrcBuf[0], Length(LSrcBuf));
-      for LPos := 0 to High(LSrcBuf) do
+      LOffset := 0;
+      while (LOffset < LSlices[LSliceIdx].Length) and
+        (LOccCount < CMaxXorOccurrences) do
       begin
-        for LLen := LSeqMatcher.MinLen to
-          Min(LSeqMatcher.MaxLen, Length(LSrcBuf) - LPos) do
+        LLeftG := Integer(Min(LOffset, Int64(LOptions.MaxGapBytes)));
+        LChunk := Integer(Min(Int64(CCloudBlockSize),
+          LSlices[LSliceIdx].Length - LOffset));
+        LRightG := Integer(Min(Int64(LSeqMatcher.MaxLen),
+          LSlices[LSliceIdx].Length - (LOffset + LChunk)));
+        if Length(LChunkBuf) < LLeftG + LChunk + LRightG then
         begin
-          LId := LSeqMatcher.FindSlice(LSrcBuf, LPos, LLen);
-          if (LId < 0) or (not LIsAmbiguous[LId]) or
-            LHasSingleZeroConflict[LId] or (LPos + LLen >= Length(LSrcBuf)) then
-          begin
-            Continue;
-          end;
-          SetLength(LOccs, LOccCount + 1);
-          LOccs[LOccCount].SrcCloud := LId;
-          LOccs[LOccCount].NextByte := LSrcBuf[LPos + LLen];
-          LOccs[LOccCount].SrcStart := LPos;
-          LOccs[LOccCount].Cues := nil;
-          LOccs[LOccCount].CueEnds := nil;
-          LWinStart := Max(0, LPos - LOptions.MaxGapBytes);
-          for LCuePos := LWinStart to LPos - 1 do
-          begin
-            SetString(LCueSpan, PAnsiChar(@LSrcBuf[LCuePos]), 1);
-            if LMap.Find(LCueSpan, LCueIsland, LCuePos3D) then
-            begin
-              SetLength(LOccs[LOccCount].Cues,
-                Length(LOccs[LOccCount].Cues) + 1);
-              SetLength(LOccs[LOccCount].CueEnds,
-                Length(LOccs[LOccCount].CueEnds) + 1);
-              LOccs[LOccCount].Cues[High(LOccs[LOccCount].Cues)] := LCueSpan;
-              LOccs[LOccCount].CueEnds[High(LOccs[LOccCount].CueEnds)] := LCuePos;
-            end;
-          end;
-          Inc(LOccCount);
+          SetLength(LChunkBuf, LLeftG + LChunk + LRightG);
         end;
+        ReadSourceWindow(LSliceIdx, LOffset - LLeftG,
+          LLeftG + LChunk + LRightG, LChunkBuf, 0);
+        for LPos := LLeftG to LLeftG + LChunk - 1 do
+        begin
+          if LOccCount >= CMaxXorOccurrences then
+          begin
+            Break;
+          end;
+          LNode := 0;
+          LScan := LPos;
+          while (LScan < LLeftG + LChunk + LRightG) and
+            (LScan - LPos < LSeqMatcher.MaxLen) do
+          begin
+            LNode := LSeqMatcher.Step(LNode, LChunkBuf[LScan]);
+            if LNode < 0 then
+            begin
+              Break;
+            end;
+            LId := LSeqMatcher.TrieCloud[LNode];
+            if (LId >= 0) and LTriggerActive[LId] and
+              (LPerTriggerOcc[LId] < 128) and
+              (LScan + 1 < LLeftG + LChunk + LRightG) and
+              (LOccCount < CMaxXorOccurrences) then
+            begin
+              SetLength(LOccs, LOccCount + 1);
+              LOccs[LOccCount].SrcCloud := LId;
+              LOccs[LOccCount].NextByte := LChunkBuf[LScan + 1];
+              LOccs[LOccCount].SrcStart := LPos;
+              LOccs[LOccCount].Cues := nil;
+              LOccs[LOccCount].CueEnds := nil;
+              LWinStart := Max(0, LPos - LOptions.MaxGapBytes);
+              for LCuePos := LWinStart to LPos - 1 do
+              begin
+                if LByteOwned[LChunkBuf[LCuePos]] then
+                begin
+                  LOccByteIdx := Length(LOccs[LOccCount].Cues);
+                  SetLength(LOccs[LOccCount].Cues, LOccByteIdx + 1);
+                  SetLength(LOccs[LOccCount].CueEnds, LOccByteIdx + 1);
+                  LOccs[LOccCount].Cues[LOccByteIdx] := LChunkBuf[LCuePos];
+                  LOccs[LOccCount].CueEnds[LOccByteIdx] := LCuePos;
+                end;
+              end;
+              Inc(LOccCount);
+              Inc(LPerTriggerOcc[LId]);
+            end;
+            Inc(LScan);
+          end;
+        end;
+        Inc(LOffset, LChunk);
       end;
     end;
     for LId := 0 to High(LIsAmbiguous) do
     begin
-      if (not LIsAmbiguous[LId]) or LHasSingleZeroConflict[LId] or
-        (LNextTotals[LId] < 4) then
+      if not LTriggerActive[LId] then
       begin
         Continue;
       end;
-      LCandSpan := nil;
-      LCandCount := nil;
-      LCandTarget := nil;
-      LCandConflict := nil;
-      LCandLen := 0;
+      FillChar(LCandCount, SizeOf(LCandCount), 0);
+      FillChar(LCandConflict, SizeOf(LCandConflict), 0);
+      for LA := 0 to 255 do
+      begin
+        LCandTarget[LA] := -1;
+        LSlotOfByte[LA] := -1;
+      end;
+      LCandOrderLen := 0;
       for LOccIdx := 0 to LOccCount - 1 do
       begin
         if LOccs[LOccIdx].SrcCloud <> LId then
         begin
           Continue;
         end;
-        LSeenInOcc := nil;
+        FillChar(LSeenByte, SizeOf(LSeenByte), 0);
         for LA := 0 to High(LOccs[LOccIdx].Cues) do
         begin
-          LS1 := LOccs[LOccIdx].Cues[LA];
-          LFound := False;
-          for LB := 0 to High(LSeenInOcc) do
-          begin
-            if LSeenInOcc[LB] = LS1 then
-            begin
-              LFound := True;
-              Break;
-            end;
-          end;
-          if LFound then
+          LB1 := LOccs[LOccIdx].Cues[LA];
+          if LSeenByte[LB1] then
           begin
             Continue;
           end;
-          SetLength(LSeenInOcc, Length(LSeenInOcc) + 1);
-          LSeenInOcc[High(LSeenInOcc)] := LS1;
-          LS1Idx := FindOrAddCue(LS1);
-          if LS1Idx >= 0 then
+          LSeenByte[LB1] := True;
+          if LCandCount[LB1] = 0 then
           begin
-            Inc(LCandCount[LS1Idx]);
-            if LCandTarget[LS1Idx] < 0 then
-            begin
-              LCandTarget[LS1Idx] := LOccs[LOccIdx].NextByte;
-            end
-            else if LCandTarget[LS1Idx] <> LOccs[LOccIdx].NextByte then
-            begin
-              LCandConflict[LS1Idx] := True;
-            end;
+            LCandOrder[LCandOrderLen] := LB1;
+            Inc(LCandOrderLen);
+          end;
+          Inc(LCandCount[LB1]);
+          if LCandTarget[LB1] < 0 then
+          begin
+            LCandTarget[LB1] := SmallInt(LOccs[LOccIdx].NextByte);
+          end
+          else if LCandTarget[LB1] <> SmallInt(LOccs[LOccIdx].NextByte) then
+          begin
+            LCandConflict[LB1] := True;
           end;
         end;
       end;
-      { Keep only recurring non-ubiquitous cues with single-cue conflict. }
-      LPairs := nil;
-      LPairCount := 0;
+      { Map recurring non-ubiquitous conflict bytes in relabeling-invariant
+        first-seen order to O(1) dense slots 0..CMaxXorSlots-1. }
+      LSlotCount := 0;
+      for LA := 0 to LCandOrderLen - 1 do
+      begin
+        LB1 := LCandOrder[LA];
+        if (LCandCount[LB1] >= LOptions.MinSupport) and
+          (LCandCount[LB1] < LNextTotals[LId]) and LCandConflict[LB1] then
+        begin
+          if LSlotCount < CMaxXorSlots then
+          begin
+            LSlotOfByte[LB1] := SmallInt(LSlotCount);
+            LByteOfSlot[LSlotCount] := LB1;
+            Inc(LSlotCount);
+          end;
+        end;
+      end;
+      if LSlotCount < 2 then
+      begin
+        Continue;
+      end;
+      for LPIdx := 0 to CPairMatrix - 1 do
+      begin
+        LPairTarget[LPIdx] := -1;
+        LPairSupport[LPIdx] := 0;
+        LPairMinDist[LPIdx] := MaxInt;
+        LPairMaxDist[LPIdx] := 0;
+      end;
       for LOccIdx := 0 to LOccCount - 1 do
       begin
         if LOccs[LOccIdx].SrcCloud <> LId then
@@ -3258,11 +3746,9 @@ var
         end;
         for LA := 0 to High(LOccs[LOccIdx].Cues) do
         begin
-          LS1 := LOccs[LOccIdx].Cues[LA];
-          LS1Idx := FindOrAddCue(LS1);
-          if (LS1Idx < 0) or (LCandCount[LS1Idx] < LOptions.MinSupport) or
-            (LCandCount[LS1Idx] >= LNextTotals[LId]) or
-            (not LCandConflict[LS1Idx]) then
+          LB1 := LOccs[LOccIdx].Cues[LA];
+          LS1 := LSlotOfByte[LB1];
+          if LS1 < 0 then
           begin
             Continue;
           end;
@@ -3272,15 +3758,18 @@ var
             begin
               Continue;
             end;
-            LS2 := LOccs[LOccIdx].Cues[LB];
-            if LS1 = LS2 then
+            LB2 := LOccs[LOccIdx].Cues[LB];
+            if LB1 = LB2 then
             begin
               Continue;
             end;
-            LS2Idx := FindOrAddCue(LS2);
-            if (LS2Idx < 0) or (LCandCount[LS2Idx] < LOptions.MinSupport) or
-              (LCandCount[LS2Idx] >= LNextTotals[LId]) or
-              (not LCandConflict[LS2Idx]) then
+            LS2 := LSlotOfByte[LB2];
+            if LS2 < 0 then
+            begin
+              Continue;
+            end;
+            LPIdx := LS1 * CMaxXorSlots + LS2;
+            if LPairTarget[LPIdx] = -2 then
             begin
               Continue;
             end;
@@ -3289,133 +3778,143 @@ var
             begin
               LDist := 0;
             end;
-            LFound := False;
-            for LPIdx := 0 to LPairCount - 1 do
+            if LPairTarget[LPIdx] = -1 then
             begin
-              if (LPairs[LPIdx].FirstSpan = LS1) and
-                (LPairs[LPIdx].SecondSpan = LS2) and
-                (LPairs[LPIdx].NextByte = LOccs[LOccIdx].NextByte) then
+              LPairTarget[LPIdx] := SmallInt(LOccs[LOccIdx].NextByte);
+              LPairSupport[LPIdx] := 1;
+              LPairMinDist[LPIdx] := LDist;
+              LPairMaxDist[LPIdx] := LDist;
+            end
+            else if LPairTarget[LPIdx] = SmallInt(LOccs[LOccIdx].NextByte) then
+            begin
+              Inc(LPairSupport[LPIdx]);
+              if LDist < LPairMinDist[LPIdx] then
               begin
-                Inc(LPairs[LPIdx].Support);
-                if LDist < LPairs[LPIdx].MinDistance then
-                begin
-                  LPairs[LPIdx].MinDistance := LDist;
-                end;
-                if LDist > LPairs[LPIdx].MaxDistance then
-                begin
-                  LPairs[LPIdx].MaxDistance := LDist;
-                end;
-                LFound := True;
-                Break;
+                LPairMinDist[LPIdx] := LDist;
               end;
-            end;
-            if (not LFound) and (LPairCount < CMaxPairCues * CMaxPairCues) then
+              if LDist > LPairMaxDist[LPIdx] then
+              begin
+                LPairMaxDist[LPIdx] := LDist;
+              end;
+            end
+            else
             begin
-              SetLength(LPairs, LPairCount + 1);
-              LPairs[LPairCount].FirstSpan := LS1;
-              LPairs[LPairCount].SecondSpan := LS2;
-              LPairs[LPairCount].NextByte := LOccs[LOccIdx].NextByte;
-              LPairs[LPairCount].Support := 1;
-              LPairs[LPairCount].MinDistance := LDist;
-              LPairs[LPairCount].MaxDistance := LDist;
-              Inc(LPairCount);
+              LPairTarget[LPIdx] := -2;
             end;
           end;
         end;
       end;
       { Admit conflict-free joint pairs that have a competing interaction pair. }
-      for LPIdx := 0 to LPairCount - 1 do
+      for LS1 := 0 to LSlotCount - 1 do
       begin
-        if Length(Result) >= LOptions.MaxClouds then
+        if (Length(Result) >= LOptions.MaxClouds) or
+          (Length(Result[LId].Links) >= LOptions.MaxLinksPerCloud) then
         begin
           Break;
         end;
-        if Length(Result[LId].Links) >= LOptions.MaxLinksPerCloud then
+        for LS2 := 0 to LSlotCount - 1 do
         begin
-          Break;
-        end;
-        LHasConflict := False;
-        LHasCompetitor := False;
-        for LCompIdx := 0 to LPairCount - 1 do
-        begin
-          if (LPairs[LCompIdx].FirstSpan = LPairs[LPIdx].FirstSpan) and
-            (LPairs[LCompIdx].SecondSpan = LPairs[LPIdx].SecondSpan) and
-            (LPairs[LCompIdx].NextByte <> LPairs[LPIdx].NextByte) then
+          if (Length(Result) >= LOptions.MaxClouds) or
+            (Length(Result[LId].Links) >= LOptions.MaxLinksPerCloud) then
           begin
-            LHasConflict := True;
             Break;
           end;
-          if ((LPairs[LCompIdx].FirstSpan = LPairs[LPIdx].FirstSpan) or
-            (LPairs[LCompIdx].SecondSpan = LPairs[LPIdx].SecondSpan)) and
-            (LPairs[LCompIdx].NextByte <> LPairs[LPIdx].NextByte) then
+          if LS1 = LS2 then
           begin
-            LHasCompetitor := True;
+            Continue;
           end;
+          LPIdx := LS1 * CMaxXorSlots + LS2;
+          if (LPairTarget[LPIdx] < 0) or (LPairSupport[LPIdx] < 1) then
+          begin
+            Continue;
+          end;
+          if LNextBytes[LId][Byte(LPairTarget[LPIdx])] < LOptions.MinSupport then
+          begin
+            Continue;
+          end;
+          LHasCompetitor := False;
+          for LOtherSlot := 0 to LSlotCount - 1 do
+          begin
+            if (LOtherSlot <> LS2) and
+              (LPairTarget[LS1 * CMaxXorSlots + LOtherSlot] >= 0) and
+              (LPairTarget[LS1 * CMaxXorSlots + LOtherSlot] <>
+              LPairTarget[LPIdx]) then
+            begin
+              LHasCompetitor := True;
+              Break;
+            end;
+            if (LOtherSlot <> LS1) and
+              (LPairTarget[LOtherSlot * CMaxXorSlots + LS2] >= 0) and
+              (LPairTarget[LOtherSlot * CMaxXorSlots + LS2] <>
+              LPairTarget[LPIdx]) then
+            begin
+              LHasCompetitor := True;
+              Break;
+            end;
+          end;
+          if not LHasCompetitor then
+          begin
+            Continue;
+          end;
+          LSpan1 := RawByteString(AnsiChar(LByteOfSlot[LS1]));
+          LSpan2 := RawByteString(AnsiChar(LByteOfSlot[LS2]));
+          LTgtByteSpan := RawByteString(AnsiChar(Byte(LPairTarget[LPIdx])));
+          if not LMap.Find(LSpan1, LI1, LPos1) then
+          begin
+            Continue;
+          end;
+          if not LMap.Find(LSpan2, LI2, LPos2) then
+          begin
+            Continue;
+          end;
+          if (not LMap.Find(LTgtByteSpan, LTgtI, LPosT)) or (LTgtI = 0) then
+          begin
+            Continue;
+          end;
+          LNewLink := Default(TCloudLink);
+          LNewLink.ConditionCloud := FindExistingContextCloud(Result,
+            LSpan1, LSpan2);
+          if LNewLink.ConditionCloud = 0 then
+          begin
+            LNewCloud := Default(TMuseCloud);
+            LNewCloud.Id := Cardinal(Length(Result) + 1);
+            LNewCloud.Level := 1;
+            LNewCloud.Kind := ckContext;
+            LNewCloud.Sequence := '';
+            LNewCloud.Support := LPairSupport[LPIdx];
+            LNewCloud.DescriptionGain := LPairSupport[LPIdx];
+            SetLength(LNewCloud.Members, 2);
+            LNewCloud.Members[0].Span := LSpan1;
+            LNewCloud.Members[0].IslandId := LI1;
+            LNewCloud.Members[0].Ordinal := 0;
+            LNewCloud.Members[0].Support := LPairSupport[LPIdx];
+            LNewCloud.Members[0].Trials := LPairSupport[LPIdx];
+            LNewCloud.Members[0].Weight := CWeightScale;
+            LNewCloud.Members[1].Span := LSpan2;
+            LNewCloud.Members[1].IslandId := LI2;
+            LNewCloud.Members[1].Ordinal := 1;
+            LNewCloud.Members[1].Support := LPairSupport[LPIdx];
+            LNewCloud.Members[1].Trials := LPairSupport[LPIdx];
+            LNewCloud.Members[1].Weight := CWeightScale;
+            SetLength(Result, Length(Result) + 1);
+            Result[High(Result)] := LNewCloud;
+            LNewLink.ConditionCloud := LNewCloud.Id;
+          end;
+          LNewLink.TargetCloud := 0;
+          LNewLink.TargetIsland := LTgtI;
+          LNewLink.TargetSpan := LTgtByteSpan;
+          LNewLink.Scope := clsPrompt;
+          LNewLink.Support := LPairSupport[LPIdx];
+          LNewLink.Conflict := 0;
+          LNewLink.Trials := LPairSupport[LPIdx];
+          LNewLink.MinDistance := LPairMinDist[LPIdx];
+          LNewLink.MaxDistance := LPairMaxDist[LPIdx];
+          LNewLink.Weight := 780000 +
+            Integer(Min(Int64(120000), Int64(LPairSupport[LPIdx]) * 20000));
+          LNewLink.Hard := True;
+          SetLength(Result[LId].Links, Length(Result[LId].Links) + 1);
+          Result[LId].Links[High(Result[LId].Links)] := LNewLink;
         end;
-        if LHasConflict or (not LHasCompetitor) then
-        begin
-          Continue;
-        end;
-        if (LPairs[LPIdx].Support < 1) or
-          (LNextBytes[LId][LPairs[LPIdx].NextByte] < LOptions.MinSupport) then
-        begin
-          Continue;
-        end;
-        LTgtByteSpan := RawByteString(AnsiChar(LPairs[LPIdx].NextByte));
-        if not LMap.Find(LPairs[LPIdx].FirstSpan, LI1, LPos1) then
-        begin
-          Continue;
-        end;
-        if not LMap.Find(LPairs[LPIdx].SecondSpan, LI2, LPos2) then
-        begin
-          Continue;
-        end;
-        if (not LMap.Find(LTgtByteSpan, LTgtI, LPosT)) or (LTgtI = 0) then
-        begin
-          Continue;
-        end;
-        LNewLink := Default(TCloudLink);
-        LNewLink.ConditionCloud := FindExistingContextCloud(Result,
-          LPairs[LPIdx].FirstSpan, LPairs[LPIdx].SecondSpan);
-        if LNewLink.ConditionCloud = 0 then
-        begin
-          LNewCloud := Default(TMuseCloud);
-          LNewCloud.Id := Cardinal(Length(Result) + 1);
-          LNewCloud.Level := 1;
-          LNewCloud.Kind := ckContext;
-          LNewCloud.Sequence := '';
-          LNewCloud.Support := LPairs[LPIdx].Support;
-          LNewCloud.DescriptionGain := LPairs[LPIdx].Support;
-          SetLength(LNewCloud.Members, 2);
-          LNewCloud.Members[0].Span := LPairs[LPIdx].FirstSpan;
-          LNewCloud.Members[0].IslandId := LI1;
-          LNewCloud.Members[0].Ordinal := 0;
-          LNewCloud.Members[0].Support := LPairs[LPIdx].Support;
-          LNewCloud.Members[0].Trials := LPairs[LPIdx].Support;
-          LNewCloud.Members[0].Weight := CWeightScale;
-          LNewCloud.Members[1].Span := LPairs[LPIdx].SecondSpan;
-          LNewCloud.Members[1].IslandId := LI2;
-          LNewCloud.Members[1].Ordinal := 1;
-          LNewCloud.Members[1].Support := LPairs[LPIdx].Support;
-          LNewCloud.Members[1].Trials := LPairs[LPIdx].Support;
-          LNewCloud.Members[1].Weight := CWeightScale;
-          SetLength(Result, Length(Result) + 1);
-          Result[High(Result)] := LNewCloud;
-          LNewLink.ConditionCloud := LNewCloud.Id;
-        end;
-        LNewLink.TargetCloud := 0;
-        LNewLink.TargetIsland := LTgtI;
-        LNewLink.TargetSpan := LTgtByteSpan;
-        LNewLink.Scope := clsPrompt;
-        LNewLink.Support := LPairs[LPIdx].Support;
-        LNewLink.Conflict := 0;
-        LNewLink.Trials := LPairs[LPIdx].Support;
-        LNewLink.MinDistance := LPairs[LPIdx].MinDistance;
-        LNewLink.MaxDistance := LPairs[LPIdx].MaxDistance;
-        LNewLink.Weight := 900000;
-        LNewLink.Hard := True;
-        SetLength(Result[LId].Links, Length(Result[LId].Links) + 1);
-        Result[LId].Links[High(Result[LId].Links)] := LNewLink;
       end;
     end;
   end;
@@ -3705,6 +4204,15 @@ begin
       Inc(AStats.CloudLinkCount, Length(Result[I].Links));
     end;
   finally
+    for I := 0 to High(LSlices) do
+    begin
+      if (not LSlices[I].UseTape) and
+        (ASources[LSlices[I].SourceIndex].Stream <> nil) then
+      begin
+        ASources[LSlices[I].SourceIndex].Stream.Position :=
+          LSlices[I].StreamStart + LSlices[I].Length;
+      end;
+    end;
     LTape.Free;
   end;
 end;
@@ -3815,14 +4323,22 @@ function MatchClouds(const AReader: TMuseReader; const APrompt: RawByteString;
   const AHistory, APartial: TMuseSpans; const ALimits: TCloudLookupLimits;
   const AMask: TCloudMask;
   var ACache: TCloudExplorationCache): TCloudActivation;
+type
+  TCloudCand = record
+    CloudId: Cardinal;
+    Score: Int64;
+    Width: Integer;
+    Cause: TCloudCause;
+  end;
+  TCloudCands = array of TCloudCand;
 var
   LCombined: RawByteString;
   LPromptLen: Integer;
   LMaxSpan: Integer;
   LProbed: array of RawByteString;
-  LCandidateIds: TCloudIds;
+  LCandidateList: TCloudCands;
+  LAllCandIds: TCloudIds;
   I: Integer;
-  J: Integer;
   LWidth: Integer;
   LPos: Integer;
   LFrame: Integer;
@@ -3844,16 +4360,27 @@ var
   LComplete: Boolean;
   LCause: TCloudCause;
   LBestPartial: Integer;
-  LWidths: array of Integer;
-  LWidthIdx: Integer;
   LInteriorLimit: Integer;
-  LSuffixIds: TCloudIds;
-  LInteriorIds: TCloudIds;
-  LHistoryIds: TCloudIds;
+  LAnchorLimit: Integer;
+  LSuffixCands: TCloudCands;
+  LInteriorCands: TCloudCands;
+  LHistoryCands: TCloudCands;
   LBucketStage: Integer;
   LSuffixQuota: Integer;
   LInteriorQuota: Integer;
   LHistoryQuota: Integer;
+  LMinInteriorPos: Integer;
+  LHitCount: Integer;
+  LExpW: Integer;
+  LMaxExpW: Integer;
+  LHitPositions: array of Integer;
+  LHitIdx: Integer;
+  LCompCount: Integer;
+  LCompTotalSup: Int64;
+  LCompOwnSup: Int64;
+  LCompOtherSup: Int64;
+  LHypIdx: Integer;
+  LOtherHyp: Integer;
   LActivation: TCloudActivation;
 
   function AlreadyProbed(const ASpan: RawByteString): Boolean;
@@ -3926,7 +4453,27 @@ var
     ACache.CloudEntries[K].Status := Result;
   end;
 
-  procedure AppendUniqueId(var AList: TCloudIds; const AId: Cardinal);
+  procedure RecordUniqueCandidateId(const AId: Cardinal);
+  var
+    K: Integer;
+  begin
+    if AId = 0 then
+    begin
+      Exit;
+    end;
+    for K := 0 to High(LAllCandIds) do
+    begin
+      if LAllCandIds[K] = AId then
+      begin
+        Exit;
+      end;
+    end;
+    SetLength(LAllCandIds, Length(LAllCandIds) + 1);
+    LAllCandIds[High(LAllCandIds)] := AId;
+  end;
+
+  procedure UpsertCand(var AList: TCloudCands; const AId: Cardinal;
+    const AScore: Int64; const AWidth: Integer; const ACause: TCloudCause);
   var
     K: Integer;
   begin
@@ -3936,32 +4483,94 @@ var
     end;
     for K := 0 to High(AList) do
     begin
-      if AList[K] = AId then
+      if AList[K].CloudId = AId then
+      begin
+        if (AScore > AList[K].Score) or
+          ((AScore = AList[K].Score) and (AWidth > AList[K].Width)) then
+        begin
+          AList[K].Score := AScore;
+          AList[K].Width := AWidth;
+          AList[K].Cause := ACause;
+        end;
+        Exit;
+      end;
+    end;
+    K := Length(AList);
+    SetLength(AList, K + 1);
+    AList[K].CloudId := AId;
+    AList[K].Score := AScore;
+    AList[K].Width := AWidth;
+    AList[K].Cause := ACause;
+  end;
+
+  procedure SortCands(var AList: TCloudCands);
+  var
+    LA: Integer;
+    LB: Integer;
+    LSwap: TCloudCand;
+  begin
+    for LA := 0 to High(AList) - 1 do
+    begin
+      for LB := LA + 1 to High(AList) do
+      begin
+        if (AList[LB].Score > AList[LA].Score) or
+          ((AList[LB].Score = AList[LA].Score) and
+          ((AList[LB].Width > AList[LA].Width) or
+          ((AList[LB].Width = AList[LA].Width) and
+          (AList[LB].CloudId < AList[LA].CloudId)))) then
+        begin
+          LSwap := AList[LA];
+          AList[LA] := AList[LB];
+          AList[LB] := LSwap;
+        end;
+      end;
+    end;
+  end;
+
+  procedure AppendUniqueCand(var ADest: TCloudCands; const ACand: TCloudCand);
+  var
+    K: Integer;
+  begin
+    if ACand.CloudId = 0 then
+    begin
+      Exit;
+    end;
+    for K := 0 to High(ADest) do
+    begin
+      if ADest[K].CloudId = ACand.CloudId then
       begin
         Exit;
       end;
     end;
-    SetLength(AList, Length(AList) + 1);
-    AList[High(AList)] := AId;
+    K := Length(ADest);
+    SetLength(ADest, K + 1);
+    ADest[K] := ACand;
   end;
 
-  procedure AddCandidateId(const AId: Cardinal);
-  begin
-    case LBucketStage of
-      0:
-        AppendUniqueId(LSuffixIds, AId);
-      1:
-        AppendUniqueId(LInteriorIds, AId);
-    else
-      AppendUniqueId(LHistoryIds, AId);
-    end;
-  end;
-
-  function ProbeSpan(const ASpan: RawByteString): Boolean;
+  procedure RecordAdmitted(const ACloud: TMuseCloud; const AWidth: Integer;
+    const ACause: TCloudCause);
   var
-    LFoundIds: TCloudIds;
     K: Integer;
   begin
+    K := Length(LActivation.Clouds);
+    SetLength(LActivation.Clouds, K + 1);
+    LActivation.Clouds[K] := ACloud;
+    SetLength(LActivation.AdmittedIds, K + 1);
+    LActivation.AdmittedIds[K] := ACloud.Id;
+    SetLength(LActivation.AdmittedWidths, K + 1);
+    LActivation.AdmittedWidths[K] := AWidth;
+    SetLength(LActivation.AdmittedCauses, K + 1);
+    LActivation.AdmittedCauses[K] := ACause;
+  end;
+
+  function ProbeSpan(const ASpan: RawByteString; const ACause: TCloudCause;
+    out AFoundCount: Integer): Boolean;
+  var
+    LFoundIds: TCloudIds;
+    LSpecScore: Int64;
+    K: Integer;
+  begin
+    AFoundCount := 0;
     if (ASpan = '') or AlreadyProbed(ASpan) then
     begin
       Exit(True);
@@ -3977,9 +4586,28 @@ var
     end;
     if LStatus = rsReady then
     begin
+      AFoundCount := Length(LFoundIds);
+      { Inverse fan-out specificity score: rare long spans rank far above
+        high-fanout generic 1-2B anchors without opening extra clouds. }
+      LSpecScore := (Int64(Length(ASpan)) * 10000) div Max(1, AFoundCount);
+      if LBucketStage = 0 then
+      begin
+        Inc(LSpecScore, 20000);
+      end;
       for K := 0 to High(LFoundIds) do
       begin
-        AddCandidateId(LFoundIds[K]);
+        RecordUniqueCandidateId(LFoundIds[K]);
+        case LBucketStage of
+          0:
+            UpsertCand(LSuffixCands, LFoundIds[K], LSpecScore,
+              Length(ASpan), ACause);
+          1:
+            UpsertCand(LInteriorCands, LFoundIds[K], LSpecScore,
+              Length(ASpan), ACause);
+        else
+          UpsertCand(LHistoryCands, LFoundIds[K], LSpecScore,
+            Length(ASpan), ACause);
+        end;
       end;
     end;
     Result := not LActivation.Limited;
@@ -4135,99 +4763,248 @@ begin
     end;
     LMaxSpan := Max(1, Min(AReader.MaxSpan, 16));
     LProbed := nil;
-    LCandidateIds := nil;
-    LSuffixIds := nil;
-    LInteriorIds := nil;
-    LHistoryIds := nil;
-    { Priority 1: suffixes of LCombined (triggers and incomplete prefixes). }
+    LAllCandIds := nil;
+    LCandidateList := nil;
+    LSuffixCands := nil;
+    LInteriorCands := nil;
+    LHistoryCands := nil;
+    { Priority 1: suffixes of LCombined (triggers and incomplete prefixes),
+      longest-first. }
     LBucketStage := 0;
     if Length(LCombined) > 0 then
     begin
+      if Length(LCombined) <= LPromptLen then
+      begin
+        LCause := ccPrompt;
+      end
+      else
+      begin
+        LCause := ccOutput;
+      end;
       for LWidth := Min(LMaxSpan, Length(LCombined)) downto 1 do
       begin
         LSpan := Copy(LCombined, Length(LCombined) - LWidth + 1, LWidth);
-        if not ProbeSpan(LSpan) then
+        if not ProbeSpan(LSpan, LCause, LHitCount) then
         begin
           Break;
         end;
       end;
-    end;
-    { Build anchor-first width order: 2B prefix anchors and 1B context cues
-      first, then 3..LMaxSpan so wide non-existent interior windows never
-      starve short/medium cues or history frames under ALimits.Probes. }
-    LWidths := nil;
-    if LMaxSpan >= 2 then
-    begin
-      SetLength(LWidths, Length(LWidths) + 1);
-      LWidths[High(LWidths)] := 2;
-    end;
-    SetLength(LWidths, Length(LWidths) + 1);
-    LWidths[High(LWidths)] := 1;
-    for LWidth := 3 to LMaxSpan do
-    begin
-      SetLength(LWidths, Length(LWidths) + 1);
-      LWidths[High(LWidths)] := LWidth;
     end;
     LInteriorLimit := ALimits.Probes;
     if (Length(AHistory) > 0) and (ALimits.Probes > 0) then
     begin
       LInteriorLimit := Max(1, ALimits.Probes - Min(64, ALimits.Probes div 3));
     end;
-    { Priority 2: interior spans of LCombined (earlier context cues). }
+    { Priority 2: specificity-first anchor-guided interior probing. When a
+      2-byte anchor hits, immediately expand longer widths (Min(MaxSpan, rem)
+      downto 3) at that position to resolve exact low-fanout topic spans
+      without burning probes on unanchored misses. }
     LBucketStage := 1;
     if (not LActivation.Unavailable) and (not LActivation.Limited) and
       (Length(LCombined) > 1) then
     begin
-      for LWidthIdx := 0 to High(LWidths) do
+      LMinInteriorPos := Max(1, Length(LCombined) - 128);
+      if LInteriorLimit > 0 then
       begin
-        LWidth := LWidths[LWidthIdx];
-        if LWidth >= Length(LCombined) then
+        LAnchorLimit := Max(LActivation.Probes + 8,
+          LInteriorLimit - Min(32, LInteriorLimit div 4));
+      end
+      else
+      begin
+        LAnchorLimit := 0;
+      end;
+      { Phase 2a: complete the 2-byte interior anchor scan FIRST so distant
+        topic anchors (e.g. 'ma', 'si', ' a', ' b') are never starved by early
+        long-span expansions near the suffix. }
+      LHitPositions := nil;
+      if LMaxSpan >= 2 then
+      begin
+        for LPos := Length(LCombined) - 2 downto LMinInteriorPos do
         begin
-          Continue;
+          if (LAnchorLimit > 0) and (LActivation.Probes >= LAnchorLimit) then
+          begin
+            Break;
+          end;
+          if LPos + 1 <= LPromptLen then
+          begin
+            LCause := ccPrompt;
+          end
+          else
+          begin
+            LCause := ccOutput;
+          end;
+          LSpan := Copy(LCombined, LPos, 2);
+          if not ProbeSpan(LSpan, LCause, LHitCount) then
+          begin
+            Break;
+          end;
+          if LHitCount > 0 then
+          begin
+            SetLength(LHitPositions, Length(LHitPositions) + 1);
+            LHitPositions[High(LHitPositions)] := LPos;
+          end;
         end;
-        for LPos := Length(LCombined) - LWidth downto 1 do
+      end;
+      { Phase 2b: 1-byte interior spans (keeps rare binary XOR cues eligible). }
+      if (not LActivation.Unavailable) and (not LActivation.Limited) then
+      begin
+        for LPos := Length(LCombined) - 1 downto LMinInteriorPos do
         begin
           if (LInteriorLimit > 0) and (LActivation.Probes >= LInteriorLimit) then
           begin
             Break;
           end;
-          LSpan := Copy(LCombined, LPos, LWidth);
-          if not ProbeSpan(LSpan) then
+          if LPos <= LPromptLen then
+          begin
+            LCause := ccPrompt;
+          end
+          else
+          begin
+            LCause := ccOutput;
+          end;
+          LSpan := Copy(LCombined, LPos, 1);
+          if not ProbeSpan(LSpan, LCause, LHitCount) then
           begin
             Break;
           end;
         end;
-        if LActivation.Unavailable or LActivation.Limited or
-          ((LInteriorLimit > 0) and (LActivation.Probes >= LInteriorLimit)) then
+      end;
+      { Phase 2c: expand longer widths at anchored 2-byte hit positions to
+        resolve exact low-fanout multi-byte phrases before general fallback. }
+      if (not LActivation.Unavailable) and (not LActivation.Limited) and
+        (Length(LHitPositions) > 0) then
+      begin
+        for LHitIdx := 0 to High(LHitPositions) do
         begin
-          Break;
+          LPos := LHitPositions[LHitIdx];
+          LMaxExpW := Min(LMaxSpan, Length(LCombined) - LPos);
+          for LExpW := LMaxExpW downto 3 do
+          begin
+            if (LInteriorLimit > 0) and (LActivation.Probes >= LInteriorLimit) then
+            begin
+              Break;
+            end;
+            if LPos + LExpW - 1 <= LPromptLen then
+            begin
+              LCause := ccPrompt;
+            end
+            else
+            begin
+              LCause := ccOutput;
+            end;
+            LSpan := Copy(LCombined, LPos, LExpW);
+            if not ProbeSpan(LSpan, LCause, LHitCount) then
+            begin
+              Break;
+            end;
+            if LHitCount = 1 then
+            begin
+              Break;
+            end;
+          end;
+          if LActivation.Unavailable or LActivation.Limited or
+            ((LInteriorLimit > 0) and (LActivation.Probes >= LInteriorLimit)) then
+          begin
+            Break;
+          end;
+        end;
+      end;
+      { Phase 2d: remaining longer interior spans while probe budget remains. }
+      if (not LActivation.Unavailable) and (not LActivation.Limited) then
+      begin
+        for LWidth := Min(LMaxSpan, 12) downto 3 do
+        begin
+          if LWidth >= Length(LCombined) then
+          begin
+            Continue;
+          end;
+          for LPos := Length(LCombined) - LWidth downto LMinInteriorPos do
+          begin
+            if (LInteriorLimit > 0) and (LActivation.Probes >= LInteriorLimit) then
+            begin
+              Break;
+            end;
+            if LPos + LWidth - 1 <= LPromptLen then
+            begin
+              LCause := ccPrompt;
+            end
+            else
+            begin
+              LCause := ccOutput;
+            end;
+            LSpan := Copy(LCombined, LPos, LWidth);
+            if not ProbeSpan(LSpan, LCause, LHitCount) then
+            begin
+              Break;
+            end;
+          end;
+          if LActivation.Unavailable or LActivation.Limited or
+            ((LInteriorLimit > 0) and (LActivation.Probes >= LInteriorLimit)) then
+          begin
+            Break;
+          end;
         end;
       end;
     end;
-    { Priority 3: earlier conversation history frames (most recent first). }
+    { Priority 3: earlier conversation history frames (most recent first),
+      scanning 2-byte anchors and 1-byte cues before long-span expansion. }
     LBucketStage := 2;
     if (not LActivation.Unavailable) and (not LActivation.Limited) then
     begin
       for LFrame := High(AHistory) downto 0 do
       begin
-        for LWidthIdx := 0 to High(LWidths) do
+        LHitPositions := nil;
+        if LMaxSpan >= 2 then
         begin
-          LWidth := LWidths[LWidthIdx];
-          if LWidth > Length(AHistory[LFrame]) then
+          for LPos := Length(AHistory[LFrame]) - 1 downto
+            Max(1, Length(AHistory[LFrame]) - 128) do
           begin
-            Continue;
+            LSpan := Copy(AHistory[LFrame], LPos, 2);
+            if not ProbeSpan(LSpan, ccHistory, LHitCount) then
+            begin
+              Break;
+            end;
+            if LHitCount > 0 then
+            begin
+              SetLength(LHitPositions, Length(LHitPositions) + 1);
+              LHitPositions[High(LHitPositions)] := LPos;
+            end;
           end;
-          for LPos := Length(AHistory[LFrame]) - LWidth + 1 downto 1 do
+        end;
+        if (not LActivation.Unavailable) and (not LActivation.Limited) then
+        begin
+          for LPos := Length(AHistory[LFrame]) downto
+            Max(1, Length(AHistory[LFrame]) - 64) do
           begin
-            LSpan := Copy(AHistory[LFrame], LPos, LWidth);
-            if not ProbeSpan(LSpan) then
+            LSpan := Copy(AHistory[LFrame], LPos, 1);
+            if not ProbeSpan(LSpan, ccHistory, LHitCount) then
             begin
               Break;
             end;
           end;
-          if LActivation.Unavailable or LActivation.Limited then
+        end;
+        if (not LActivation.Unavailable) and (not LActivation.Limited) then
+        begin
+          for LHitIdx := 0 to High(LHitPositions) do
           begin
-            Break;
+            LPos := LHitPositions[LHitIdx];
+            LMaxExpW := Min(LMaxSpan, Length(AHistory[LFrame]) - LPos + 1);
+            for LExpW := LMaxExpW downto 3 do
+            begin
+              LSpan := Copy(AHistory[LFrame], LPos, LExpW);
+              if not ProbeSpan(LSpan, ccHistory, LHitCount) then
+              begin
+                Break;
+              end;
+              if LHitCount = 1 then
+              begin
+                Break;
+              end;
+            end;
+            if LActivation.Unavailable or LActivation.Limited then
+            begin
+              Break;
+            end;
           end;
         end;
         if LActivation.Unavailable or LActivation.Limited then
@@ -4240,21 +5017,26 @@ begin
     begin
       Exit;
     end;
-    { Allocate cloud-read slots fairly across suffix, interior, and history
-      buckets so high-fanout suffix anchors never starve context or history. }
+    { Sort each bucket by descending specificity score (inverse fan-out *
+      width), then allocate cloud-read slots fairly across suffix, interior,
+      and history buckets. }
+    LActivation.CandidateCount := Length(LAllCandIds);
+    SortCands(LSuffixCands);
+    SortCands(LInteriorCands);
+    SortCands(LHistoryCands);
     if ALimits.Clouds > 0 then
     begin
-      if Length(LHistoryIds) > 0 then
+      if Length(LHistoryCands) > 0 then
       begin
-        LHistoryQuota := Min(Length(LHistoryIds), Max(4, ALimits.Clouds div 3));
+        LHistoryQuota := Min(Length(LHistoryCands), Max(4, ALimits.Clouds div 3));
       end
       else
       begin
         LHistoryQuota := 0;
       end;
-      if Length(LInteriorIds) > 0 then
+      if Length(LInteriorCands) > 0 then
       begin
-        LInteriorQuota := Min(Length(LInteriorIds),
+        LInteriorQuota := Min(Length(LInteriorCands),
           Max(4, (ALimits.Clouds - LHistoryQuota) div 2));
       end
       else
@@ -4265,42 +5047,43 @@ begin
     end
     else
     begin
-      LSuffixQuota := Length(LSuffixIds);
-      LInteriorQuota := Length(LInteriorIds);
-      LHistoryQuota := Length(LHistoryIds);
+      LSuffixQuota := Length(LSuffixCands);
+      LInteriorQuota := Length(LInteriorCands);
+      LHistoryQuota := Length(LHistoryCands);
     end;
-    for I := 0 to Min(Length(LSuffixIds), LSuffixQuota) - 1 do
+    for I := 0 to Min(Length(LSuffixCands), LSuffixQuota) - 1 do
     begin
-      AppendUniqueId(LCandidateIds, LSuffixIds[I]);
+      AppendUniqueCand(LCandidateList, LSuffixCands[I]);
     end;
-    for I := 0 to Min(Length(LInteriorIds), LInteriorQuota) - 1 do
+    for I := 0 to Min(Length(LInteriorCands), LInteriorQuota) - 1 do
     begin
-      AppendUniqueId(LCandidateIds, LInteriorIds[I]);
+      AppendUniqueCand(LCandidateList, LInteriorCands[I]);
     end;
-    for I := 0 to Min(Length(LHistoryIds), LHistoryQuota) - 1 do
+    for I := 0 to Min(Length(LHistoryCands), LHistoryQuota) - 1 do
     begin
-      AppendUniqueId(LCandidateIds, LHistoryIds[I]);
+      AppendUniqueCand(LCandidateList, LHistoryCands[I]);
     end;
-    for I := LSuffixQuota to High(LSuffixIds) do
+    for I := LSuffixQuota to High(LSuffixCands) do
     begin
-      AppendUniqueId(LCandidateIds, LSuffixIds[I]);
+      AppendUniqueCand(LCandidateList, LSuffixCands[I]);
     end;
-    for I := LInteriorQuota to High(LInteriorIds) do
+    for I := LInteriorQuota to High(LInteriorCands) do
     begin
-      AppendUniqueId(LCandidateIds, LInteriorIds[I]);
+      AppendUniqueCand(LCandidateList, LInteriorCands[I]);
     end;
-    for I := LHistoryQuota to High(LHistoryIds) do
+    for I := LHistoryQuota to High(LHistoryCands) do
     begin
-      AppendUniqueId(LCandidateIds, LHistoryIds[I]);
+      AppendUniqueCand(LCandidateList, LHistoryCands[I]);
     end;
-    { Read candidate cloud objects within ALimits.Clouds without opening islands. }
-    for I := 0 to High(LCandidateIds) do
+    { Read specificity-ranked candidate cloud objects within ALimits.Clouds
+      without opening underlying islands. }
+    for I := 0 to High(LCandidateList) do
     begin
-      if HasCloudLoaded(LCandidateIds[I]) then
+      if HasCloudLoaded(LCandidateList[I].CloudId) then
       begin
         Continue;
       end;
-      LStatus := ReadCloudCached(LCandidateIds[I], LCloud);
+      LStatus := ReadCloudCached(LCandidateList[I].CloudId, LCloud);
       if LStatus in [rsUnavailable, rsDamaged, rsIncompatible] then
       begin
         LActivation.Unavailable := True;
@@ -4309,9 +5092,8 @@ begin
       end;
       if LStatus = rsReady then
       begin
-        J := Length(LActivation.Clouds);
-        SetLength(LActivation.Clouds, J + 1);
-        LActivation.Clouds[J] := LCloud;
+        RecordAdmitted(LCloud, LCandidateList[I].Width,
+          LCandidateList[I].Cause);
       end
       else if LActivation.Limited then
       begin
@@ -4511,6 +5293,60 @@ begin
         end;
       end;
     end;
+    { Scale competing incomplete partial-sequence hypotheses that share the
+      same matched prefix by their empirical support share so ambiguous
+      unconditioned continuations do not outweigh verified contextual links. }
+    for LHypIdx := 0 to High(LActivation.Hypotheses) do
+    begin
+      if LActivation.Hypotheses[LHypIdx].Complete or
+        (LActivation.Hypotheses[LHypIdx].MatchedBytes <= 0) then
+      begin
+        Continue;
+      end;
+      LCompCount := 0;
+      LCompTotalSup := 0;
+      LCompOwnSup := 1;
+      for LCloudIdx := 0 to High(LActivation.Clouds) do
+      begin
+        if LActivation.Clouds[LCloudIdx].Id =
+          LActivation.Hypotheses[LHypIdx].CloudId then
+        begin
+          LCompOwnSup := Max(Int64(1), LActivation.Clouds[LCloudIdx].Support);
+          Break;
+        end;
+      end;
+      for LOtherHyp := 0 to High(LActivation.Hypotheses) do
+      begin
+        if (not LActivation.Hypotheses[LOtherHyp].Complete) and
+          (LActivation.Hypotheses[LOtherHyp].EndOffset =
+          LActivation.Hypotheses[LHypIdx].EndOffset) and
+          (LActivation.Hypotheses[LOtherHyp].MatchedBytes =
+          LActivation.Hypotheses[LHypIdx].MatchedBytes) and
+          (LActivation.Hypotheses[LOtherHyp].Cause =
+          LActivation.Hypotheses[LHypIdx].Cause) then
+        begin
+          Inc(LCompCount);
+          LCompOtherSup := 1;
+          for LCloudIdx := 0 to High(LActivation.Clouds) do
+          begin
+            if LActivation.Clouds[LCloudIdx].Id =
+              LActivation.Hypotheses[LOtherHyp].CloudId then
+            begin
+              LCompOtherSup := Max(Int64(1),
+                LActivation.Clouds[LCloudIdx].Support);
+              Break;
+            end;
+          end;
+          Inc(LCompTotalSup, LCompOtherSup);
+        end;
+      end;
+      if (LCompCount > 1) and (LCompTotalSup > 0) then
+      begin
+        LActivation.Hypotheses[LHypIdx].Score :=
+          LActivation.Hypotheses[LHypIdx].Score *
+          (Double(LCompOwnSup) / Double(LCompTotalSup));
+      end;
+    end;
     { Follow active cloud transitions within ALimits.Transitions & AMask. }
     LIds := nil;
     for LCloudIdx := 0 to High(LActivation.Clouds) do
@@ -4564,9 +5400,7 @@ begin
       end;
       if LStatus = rsReady then
       begin
-        J := Length(LActivation.Clouds);
-        SetLength(LActivation.Clouds, J + 1);
-        LActivation.Clouds[J] := LCloud;
+        RecordAdmitted(LCloud, Length(LCloud.Sequence), ccTransition);
       end
       else if LActivation.Limited then
       begin

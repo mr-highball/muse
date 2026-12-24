@@ -16,7 +16,7 @@ uses
 
 const
   MaximumPathStates = 512;
-  MaximumActiveCloudStates = 16;
+  MaximumActiveCloudStates = 32;
 
 type
   TCollapseState = (csResolved, csContradiction, csLimit);

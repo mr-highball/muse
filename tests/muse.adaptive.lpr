@@ -14,8 +14,12 @@ uses
   cthreads,
   {$ENDIF}
   Classes,
+  Math,
   SysUtils,
+  muse.evaluation,
+  muse.generation,
   muse.learning,
+  muse.lookup,
   muse.spatial,
   muse.model;
 
@@ -697,11 +701,192 @@ begin
   end;
 end;
 
+procedure CheckV61AdaptiveContextAndEmptyCue;
+var
+  LNoise: RawByteString;
+  LSamples: array of RawByteString;
+  LSources: array of TLearningSource;
+  LLimits: TLearningLimits;
+  LResult: TLearningResult;
+  LLinkS: TIslandLink;
+  LLinkC: TIslandLink;
+  LLinkCop: TIslandLink;
+  LEmptyLink: TIslandLink;
+  LFoundSilver: Boolean;
+  LFoundCopper: Boolean;
+  LIsland: TMuseIsland;
+  LItem: TIslandLink;
+  LReader: TMemoryModelReader;
+  LOpts: TGenerationOptions;
+  LReply: TReplyGraph;
+  LState: Cardinal;
+  I: Integer;
+begin
+  { 1. Adaptive multi-turn silver/copper retention under 4 KiB digit noise. }
+  SetLength(LNoise, 4096);
+  LState := 1234567;
+  for I := 1 to Length(LNoise) do
+  begin
+    LState := Cardinal((QWord(LState) * 1664525 + 1013904223) and $FFFFFFFF);
+    LNoise[I] := AnsiChar(Ord('0') + ((LState shr 16) mod 10));
+  end;
+  SetLength(LSamples, 10);
+  LSamples[0] := LNoise;
+  LSamples[1] := 'A1PX A2PX A3PX A4PX A5PX A6PX A7PX A8PX A9PX A0PX';
+  LSamples[2] := 'B1PY B2PY B3PY B4PY B5PY B6PY B7PY B8PY B9PY B0PY';
+  LSamples[3] := 'silver key >S';
+  LSamples[4] := 'silver tag >S';
+  LSamples[5] := 'silver pin >S';
+  LSamples[6] := 'copper key >C';
+  LSamples[7] := 'copper tag >C';
+  LSamples[8] := 'copper pin >C';
+  LSamples[9] := 'silver then copper >C';
+  SetLength(LSources, Length(LSamples));
+  for I := 0 to High(LSamples) do
+  begin
+    LSources[I] := Default(TLearningSource);
+    LSources[I].ContentId := 'multi-' + IntToStr(I);
+    LSources[I].Selected := True;
+    LSources[I].Stream := TStringStream.Create(LSamples[I]);
+  end;
+  try
+    LLimits := DefaultLearningLimits;
+    LLimits.MaxSpan := 4;
+    LLimits.MaxDistance := 16;
+    LLimits.MaxEvidence := 256;
+    LLimits.MaxLinks := 256;
+    LLimits.MaxProvenance := 0;
+    LResult := LearnIslands(LSources, LLimits);
+  finally
+    for I := 0 to High(LSources) do
+    begin
+      LSources[I].Stream.Free;
+    end;
+  end;
+  Check(LResult.Adaptive, 'Silver/copper fixture did not enter adaptive mode');
+  LFoundSilver := False;
+  LFoundCopper := False;
+  for LIsland in LResult.Islands do
+  begin
+    for LItem in LIsland.Links do
+    begin
+      if (LItem.Cue = '>') and (Length(LItem.Given) >= 3) and
+        (not LItem.ExactDistance) then
+      begin
+        if (Pos(LItem.Given, 'silver') > 0) and (LItem.Value = 'S') and
+          (LItem.Support = 3) and (LItem.Conflict <= 1) then
+        begin
+          LLinkS := LItem;
+          if (LItem.Conflict = 0) or
+            (FindMaterializedLink(LResult, '>', LItem.Given, 'C', LLinkC) and
+            (not LLinkC.ExactDistance) and (LLinkC.Support = 1) and
+            (LLinkC.Conflict = 3)) then
+          begin
+            LFoundSilver := True;
+          end;
+        end;
+        if (Pos(LItem.Given, 'copper') > 0) and (LItem.Value = 'C') and
+          (LItem.Support = 4) and (LItem.Conflict = 0) then
+        begin
+          LLinkCop := LItem;
+          LFoundCopper := True;
+        end;
+      end;
+    end;
+  end;
+  Check(LFoundSilver and (LLinkS.Support = 3),
+    'Adaptive silver variable-gap conditional link missing');
+  Check(LFoundCopper and (LLinkCop.Support = 4),
+    'Adaptive copper variable-gap conditional link missing');
+  LReader := TMemoryModelReader.Create('adaptive-multi', 'v1',
+    LResult.Islands, 4);
+  try
+    LOpts := DefaultGenerationOptions;
+    LOpts.Lookup.Islands := 64;
+    LOpts.CloudLookup := Default(TCloudLookupLimits);
+    LReply := Generate(LReader, 'A!P', nil, LOpts);
+    Check(LReply.Output = 'X', 'Adaptive skip-gram A!P failed to predict X');
+    LReply := Generate(LReader, '>', ['silver'], LOpts);
+    Check(LReply.Output = 'S',
+      'Adaptive multi-turn history ["silver"] failed to predict S');
+    LReply := Generate(LReader, '>', ['copper'], LOpts);
+    Check(LReply.Output = 'C',
+      'Adaptive multi-turn history ["copper"] failed to predict C');
+    LReply := Generate(LReader, '>', ['silver', 'copper'], LOpts);
+    Check(LReply.Output = 'C',
+      'Adaptive multi-turn correction ["silver","copper"] failed to predict C');
+    LReply := Generate(LReader, '>', ['unrelated-noise'], LOpts);
+    Check((LReply.Output = 'C') and (Abs(LReply.Uncertainty - (3.0 / 7.0)) < 1e-4),
+      'Adaptive noise history did not match baseline 3/7 uncertainty');
+  finally
+    LReader.Free;
+  end;
+
+  { 2. Deliberate empty multi-byte EOF cue ('E:') retained under noise pruning. }
+  SetLength(LNoise, 4096);
+  LState := 7654321;
+  for I := 1 to Length(LNoise) do
+  begin
+    LState := Cardinal((QWord(LState) * 1664525 + 1013904223) and $FFFFFFFF);
+    LNoise[I] := AnsiChar(Ord('a') + ((LState shr 16) mod 26));
+  end;
+  SetLength(LSamples, 13);
+  LSamples[0] := LNoise;
+  for I := 1 to 6 do
+  begin
+    LSamples[I] := 'Q:ok';
+    LSamples[I + 6] := 'E:';
+  end;
+  SetLength(LSources, Length(LSamples));
+  for I := 0 to High(LSamples) do
+  begin
+    LSources[I] := Default(TLearningSource);
+    LSources[I].ContentId := 'empty-' + IntToStr(I);
+    LSources[I].Selected := True;
+    LSources[I].Stream := TStringStream.Create(LSamples[I]);
+  end;
+  try
+    LLimits := DefaultLearningLimits;
+    LLimits.MaxSpan := 16;
+    LLimits.MaxDistance := 32;
+    LLimits.MaxEvidence := 1024;
+    LLimits.MaxLinks := 1024;
+    LLimits.MaxProvenance := 0;
+    LResult := LearnIslands(LSources, LLimits);
+  finally
+    for I := 0 to High(LSources) do
+    begin
+      LSources[I].Stream.Free;
+    end;
+  end;
+  Check(LResult.Adaptive, 'Empty-cue fixture did not enter adaptive mode');
+  Check(FindMaterializedLink(LResult, 'E:', '', '', LEmptyLink) and
+    (LEmptyLink.Support = 6) and (LEmptyLink.Stops = 6) and
+    (LEmptyLink.Conflict = 0),
+    'Adaptive recount did not retain deliberate multi-byte EOF cue E:');
+  LReader := TMemoryModelReader.Create('adaptive-empty', 'v1',
+    LResult.Islands, 16);
+  try
+    LOpts := DefaultGenerationOptions;
+    LOpts.Lookup.Islands := 64;
+    LOpts.CloudLookup := Default(TCloudLookupLimits);
+    LReply := Generate(LReader, 'E:', nil, LOpts);
+    Check(LReply.Output = '',
+      'Deliberate empty cue E: overran under adaptive pruning');
+    LReply := Generate(LReader, 'Q:', nil, LOpts);
+    Check(LReply.Output = 'ok',
+      'Short cue Q: failed to generate ok under adaptive pruning');
+  finally
+    LReader.Free;
+  end;
+end;
+
 begin
   CheckEndBudget;
   CheckAdaptive;
   CheckBoundaryDeterminism;
   CheckSeamWorkerParity;
   CheckV6AdaptiveFixes;
+  CheckV61AdaptiveContextAndEmptyCue;
   WriteLn('PASS Muse adaptive corpus');
 end.

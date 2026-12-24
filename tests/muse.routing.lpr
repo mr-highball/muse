@@ -999,6 +999,15 @@ begin
     Check(LReplySite.HasCandidate and (LReplySite.Reason = grComplete) and
       (LReplySite.Output = 'l') and (LReplySite.Reads <= 64),
       'Cloud-guided generation missed site target at cap=64');
+    { Hints-only mode (UseScoring=False, UseInCollapse=False) still opens the
+      cloud-hinted target island inside cap=64 without applying cloud scoring. }
+    LOptions.CloudLookup.UseScoring := False;
+    LOptions.CloudLookup.UseInCollapse := False;
+    LReplySite := Generate(LReader, LPromptSite, nil, LOptions);
+    Check(LReplySite.HasCandidate and (LReplySite.Reason = grComplete) and
+      (LReplySite.Output = 'l') and (LReplySite.Reads <= 64) and
+      (LReplySite.Nodes[0].CloudId = 0),
+      'cloud-hints mode failed to open target or leaked cloud node binding');
   finally
     LReader.Free;
   end;

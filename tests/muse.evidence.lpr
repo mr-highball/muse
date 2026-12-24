@@ -935,6 +935,97 @@ begin
     'Weighted Centroid calculation mismatch');
 end;
 
+procedure CheckSymmetricWlGeometry;
+var
+  LLimits: TLearningLimits;
+  LOrig: TLearningResult;
+  LPerm: TLearningResult;
+  LSwapped: TLearningResult;
+  I: Integer;
+  LIdxX: Integer;
+  LIdxY: Integer;
+  LAnchorPos: TIslandPosition;
+  LPosX: TIslandPosition;
+  LPosY: TIslandPosition;
+  LTransA: TIslandPosition;
+  LTransX: TIslandPosition;
+  LTransY: TIslandPosition;
+  LReflA: TIslandPosition;
+  LReflX: TIslandPosition;
+  LReflY: TIslandPosition;
+  LSpan: RawByteString;
+  LAnchors: array[0..5] of RawByteString;
+begin
+  { Truly isomorphic balanced siblings ('cue >x' / 'cue >y') must keep equal
+    WL 3D distances from every shared anchor under permutation, byte swap,
+    translation, and reflection. }
+  LLimits := DefaultLearningLimits;
+  LLimits.MaxSpan := 8;
+  LLimits.MaxDistance := 16;
+  LOrig := LearnExamples([
+    'cue >x', 'cue >y', 'cue >x', 'cue >y',
+    'cue >x', 'cue >y', 'cue >x', 'cue >y'
+  ], LLimits);
+  LPerm := LearnExamples([
+    'cue >y', 'cue >x', 'cue >y', 'cue >x',
+    'cue >y', 'cue >x', 'cue >y', 'cue >x'
+  ], LLimits);
+  LSwapped := LearnExamples([
+    'cue >1', 'cue >2', 'cue >1', 'cue >2',
+    'cue >1', 'cue >2', 'cue >1', 'cue >2'
+  ], LLimits);
+  Check(FindIsland(LOrig.Islands, 'x', LIdxX) and
+    FindIsland(LOrig.Islands, 'y', LIdxY) and (LIdxX <> LIdxY),
+    'Balanced isomorphic siblings merged arbitrarily');
+  LPosX := LOrig.Islands[LIdxX].Position;
+  LPosY := LOrig.Islands[LIdxY].Position;
+  Check(LPosX.Placed and LPosY.Placed, 'Balanced siblings were not placed');
+  LAnchors[0] := '>';
+  LAnchors[1] := 'cue >';
+  LAnchors[2] := 'c';
+  LAnchors[3] := 'u';
+  LAnchors[4] := 'e';
+  LAnchors[5] := ' ';
+  for I := 0 to High(LAnchors) do
+  begin
+    LSpan := LAnchors[I];
+    Check(FindIsland(LOrig.Islands, LSpan, LIdxX), 'Missing anchor: ' + LSpan);
+    LAnchorPos := LOrig.Islands[LIdxX].Position;
+    Check(IslandDistance(LAnchorPos, LPosX) = IslandDistance(LAnchorPos, LPosY),
+      'WL 3D geometry broke symmetry between isomorphic siblings at ' + LSpan);
+    LTransA := LAnchorPos;
+    LTransX := LPosX;
+    LTransY := LPosY;
+    Inc(LTransA.X, 500000);
+    Inc(LTransX.X, 500000);
+    Inc(LTransY.X, 500000);
+    Check(IslandDistance(LTransA, LTransX) = IslandDistance(LTransA, LTransY),
+      'Translation broke symmetric sibling distances');
+    LReflA := LAnchorPos;
+    LReflX := LPosX;
+    LReflY := LPosY;
+    LReflA.X := -LReflA.X;
+    LReflX.X := -LReflX.X;
+    LReflY.X := -LReflY.X;
+    Check(IslandDistance(LReflA, LReflX) = IslandDistance(LReflA, LReflY),
+      'Reflection broke symmetric sibling distances');
+  end;
+  Check(Length(LOrig.Islands) = Length(LPerm.Islands),
+    'Source permutation changed island count on symmetric siblings');
+  Check(FindIsland(LPerm.Islands, 'x', LIdxX) and
+    FindIsland(LPerm.Islands, 'y', LIdxY) and
+    (IslandDistance(LPosX, LPosY) =
+    IslandDistance(LPerm.Islands[LIdxX].Position,
+    LPerm.Islands[LIdxY].Position)),
+    'Source permutation changed sibling separation');
+  Check(FindIsland(LSwapped.Islands, '1', LIdxX) and
+    FindIsland(LSwapped.Islands, '2', LIdxY) and
+    (IslandDistance(LPosX, LPosY) =
+    IslandDistance(LSwapped.Islands[LIdxX].Position,
+    LSwapped.Islands[LIdxY].Position)),
+    'Sibling relabeling changed separation');
+end;
+
 begin
   CheckRollingEvidence;
   CheckConditionalLinks;
@@ -946,6 +1037,7 @@ begin
   CheckSpatialLearning;
   CheckMultiByteCeilingAndRelabeling;
   CheckSpatialArithmetic;
+  CheckSymmetricWlGeometry;
   if ParamCount = 1 then
   begin
     MeasurePrefix(ParamStr(1));
