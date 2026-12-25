@@ -1749,7 +1749,7 @@ begin
     LSeed := 0;
     for LIndex := 0 to 63 do
     begin
-      LOptions := DefaultGenerationOptions;
+      LOptions := BaselineGenerationOptions;
       LOptions.Seed := Cardinal(LIndex);
       LIslandReply := Generate(LReader, 'A', nil, LOptions);
       if LIslandReply.Output = 'BD' then
@@ -1765,7 +1765,7 @@ begin
       frozen local proposals (UseScoring=False, UseInCollapse=True) flips
       Step 1 from D to C ('BC'). Masking C1 reverts to 'BD'; clearing the mask
       restores 'BC'. }
-    LOptions := DefaultGenerationOptions;
+    LOptions := BaselineGenerationOptions;
     LOptions.Seed := LSeed;
     LOptions.CloudLookup := DefaultCloudLookupLimits;
     LOptions.CloudLookup.UseScoring := False;
@@ -1813,7 +1813,7 @@ begin
   LModel.Clouds[0].Members[2].IslandId := 99;
   LReader := TMemoryModelReader.Create('seq-owner', 'v1', LModel);
   try
-    LOptions := DefaultGenerationOptions;
+    LOptions := BaselineGenerationOptions;
     LOptions.Seed := LSeed;
     LOptions.CloudLookup := DefaultCloudLookupLimits;
     LOptions.CloudLookup.UseScoring := False;
@@ -1855,7 +1855,7 @@ begin
 
   LReader := TMemoryModelReader.Create('seq-cutoff', 'v1', LModel);
   try
-    LOptions := DefaultGenerationOptions;
+    LOptions := BaselineGenerationOptions;
     LOptions.Seed := 42;
     LIslandReply := Generate(LReader, 'A', nil, LOptions);
     Check(LIslandReply.HasCandidate and (LIslandReply.Output = 'B'),
@@ -1927,7 +1927,7 @@ begin
 
   LReader := TMemoryModelReader.Create('url-loop', 'v1', LModel, 16);
   try
-    LOptions := DefaultGenerationOptions;
+    LOptions := BaselineGenerationOptions;
     LOptions.MaxBytes := 64;
     LOptions.MaxRounds := 64;
     LReply := Generate(LReader, '[h', nil, LOptions);
@@ -1954,7 +1954,7 @@ begin
   LModel.Islands[0].Links[0].Stops := 0;
   LReader := TMemoryModelReader.Create('bracket-loop', 'v1', LModel, 16);
   try
-    LOptions := DefaultGenerationOptions;
+    LOptions := BaselineGenerationOptions;
     LOptions.MaxBytes := 32;
     LOptions.MaxRounds := 32;
     LReply := Generate(LReader, '[[', nil, LOptions);
@@ -1984,7 +1984,7 @@ begin
   AddSyntheticLink(LModel.Islands[3], 2, 'a', 10, 0, 0);
   LReader := TMemoryModelReader.Create('frag-loop', 'v1', LModel, 16);
   try
-    LOptions := DefaultGenerationOptions;
+    LOptions := BaselineGenerationOptions;
     LOptions.MaxBytes := 32;
     LOptions.MaxRounds := 32;
     LReply := Generate(LReader, 'S', nil, LOptions);
@@ -2003,7 +2003,7 @@ begin
     16, 0);
   LReader := TMemoryModelReader.Create('stop-exact', 'v1', LIslands, 16);
   try
-    LOptions := DefaultGenerationOptions;
+    LOptions := BaselineGenerationOptions;
     LOptions.Lookup.Islands := 128;
     LOptions.MaxBytes := 64;
     LOptions.MaxRounds := 64;
@@ -2034,7 +2034,7 @@ begin
     16, 0);
   LReader := TMemoryModelReader.Create('valid-repeats', 'v1', LIslands, 16);
   try
-    LOptions := DefaultGenerationOptions;
+    LOptions := BaselineGenerationOptions;
     LOptions.Lookup.Islands := 256;
     LOptions.MaxBytes := 64;
     LOptions.MaxRounds := 64;
@@ -2085,7 +2085,7 @@ begin
   AddSyntheticLink(LModel.Islands[3], 5, ':', 100, 0, 100);
   LReader := TMemoryModelReader.Create('p3-nonspace', 'v1', LModel, 16);
   try
-    LOptions := DefaultGenerationOptions;
+    LOptions := BaselineGenerationOptions;
     LOptions.MaxBytes := 16;
     LOptions.MaxRounds := 16;
     LReply := Generate(LReader, 'X====', nil, LOptions);
@@ -2114,7 +2114,7 @@ begin
   AddSyntheticLink(LModel.Islands[2], 4, '========', 50, 0, 50);
   LReader := TMemoryModelReader.Create('unrel-1b-ctrl', 'v1', LModel, 16);
   try
-    LOptions := DefaultGenerationOptions;
+    LOptions := BaselineGenerationOptions;
     LOptions.MaxBytes := 16;
     LOptions.MaxRounds := 16;
     LReply := Generate(LReader, 'ref:|loop:===', nil, LOptions);
@@ -2152,7 +2152,7 @@ begin
   AddSyntheticLink(LModel.Islands[4], 6, 'abcabcabc', 10, 0, 10);
   LReader := TMemoryModelReader.Create('unrel-3b-ctrl', 'v1', LModel, 16);
   try
-    LOptions := DefaultGenerationOptions;
+    LOptions := BaselineGenerationOptions;
     LOptions.MaxBytes := 16;
     LOptions.MaxRounds := 16;
     LReply := Generate(LReader, 'doc:|S', nil, LOptions);
@@ -2349,7 +2349,7 @@ begin
       for LI := 0 to 5 do
       begin
         LExpected := CStep0[LI] + CStep1[LI];
-        LOpts := DefaultGenerationOptions;
+        LOpts := BaselineGenerationOptions;
         LOpts.Seed := 42;
         LOpts.Lookup.Islands := 64;
         case LMode of

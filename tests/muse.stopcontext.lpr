@@ -117,10 +117,10 @@ var
   LSnapshot: TContextSnapshot;
   LTrace: TStopTrace;
 begin
-  Check(StartContext(AReader, 'A', DefaultGenerationOptions, LBaseline,
+  Check(StartContext(AReader, 'A', BaselineGenerationOptions, LBaseline,
     LDiagnostic), 'Baseline context start failed');
   LPolicy := Default(TStopPolicy);
-  Check(StartContextWithStopping(AReader, 'A', DefaultGenerationOptions,
+  Check(StartContextWithStopping(AReader, 'A', BaselineGenerationOptions,
     LPolicy, LSnapshot, LDiagnostic, LTrace),
     'Provider-off context start failed');
   Check(LBaseline.Reference = LSnapshot.Reference,
@@ -149,7 +149,7 @@ var
 begin
   LEarlyProvider := TContextStopProvider.Create(1);
   LEarlyPolicy := ExplorePolicy(LEarlyProvider);
-  Check(StartContextWithStopping(AReader, 'A', DefaultGenerationOptions,
+  Check(StartContextWithStopping(AReader, 'A', BaselineGenerationOptions,
     LEarlyPolicy, LParent, LDiagnostic, LTrace),
     'Early-stop context start failed');
   Check((LParent.Graph.Output = 'B') and (Length(LTrace.Steps) = 1),
@@ -164,7 +164,7 @@ begin
 
   LContinueProvider := TContextStopProvider.Create(0);
   LContinuePolicy := ExplorePolicy(LContinueProvider);
-  Check(ContinueContextWithStopping(AReader, 'A', DefaultGenerationOptions,
+  Check(ContinueContextWithStopping(AReader, 'A', BaselineGenerationOptions,
     LLoaded, LContinuePolicy, LLong, LDiagnostic, LTrace),
     'Continue-policy branch failed');
   Check(LLong.Graph.Output = 'BCD',
@@ -172,7 +172,7 @@ begin
   Check(LContinueProvider.LastHistoryCount >= 2,
     'Reloaded frames were not supplied as provider history');
 
-  Check(ContinueContextWithStopping(AReader, 'A', DefaultGenerationOptions,
+  Check(ContinueContextWithStopping(AReader, 'A', BaselineGenerationOptions,
     LLoaded, LEarlyPolicy, LShort, LDiagnostic, LTrace),
     'Early-policy sibling branch failed');
   Check(LShort.Graph.Output = 'B',
@@ -208,7 +208,7 @@ begin
     LSession := TContextSession.Create(LStore);
     try
       Check(LSession.ContinueWithStopping(AReader, 'A',
-        DefaultGenerationOptions, LPolicy, LSnapshot, LDiagnostic, LTrace),
+        BaselineGenerationOptions, LPolicy, LSnapshot, LDiagnostic, LTrace),
         'Stopping session start failed');
       Check((LStore.Count = 1) and
         (LSession.LatestReference = LSnapshot.Reference),
@@ -218,7 +218,7 @@ begin
       LNoEvidence := TMemoryModelReader.Create('stop-context', 'v1', nil, 8);
       try
         Check(not LSession.ContinueWithStopping(LNoEvidence, '?',
-          DefaultGenerationOptions, LPolicy, LSnapshot, LDiagnostic, LTrace),
+          BaselineGenerationOptions, LPolicy, LSnapshot, LDiagnostic, LTrace),
           'No-evidence stopping turn unexpectedly committed');
         Check((LDiagnostic.Status = csNoCandidate) and
           (LStore.Count = LBefore) and

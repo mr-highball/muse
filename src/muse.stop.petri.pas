@@ -153,18 +153,21 @@ type
       const AChoiceValue: RawByteString; const AMarking: UInt64): Boolean;
   end;
 
-  TPetriStopProvider = class(TInterfacedObject, IStopProvider,
+  TPetriStopProvider = class(TStopProviderBase,
     IStopConfiguration, IStopBoundaryProvider)
   private
     FOptions: TPetriStopOptions;
   public
-    constructor Create(const AOptions: TPetriStopOptions);
-    function Name: String;
+    constructor Create; overload; override;
+    constructor Create(const AOptions: TPetriStopOptions); reintroduce;
+      overload; virtual;
+    class function Family: String; override;
     function ConfigurationKey: String;
-    function NeedsTopology: Boolean;
+    function NeedsTopology: Boolean; override;
     procedure Evaluate(const AStep: TStopStep; const AParent: IStopState;
-      out AChild: IStopState; out AVote: TStopVote);
+      out AChild: IStopState; out AVote: TStopVote); override;
   end;
+  TPetriStopProviderClass = class of TPetriStopProvider;
 
 function ClampUnit(const AValue: Double): Double;
 begin
@@ -591,12 +594,18 @@ end;
 
 function PetriStopProvider: IStopProvider;
 begin
-  Result := PetriStopProvider(DefaultPetriStopOptions);
+  Result := StopProviders.Instantiate(TPetriStopProvider.Family);
 end;
 
 function PetriStopProvider(const AOptions: TPetriStopOptions): IStopProvider;
 begin
-  Result := TPetriStopProvider.Create(AOptions);
+  Result := TPetriStopProviderClass(
+    StopProviders.Require(TPetriStopProvider.Family)).Create(AOptions);
+end;
+
+constructor TPetriStopProvider.Create;
+begin
+  Create(DefaultPetriStopOptions);
 end;
 
 constructor TPetriStopProvider.Create(const AOptions: TPetriStopOptions);
@@ -606,7 +615,7 @@ begin
   FOptions := AOptions;
 end;
 
-function TPetriStopProvider.Name: String;
+class function TPetriStopProvider.Family: String;
 begin
   Result := 'petri';
 end;
@@ -988,5 +997,8 @@ begin
     LChoiceValue, LDepthOverflow, LSlots, LSlotOpeners, LSlotOpenerSelfNest,
     LNewRootClouds, LPetriParent);
 end;
+
+initialization
+  StopProviders.RegisterProvider(TPetriStopProvider);
 
 end.

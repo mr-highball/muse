@@ -131,18 +131,21 @@ type
     function Reading: TPidReading;
   end;
 
-  TPidStopProvider = class(TInterfacedObject, IStopProvider,
+  TPidStopProvider = class(TStopProviderBase,
     IStopConfiguration, IStopBoundaryProvider)
   private
     FOptions: TPidStopOptions;
   public
-    constructor Create(const AOptions: TPidStopOptions);
-    function Name: String;
+    constructor Create; overload; override;
+    constructor Create(const AOptions: TPidStopOptions); reintroduce;
+      overload; virtual;
+    class function Family: String; override;
     function ConfigurationKey: String;
-    function NeedsTopology: Boolean;
+    function NeedsTopology: Boolean; override;
     procedure Evaluate(const AStep: TStopStep; const AParent: IStopState;
-      out AChild: IStopState; out AVote: TStopVote);
+      out AChild: IStopState; out AVote: TStopVote); override;
   end;
+  TPidStopProviderClass = class of TPidStopProvider;
 
 function ClampUnit(const AValue: Double): Double;
 begin
@@ -643,12 +646,18 @@ end;
 
 function PidStopProvider: IStopProvider;
 begin
-  Result := PidStopProvider(DefaultPidStopOptions);
+  Result := StopProviders.Instantiate(TPidStopProvider.Family);
 end;
 
 function PidStopProvider(const AOptions: TPidStopOptions): IStopProvider;
 begin
-  Result := TPidStopProvider.Create(AOptions);
+  Result := TPidStopProviderClass(
+    StopProviders.Require(TPidStopProvider.Family)).Create(AOptions);
+end;
+
+constructor TPidStopProvider.Create;
+begin
+  Create(DefaultPidStopOptions);
 end;
 
 constructor TPidStopProvider.Create(const AOptions: TPidStopOptions);
@@ -658,7 +667,7 @@ begin
   FOptions := AOptions;
 end;
 
-function TPidStopProvider.Name: String;
+class function TPidStopProvider.Family: String;
 begin
   Result := 'pid';
 end;
@@ -1125,5 +1134,8 @@ begin
 
   AVote.Details := TPidDetails.Create(LReading);
 end;
+
+initialization
+  StopProviders.RegisterProvider(TPidStopProvider);
 
 end.

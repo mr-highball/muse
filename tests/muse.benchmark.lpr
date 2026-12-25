@@ -118,7 +118,7 @@ end;
 function ModeGenerationOptions(const AMode: TCloudAblationMode;
   const ASeed: Cardinal): TGenerationOptions;
 begin
-  Result := DefaultGenerationOptions;
+  Result := BaselineGenerationOptions;
   Result.Seed := ASeed;
   Result.Lookup.Islands := CControlledIslandBudget;
   case AMode of

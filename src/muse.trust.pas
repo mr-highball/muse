@@ -54,6 +54,15 @@ type
       const AProvider: String; out AEdge: TTrustEdge): Boolean;
   end;
 
+  { A reader can pin optional calibration for its lifetime. Remote and
+    in-memory readers without this capability start at neutral trust. }
+  TCalibratedReader = class abstract(TMuseReader)
+  protected
+    FStoppingTrust: ITrustGraph;
+  public
+    property StoppingTrust: ITrustGraph read FStoppingTrust;
+  end;
+
   TTrustEstimate = record
     Multiplier: Double;
     Trials: Int64;

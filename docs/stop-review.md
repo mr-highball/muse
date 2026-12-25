@@ -3,8 +3,10 @@
 Muse can combine Bia, Vacuum, Kirchhoff, PID, Negative Space and Petri in
 one WFC search. The optional second Bia instance has its own state and trust
 key. Splitting the family's weight evenly keeps its starting total at 1.
-The experiments leave ordinary generation, service calls and chat defaults
-unchanged.
+These measurements predate the [default ensemble](stopping.md#default-policy-and-provider-registry).
+“Ordinary” below refers to the original provider-free baseline. The default
+now uses the adaptive soft profile from the prose comparison. The controlled
+notes used a separate fixed-power configuration.
 
 ## What the review fixed
 
@@ -98,8 +100,8 @@ to the shorter output per prompt gives 77 against 74 matched bytes. Eight
 prompts improved in total prefix length, seven regressed, and the rest tied.
 
 The six-byte improvement from training that hard blend came from just two
-prompts. The soft blend lost a byte in aggregate. No policy is ready to
-replace the default on this evidence.
+prompts. The soft blend lost a byte in aggregate. Selecting it for continued
+experimentation reflects the project direction. A broad quality gain remains unproven.
 
 | Prompt ending | Fixed | Trained | Reference starts | Mode |
 | --- | --- | --- | --- | --- |

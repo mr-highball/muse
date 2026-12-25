@@ -154,7 +154,7 @@ function Native(const AReader: TMuseReader; const APrompt: RawByteString;
 var
   LOptions: TGenerationOptions;
 begin
-  LOptions := DefaultGenerationOptions;
+  LOptions := BaselineGenerationOptions;
   LOptions.Seed := ASeed;
   LOptions.MaxBytes := 32;
   if AWide then

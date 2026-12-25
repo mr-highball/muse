@@ -136,6 +136,36 @@ type
       out AChild: IStopState; out AVote: TStopVote);
   end;
 
+  { Only metaclasses live in the registry. A caller owns each instance it
+    requests, and can select a typed constructor for a configured family. }
+  TStopProviderBase = class abstract(TInterfacedObject, IStopProvider)
+  public
+    constructor Create; virtual;
+    class function Family: String; virtual; abstract;
+    function Name: String;
+    function NeedsTopology: Boolean; virtual; abstract;
+    procedure Evaluate(const AStep: TStopStep; const AParent: IStopState;
+      out AChild: IStopState; out AVote: TStopVote); virtual; abstract;
+  end;
+  TStopProviderClass = class of TStopProviderBase;
+
+  TStopProviderRegistry = class
+  private
+    FClasses: array of TStopProviderClass;
+    FLock: TRTLCriticalSection;
+    function GetCount: Integer;
+    function GetItem(const AIndex: Integer): TStopProviderClass;
+    function FindUnlocked(const AFamily: String): TStopProviderClass;
+  public
+    constructor Create;
+    destructor Destroy; override;
+    procedure RegisterProvider(const AClass: TStopProviderClass);
+    function Require(const AFamily: String): TStopProviderClass;
+    function Instantiate(const AFamily: String): IStopProvider;
+    property Count: Integer read GetCount;
+    property Items[const AIndex: Integer]: TStopProviderClass read GetItem;
+  end;
+
   { Marker for providers that evaluate prefix-boundary evidence and may emit
     authoritative directives. Ordinary probability providers remain on the
     original per-candidate path and never acquire boundary semantics from
@@ -177,6 +207,7 @@ type
     CaptureTopology: Boolean;
     CaptureRegions: Boolean;
     AllowSoftDirectives: Boolean;
+    UseLearnedPrior: Boolean;
     Trust: ITrustGraph;
     property Count: Integer read GetCount;
     property NeedsTopology: Boolean read FNeedsTopology;
@@ -215,6 +246,7 @@ type
     Boundaries: TStopDecisions;
   end;
 
+function StopProviders: TStopProviderRegistry;
 function LearnedStopProvider: IStopProvider;
 function CloudStopProvider: IStopProvider;
 procedure CheckTrustProviders(const APolicy: TStopPolicy);
@@ -233,23 +265,137 @@ uses
   SysUtils;
 
 type
-  TLearnedStopProvider = class(TInterfacedObject, IStopProvider)
+  TLearnedStopProvider = class(TStopProviderBase)
   public
-    function Name: String;
-    function NeedsTopology: Boolean;
+    class function Family: String; override;
+    function NeedsTopology: Boolean; override;
     procedure Evaluate(const AStep: TStopStep; const AParent: IStopState;
-      out AChild: IStopState; out AVote: TStopVote);
+      out AChild: IStopState; out AVote: TStopVote); override;
   end;
 
-  TCloudStopProvider = class(TInterfacedObject, IStopProvider)
+  TCloudStopProvider = class(TStopProviderBase)
   public
-    function Name: String;
-    function NeedsTopology: Boolean;
+    class function Family: String; override;
+    function NeedsTopology: Boolean; override;
     procedure Evaluate(const AStep: TStopStep; const AParent: IStopState;
-      out AChild: IStopState; out AVote: TStopVote);
+      out AChild: IStopState; out AVote: TStopVote); override;
   end;
 
-function TLearnedStopProvider.Name: String;
+var
+  GStopProviders: TStopProviderRegistry;
+
+function StopProviders: TStopProviderRegistry;
+begin
+  Result := GStopProviders;
+end;
+
+constructor TStopProviderBase.Create;
+begin
+  inherited Create;
+end;
+
+function TStopProviderBase.Name: String;
+begin
+  Result := Family;
+end;
+
+constructor TStopProviderRegistry.Create;
+begin
+  inherited Create;
+  InitCriticalSection(FLock);
+end;
+
+destructor TStopProviderRegistry.Destroy;
+begin
+  DoneCriticalSection(FLock);
+  inherited Destroy;
+end;
+
+function TStopProviderRegistry.GetCount: Integer;
+begin
+  EnterCriticalSection(FLock);
+  try
+    Result := Length(FClasses);
+  finally
+    LeaveCriticalSection(FLock);
+  end;
+end;
+
+function TStopProviderRegistry.GetItem(const AIndex: Integer): TStopProviderClass;
+begin
+  EnterCriticalSection(FLock);
+  try
+    if (AIndex < 0) or (AIndex >= Length(FClasses)) then
+    begin
+      raise ERangeError.Create('Stop provider index out of range');
+    end;
+    Result := FClasses[AIndex];
+  finally
+    LeaveCriticalSection(FLock);
+  end;
+end;
+
+function TStopProviderRegistry.FindUnlocked(const AFamily: String): TStopProviderClass;
+var
+  LClass: TStopProviderClass;
+begin
+  for LClass in FClasses do
+  begin
+    if LClass.Family = AFamily then
+    begin
+      Exit(LClass);
+    end;
+  end;
+  Result := nil;
+end;
+
+procedure TStopProviderRegistry.RegisterProvider(const AClass: TStopProviderClass);
+var
+  LFamily: String;
+begin
+  if AClass = nil then
+  begin
+    raise EArgumentException.Create('Missing stop provider class');
+  end;
+  LFamily := AClass.Family;
+  if (LFamily = '') or (Length(LFamily) > MaximumTrustName) or
+    (Pos('@', LFamily) <> 0) or (Trim(LFamily) <> LFamily) then
+  begin
+    raise EArgumentException.Create('Invalid stop provider family');
+  end;
+  EnterCriticalSection(FLock);
+  try
+    if FindUnlocked(LFamily) <> nil then
+    begin
+      raise EArgumentException.Create('Duplicate stop provider family ' + LFamily);
+    end;
+    SetLength(FClasses, Length(FClasses) + 1);
+    FClasses[High(FClasses)] := AClass;
+  finally
+    LeaveCriticalSection(FLock);
+  end;
+end;
+
+function TStopProviderRegistry.Require(const AFamily: String): TStopProviderClass;
+begin
+  EnterCriticalSection(FLock);
+  try
+    Result := FindUnlocked(AFamily);
+    if Result = nil then
+    begin
+      raise EArgumentException.Create('Unknown stop provider ' + AFamily);
+    end;
+  finally
+    LeaveCriticalSection(FLock);
+  end;
+end;
+
+function TStopProviderRegistry.Instantiate(const AFamily: String): IStopProvider;
+begin
+  Result := Require(AFamily).Create;
+end;
+
+class function TLearnedStopProvider.Family: String;
 begin
   Result := 'learned';
 end;
@@ -268,7 +414,7 @@ begin
   AVote.StopChance := AStep.Choice.StopChance;
 end;
 
-function TCloudStopProvider.Name: String;
+class function TCloudStopProvider.Family: String;
 begin
   Result := 'cloud';
 end;
@@ -296,12 +442,12 @@ end;
 
 function LearnedStopProvider: IStopProvider;
 begin
-  Result := TLearnedStopProvider.Create;
+  Result := StopProviders.Instantiate(TLearnedStopProvider.Family);
 end;
 
 function CloudStopProvider: IStopProvider;
 begin
-  Result := TCloudStopProvider.Create;
+  Result := StopProviders.Instantiate(TCloudStopProvider.Family);
 end;
 
 function TStopPolicy.GetCount: Integer;
@@ -479,6 +625,7 @@ var
   LIndex: Integer;
   LMass: Double;
   LParent: IStopState;
+  LHasBoundaryEvidence: Boolean;
   LScale: Double;
   LSum: Double;
   LSuppressedUnion: TByteMask256;
@@ -506,6 +653,7 @@ begin
   SetLength(AChildren, APolicy.Count);
   SetLength(ADecision.Votes, APolicy.Count);
   LScale := 0;
+  LHasBoundaryEvidence := False;
   LHasRequireStop := False;
   LHasForbidStop := False;
   LHasConflict := False;
@@ -599,6 +747,8 @@ begin
       begin
         LScale := Max(LScale, APolicy.FProviders[LIndex].Weight);
         LHasPositiveEvidence := True;
+        LHasBoundaryEvidence := LHasBoundaryEvidence or
+          APolicy.FProviders[LIndex].BoundaryProvider;
       end;
     end;
     case LVote.Directive of
@@ -667,6 +817,16 @@ begin
   begin
     LMass := 0;
     LSum := 0;
+    { When all boundary providers abstain and no calibration exists,
+      treat each observation of the link as one prior trial. Energy
+      still adjusts the estimate, especially for rarely seen links. }
+    if APolicy.UseLearnedPrior and (APolicy.Trust = nil) and
+      not LHasBoundaryEvidence and (AStep.Choice.Link.Support > 0) then
+    begin
+      LScale := Max(Double(AStep.Choice.Link.Support), LScale);
+      LMass := AStep.Choice.Link.Support / LScale;
+      LSum := ADecision.Learned * LMass;
+    end;
     for LIndex := 0 to APolicy.Count - 1 do
     begin
       LVote := ADecision.Votes[LIndex];
@@ -721,5 +881,13 @@ begin
     end;
   end;
 end;
+
+initialization
+  GStopProviders := TStopProviderRegistry.Create;
+  StopProviders.RegisterProvider(TLearnedStopProvider);
+  StopProviders.RegisterProvider(TCloudStopProvider);
+
+finalization
+  GStopProviders.Free;
 
 end.

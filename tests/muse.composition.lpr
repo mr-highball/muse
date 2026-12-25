@@ -184,7 +184,7 @@ end;
 
 function OptionsFor(const AMode: TMode; const ASeed: Cardinal): TGenerationOptions;
 begin
-  Result := DefaultGenerationOptions;
+  Result := BaselineGenerationOptions;
   Result.Seed := ASeed;
   Result.MaxBytes := 32;
   Result.Lookup.Probes := 128;

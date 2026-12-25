@@ -11,10 +11,13 @@ LOptions.Seed := 42;
 LReply := Generate(LReader, LPrompt, LPriorFrames, LOptions);
 ```
 
-Use [stop providers](stopping.md) to compare local stopping, Bia's adaptive
-energy, unfinished cloud sequences or a weighted blend. `GenerateWithStopping`
-and `ContinueGraphWithStopping` adjust the stop and continuation probabilities
-before path selection. Ordinary calls keep the learned behavior below.
+The [default ensemble](stopping.md#default-policy-and-provider-registry)
+adjusts stop and continuation probabilities before WFC selects a path.
+`Generate`, `ContinueGraph` and context/session entry points all use
+`DefaultGenerationPolicy(LReader, LOptions)`. For a custom policy or a trace,
+pass the policy directly to `GenerateWithStopping` or `ContinueGraphWithStopping`.
+An explicit policy replaces the default. `BaselineGenerationOptions` reproduces
+the original provider-free, islands-only comparison for native experiments.
 
 ## Free generation
 

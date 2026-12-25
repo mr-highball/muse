@@ -471,7 +471,7 @@ begin
   LCloud := JsGetObj(AObj, 'cloud_lookup');
   if LCloud <> nil then
   begin
-    Result.CloudEnabled := JsGetBool(LCloud, 'enabled', False);
+    Result.CloudEnabled := JsGetBool(LCloud, 'enabled', Result.CloudEnabled);
     Result.CloudProbes := Integer(JsGetInt(LCloud, 'probes',
       Result.CloudProbes));
     Result.CloudClouds := Integer(JsGetInt(LCloud, 'clouds',
@@ -480,9 +480,12 @@ begin
       Result.CloudTransitions));
     Result.CloudMaxActiveStates := Integer(JsGetInt(LCloud,
       'max_active_states', Result.CloudMaxActiveStates));
-    Result.CloudUseSpatialBias := JsGetBool(LCloud, 'use_spatial_bias', False);
-    Result.CloudUseInCollapse := JsGetBool(LCloud, 'use_in_collapse', False);
-    Result.CloudUseScoring := JsGetBool(LCloud, 'use_scoring', False);
+    Result.CloudUseSpatialBias := JsGetBool(LCloud, 'use_spatial_bias',
+      Result.CloudUseSpatialBias);
+    Result.CloudUseInCollapse := JsGetBool(LCloud, 'use_in_collapse',
+      Result.CloudUseInCollapse);
+    Result.CloudUseScoring := JsGetBool(LCloud, 'use_scoring',
+      Result.CloudUseScoring);
   end;
 end;
 

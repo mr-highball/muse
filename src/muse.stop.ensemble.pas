@@ -14,6 +14,21 @@ interface
 uses
   muse.termination;
 
+type
+  TDefaultBiaVariant = record
+    InitialEnergy: Double;
+    ByteCost: Double;
+    RechargeDecay: Double;
+    Weight: Double;
+  end;
+
+const
+  DefaultBiaVariants: array[0..1] of TDefaultBiaVariant = (
+    (InitialEnergy: 0.5; ByteCost: 1.0; RechargeDecay: 0.2; Weight: 0.5),
+    (InitialEnergy: 1.5; ByteCost: 1.0; RechargeDecay: 0.7; Weight: 0.5)
+  );
+
+function DefaultStoppingPolicy: TStopPolicy;
 procedure AddAllWinnerProviders(var APolicy: TStopPolicy;
   const AWeight: Double = 1.0);
 procedure AddWinnerProvidersWithWeights(var APolicy: TStopPolicy;
@@ -34,6 +49,27 @@ uses
   muse.stop.petri,
   muse.stop.pid,
   muse.stop.vacuum;
+
+function DefaultStoppingPolicy: TStopPolicy;
+var
+  LBia: TBiaOptions;
+  LVariant: TDefaultBiaVariant;
+begin
+  { Keep the calibrated membership stable when another provider unit is
+    linked. Both instances draw from a single unit of Bia family weight. }
+  Result := Default(TStopPolicy);
+  Result.AllowSoftDirectives := True;
+  Result.UseLearnedPrior := True;
+  LBia := DefaultBiaOptions;
+  for LVariant in DefaultBiaVariants do
+  begin
+    LBia.InitialEnergy := LVariant.InitialEnergy;
+    LBia.ByteCost := LVariant.ByteCost;
+    LBia.RechargeDecay := LVariant.RechargeDecay;
+    AddStopProvider(Result, BiaProvider(LBia), LVariant.Weight);
+  end;
+  AddAllWinnerProviders(Result);
+end;
 
 procedure CheckNonNegativeWeight(const AWeight: Double; const AName: String);
 begin

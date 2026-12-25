@@ -15,7 +15,8 @@ uses
   Classes,
   SysUtils,
   SyncObjs,
-  muse.model;
+  muse.model,
+  muse.trust;
 
 const
   ArgoFormatVersion = 2;
@@ -23,6 +24,7 @@ const
   ArgoIslandV4FormatVersion = 4;
   ArgoCloudV4FormatVersion = 4;
   ArgoIndexPageEntries = 64;
+  ArgoStoppingTrustFile = 'adaptive-soft-v1.trust';
 
 type
   TArgoObjectKind = (aokManifest, aokIndexPage, aokIsland, aokCloudPack);
@@ -126,7 +128,7 @@ type
       out AError: String): Boolean; static;
   end;
 
-  TArgoStore = class(TMuseReader)
+  TArgoStore = class(TCalibratedReader)
   private
     type
       TObjectRef = record
@@ -301,6 +303,7 @@ uses
   DateUtils,
   argo.hash,
   argo.identifiers,
+  muse.trust.store,
   muse.lifecycle.lock;
 
 const
@@ -3520,6 +3523,8 @@ class function TArgoWriter.RemoveRevision(const ARoot,
 var
   LLease: TLifecycleLease;
   LPath: String;
+  LRetired: String;
+  LTrust: String;
 begin
   AError := '';
   if not IsArgoIdentifier(ARevisionID) then
@@ -3540,11 +3545,28 @@ begin
     end;
     Exit(False);
   end;
+  { A policy can hold its paged file longer than the reader. If Windows
+    still locks it, leave the manifest and the entire revision intact. }
+  LTrust := Combine(RevisionDir(ARoot, ARevisionID), ArgoStoppingTrustFile);
+  LRetired := LTrust + '.retired';
+  if FileExists(LTrust) and not RenameFile(LTrust, LRetired) then
+  begin
+    AError := 'Could not retire Argo revision stopping trust';
+    Exit(False);
+  end;
   LPath := ManifestFile(ARoot, ARevisionID);
   if (not FileExists(LPath)) or DeleteFile(LPath) then
   begin
+    if FileExists(LRetired) then
+    begin
+      DeleteFile(LRetired);
+    end;
     RemoveDir(RevisionDir(ARoot, ARevisionID));
     Exit(True);
+  end;
+  if FileExists(LRetired) then
+  begin
+    RenameFile(LRetired, LTrust);
   end;
   AError := 'Could not remove Argo revision manifest';
   Result := False;
@@ -4487,8 +4509,32 @@ end;
 
 constructor TArgoStore.Create(const ARoot, ARevisionID: String;
   const ACacheCapacity: Integer);
+var
+  LPath: String;
+  LTrust: ITrustGraph;
 begin
   Create(ARevisionID, TLocalTransport.Create(ARoot), ACacheCapacity);
+  if FOpenStatus <> rsReady then
+  begin
+    Exit;
+  end;
+  { Only local revision directories supply this optional, paged profile.
+    Never accept a path from a prompt, remote peer or service request. }
+  LPath := Combine(RevisionDir(ARoot, ARevisionID), ArgoStoppingTrustFile);
+  if FileExists(LPath) then
+  begin
+    try
+      LTrust := OpenTrustGraph(LPath);
+      CheckTrustRevision(LTrust, FModelID, FRevisionID);
+      FStoppingTrust := LTrust;
+    except
+      on LException: Exception do
+      begin
+        FOpenStatus := rsDamaged;
+        FError := 'Invalid revision stopping trust: ' + LException.Message;
+      end;
+    end;
+  end;
 end;
 
 constructor TArgoStore.Create(const ARevisionID: String;
@@ -4533,6 +4579,7 @@ destructor TArgoStore.Destroy;
 var
   LError: String;
 begin
+  FStoppingTrust := nil;
   if Assigned(FPinTransport) and (FPinToken <> '') then
   begin
     FPinTransport.ReleaseRevisionPin(FPinToken, LError);

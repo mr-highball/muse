@@ -12,7 +12,8 @@ unit muse.bia;
 interface
 
 uses
-  muse.termination;
+  muse.termination,
+  muse.topology;
 
 type
   TBiaReading = record
@@ -45,8 +46,28 @@ type
     UseKirchhoffObservability: Boolean;
   end;
 
+  TBiaProvider = class(TStopProviderBase, IStopConfiguration,
+    IStopPrefixFluxProvider)
+  private
+    FOptions: TBiaOptions;
+    function PopulationScale(const ACount: Cardinal): Double;
+    function ItemPower(const AItem: TTopologyItem;
+      const AReading: TBiaReading): Double;
+  public
+    constructor Create; overload; override;
+    constructor Create(const AOptions: TBiaOptions); reintroduce;
+      overload; virtual;
+    class function Family: String; override;
+    function ConfigurationKey: String;
+    function NeedsTopology: Boolean; override;
+    procedure Evaluate(const AStep: TStopStep; const AParent: IStopState;
+      out AChild: IStopState; out AVote: TStopVote); override;
+  end;
+  TBiaProviderClass = class of TBiaProvider;
+
 function BiaReading(const AVote: TStopVote): TBiaReading;
 function DefaultBiaOptions: TBiaOptions;
+procedure ValidateBiaOptions(const AOptions: TBiaOptions);
 function BiaProvider: IStopProvider; overload;
 function BiaProvider(const AOptions: TBiaOptions): IStopProvider; overload;
 
@@ -55,8 +76,7 @@ implementation
 uses
   Math,
   SysUtils,
-  fpsha256,
-  muse.topology;
+  fpsha256;
 
 const
   CEnergyEpsilon = 1.0e-12;
@@ -112,22 +132,6 @@ type
   end;
   TBiaCandidates = array of TBiaCandidate;
 
-  TBiaProvider = class(TInterfacedObject, IStopProvider, IStopConfiguration,
-    IStopPrefixFluxProvider)
-  private
-    FOptions: TBiaOptions;
-    function PopulationScale(const ACount: Cardinal): Double;
-    function ItemPower(const AItem: TTopologyItem;
-      const AReading: TBiaReading): Double;
-  public
-    constructor Create(const AOptions: TBiaOptions);
-    function Name: String;
-    function ConfigurationKey: String;
-    function NeedsTopology: Boolean;
-    procedure Evaluate(const AStep: TStopStep; const AParent: IStopState;
-      out AChild: IStopState; out AVote: TStopVote);
-  end;
-
 constructor TBiaDetails.Create(const AReading: TBiaReading);
 begin
   inherited Create;
@@ -178,7 +182,7 @@ begin
   Result.UseKirchhoffObservability := False;
 end;
 
-procedure CheckOptions(const AOptions: TBiaOptions);
+procedure ValidateBiaOptions(const AOptions: TBiaOptions);
 begin
   if IsNan(AOptions.InitialEnergy) or IsInfinite(AOptions.InitialEnergy) or
       IsNan(AOptions.ByteCost) or IsInfinite(AOptions.ByteCost) or
@@ -219,12 +223,13 @@ end;
 
 function BiaProvider: IStopProvider;
 begin
-  Result := BiaProvider(DefaultBiaOptions);
+  Result := StopProviders.Instantiate(TBiaProvider.Family);
 end;
 
 function BiaProvider(const AOptions: TBiaOptions): IStopProvider;
 begin
-  Result := TBiaProvider.Create(AOptions);
+  Result := TBiaProviderClass(
+    StopProviders.Require(TBiaProvider.Family)).Create(AOptions);
 end;
 
 constructor TBiaState.Create(const AEnergy: Double; const AParent: IBiaState;
@@ -291,14 +296,19 @@ begin
   Result := False;
 end;
 
+constructor TBiaProvider.Create;
+begin
+  Create(DefaultBiaOptions);
+end;
+
 constructor TBiaProvider.Create(const AOptions: TBiaOptions);
 begin
   inherited Create;
-  CheckOptions(AOptions);
+  ValidateBiaOptions(AOptions);
   FOptions := AOptions;
 end;
 
-function TBiaProvider.Name: String;
+class function TBiaProvider.Family: String;
 begin
   Result := 'bia';
 end;
@@ -597,5 +607,8 @@ begin
   AChild := TBiaState.Create(LReading.EnergyAfter, LBiaParent, LChanges,
     LCreditCount);
 end;
+
+initialization
+  StopProviders.RegisterProvider(TBiaProvider);
 
 end.

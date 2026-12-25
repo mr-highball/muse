@@ -420,7 +420,7 @@ var
 begin
   LRun := Default(TExperiment);
   LStart := GetTickCount64;
-  LRun.Options := DefaultGenerationOptions;
+  LRun.Options := BaselineGenerationOptions;
   LRun.Options.Lookup.Islands := AIslands;
   LRun.Options.CloudLookup := DefaultCloudLookupLimits;
   if AIslands = 16 then

@@ -97,6 +97,10 @@ nonnegative integer `byte_length` (or `reply_byte_length`).
 - Any missing, negative, non-integer or mismatched `byte_length`, or invalid
   Base64 string, is rejected cleanly with `400 Bad Request`
   (`status: "invalid_request"`) before invoking inference or mutating state.
+- New and continued turns use [the default ensemble](stopping.md#default-policy-and-provider-registry)
+  with the [calibration](trust.md#calibrating-the-default) of the pinned
+  revision. Native and HTTP service requests share the same policy. Opening
+  browser options preserves the initial Cloud WFC settings until edited.
 - Every generation request binds an exact `model_id` and `revision_id`; a
   missing revision returns `404 Not Found` (`status: "not_found"`) and never
   falls back silently to a default revision.

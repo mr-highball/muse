@@ -215,7 +215,7 @@ var
 begin
   LReader := TMemoryModelReader.Create('stop-chain', 'v1', ChainModel, 8);
   try
-    LOptions := DefaultGenerationOptions;
+    LOptions := BaselineGenerationOptions;
     LBase := Generate(LReader, 'A', nil, LOptions);
     LPolicy := EmptyPolicy;
     LEmpty := GenerateWithStopping(LReader, 'A', nil, LOptions, LPolicy,
@@ -247,7 +247,7 @@ begin
   LReader := TMemoryModelReader.Create('stop-empty', 'v1', EmptyModel, 8);
   try
     LEmpty := GenerateWithStopping(LReader, 'Z', nil,
-      DefaultGenerationOptions, LPolicy, LTrace);
+      BaselineGenerationOptions, LPolicy, LTrace);
     Check(LEmpty.HasCandidate and (LEmpty.Output = '') and
       (LEmpty.Reason = grComplete),
       'Explicit empty answer was confused with no candidate');
@@ -269,7 +269,7 @@ begin
   LReader := TMemoryModelReader.Create('stop-intervention', 'v1',
     ChainModel, 8);
   try
-    LOptions := DefaultGenerationOptions;
+    LOptions := BaselineGenerationOptions;
     LBase := Generate(LReader, 'A', nil, LOptions);
     Check(LBase.Output = 'BCD', 'Frozen control chain changed');
 
@@ -303,7 +303,7 @@ begin
       LTrace);
     Check(Length(LExplored.Output) <= 2,
       'Stopping provider bypassed the byte limit');
-    LOptions := DefaultGenerationOptions;
+    LOptions := BaselineGenerationOptions;
     LOptions.MaxRounds := 1;
     LExplored := GenerateWithStopping(LReader, 'A', nil, LOptions, LPolicy,
       LTrace);
@@ -330,9 +330,9 @@ begin
   LReader := TMemoryModelReader.Create('stop-blend', 'v1', ChainModel, 8);
   try
     LReplyA := GenerateWithStopping(LReader, 'A', nil,
-      DefaultGenerationOptions, LPolicy, LTraceA);
+      BaselineGenerationOptions, LPolicy, LTraceA);
     LReplyB := GenerateWithStopping(LReader, 'A', nil,
-      DefaultGenerationOptions, LPolicy, LTraceB);
+      BaselineGenerationOptions, LPolicy, LTraceB);
     Check((Length(LTraceA.Steps) > 0) and
       (Length(LTraceA.Steps[0].Votes) = 2),
       'Blend did not preserve both provider votes');
@@ -409,7 +409,7 @@ begin
   LIslands[1].Links[0].Stops := 1;
   LReader := TMemoryModelReader.Create('stop-activation', 'v1', LIslands, 1);
   try
-    LOptions := DefaultGenerationOptions;
+    LOptions := BaselineGenerationOptions;
     LOptions.Lookup.Depth := 1;
     LPower := DefaultBiaOptions;
     LPower.InitialEnergy := 0;
@@ -496,7 +496,7 @@ begin
   LReaderLarge := TMemoryModelReader.Create('adaptive-large', 'v1',
     WithInactiveIslands(ChainModel, 1000), 1);
   try
-    LOptions := DefaultGenerationOptions;
+    LOptions := BaselineGenerationOptions;
     LOptions.Lookup.Depth := 1;
     LPower := DefaultBiaOptions;
     LPower.InitialEnergy := 0;
@@ -528,14 +528,14 @@ var
 begin
   LReader := TMemoryModelReader.Create('stop-binary', 'v1', BinaryModel, 8);
   try
-    LBase := Generate(LReader, #$00, nil, DefaultGenerationOptions);
+    LBase := Generate(LReader, #$00, nil, BaselineGenerationOptions);
     LPolicy := EmptyPolicy;
     AddStopProvider(LPolicy, BiaProvider);
     Check(LPolicy.IsPrefixFluxProvider(0) and
       not LPolicy.IsBoundaryProvider(0),
       'Bia provider capabilities were not registered explicitly');
     LReply := GenerateWithStopping(LReader, #$00, nil,
-      DefaultGenerationOptions, LPolicy, LTrace);
+      BaselineGenerationOptions, LPolicy, LTrace);
     Check(LReply.HasCandidate and (Length(LReply.Output) > 0),
       'Bia lost an opaque-byte candidate');
     Check((Length(LTrace.Steps) = Length(LReply.Nodes)) and

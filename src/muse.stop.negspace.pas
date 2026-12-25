@@ -79,18 +79,21 @@ type
     function Reading: TNegSpaceReading;
   end;
 
-  TNegativeSpaceStopProvider = class(TInterfacedObject, IStopProvider,
+  TNegativeSpaceStopProvider = class(TStopProviderBase,
     IStopConfiguration, IStopBoundaryProvider)
   private
     FOptions: TNegSpaceStopOptions;
   public
-    constructor Create(const AOptions: TNegSpaceStopOptions);
-    function Name: String;
+    constructor Create; overload; override;
+    constructor Create(const AOptions: TNegSpaceStopOptions); reintroduce;
+      overload; virtual;
+    class function Family: String; override;
     function ConfigurationKey: String;
-    function NeedsTopology: Boolean;
+    function NeedsTopology: Boolean; override;
     procedure Evaluate(const AStep: TStopStep; const AParent: IStopState;
-      out AChild: IStopState; out AVote: TStopVote);
+      out AChild: IStopState; out AVote: TStopVote); override;
   end;
+  TNegativeSpaceStopProviderClass = class of TNegativeSpaceStopProvider;
 
 function ClampUnit(const AValue: Double): Double;
 begin
@@ -256,13 +259,19 @@ end;
 
 function NegativeSpaceStopProvider: IStopProvider;
 begin
-  Result := NegativeSpaceStopProvider(DefaultNegSpaceStopOptions);
+  Result := StopProviders.Instantiate(TNegativeSpaceStopProvider.Family);
 end;
 
 function NegativeSpaceStopProvider(
   const AOptions: TNegSpaceStopOptions): IStopProvider;
 begin
-  Result := TNegativeSpaceStopProvider.Create(AOptions);
+  Result := TNegativeSpaceStopProviderClass(
+    StopProviders.Require(TNegativeSpaceStopProvider.Family)).Create(AOptions);
+end;
+
+constructor TNegativeSpaceStopProvider.Create;
+begin
+  Create(DefaultNegSpaceStopOptions);
 end;
 
 constructor TNegativeSpaceStopProvider.Create(
@@ -273,7 +282,7 @@ begin
   FOptions := AOptions;
 end;
 
-function TNegativeSpaceStopProvider.Name: String;
+class function TNegativeSpaceStopProvider.Family: String;
 begin
   Result := 'negspace';
 end;
@@ -551,5 +560,8 @@ begin
   LReading.WitnessedBytes := AVote.WitnessedBytes;
   AVote.Details := TNegSpaceDetails.Create(LReading);
 end;
+
+initialization
+  StopProviders.RegisterProvider(TNegativeSpaceStopProvider);
 
 end.

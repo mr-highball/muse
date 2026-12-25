@@ -2,7 +2,8 @@
 
 Argo stores an immutable Muse revision as a small manifest and independently
 verified objects. `TArgoStore` opens one exact revision and implements
-`TMuseReader`. Opening reads the manifest only. A span or island lookup then
+`TMuseReader`. Opening reads the manifest and, when present, the local
+calibration header and page directory. A span or island lookup then
 reads the relevant index root, one bounded leaf page and, for an island, one
 bounded island-pack artifact.
 
@@ -12,7 +13,12 @@ terminal links. Acceptance cannot exceed the cloud's stop count and
 empty acceptance cannot exceed all acceptance. The writer rejects v4-only
 island evidence on a legacy record that would omit it. Older v2 and v3
 revisions remain readable. A [provider trust graph](trust.md) is a separate
-artifact pinned to the model and revision.
+artifact pinned to the model and revision. The optional local file lives
+at `revisions/<revision>/adaptive-soft-v1.trust`. Its absence starts the
+ensemble without learned weights. Invalid headers and foreign identities
+fail the open. The reader pins one graph for its lifetime. Trust pages are
+verified on demand. The model object transport does not ship this file.
+Retiring the revision also removes its local calibration.
 
 ## Layout and identity
 

@@ -66,6 +66,26 @@ begin
   Check(AState.NeedsModelSwitchPrompt('a', 'rev1'), 'Populated chat lost its switch prompt');
 end;
 
+procedure CheckGenerationDefaults;
+var
+  LOptions: TBrowserGenOptions;
+begin
+  LOptions := DefaultBrowserGenOptions;
+  Check((LOptions.Seed = 42) and (LOptions.MaxRounds = 16) and
+    (LOptions.MaxBytes = 256) and (LOptions.MaxBacktracks = 64),
+    'Browser scalar generation defaults differ from the native service');
+  Check((LOptions.LookupProbes = 1024) and
+    (LOptions.LookupIslands = 64) and (LOptions.LookupLinks = 4096) and
+    (LOptions.LookupDepth = 3),
+    'Browser island lookup defaults differ from the native service');
+  Check(LOptions.CloudEnabled and (LOptions.CloudProbes = 256) and
+    (LOptions.CloudClouds = 32) and (LOptions.CloudTransitions = 128) and
+    (LOptions.CloudMaxActiveStates = 16) and
+    LOptions.CloudUseScoring and LOptions.CloudUseInCollapse and
+    (not LOptions.CloudUseSpatialBias),
+    'Browser default options do not select Cloud WFC');
+end;
+
 procedure CheckLearningInputs(const AState: TMuseBrowserState);
 var
   LDiff: TBrowserCollectionDiff;
@@ -99,6 +119,7 @@ var
   LAccount: TBrowserAccount;
   LState: TMuseBrowserState;
 begin
+  CheckGenerationDefaults;
   LState := TMuseBrowserState.Create;
   try
     LAccount := Default(TBrowserAccount);

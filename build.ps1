@@ -18,7 +18,7 @@ param(
     'edit', 'editcompare', 'accounts', 'harness',
     'grounding', 'biapower', 'stopproviders', 'stopcontext',
     'feedback', 'trustfeed', 'trustcollapse', 'trusthistory', 'truststore',
-    'stopstack', 'stopcounts', 'stopvotes', 'stopframes'
+    'stopstack', 'stopcounts', 'stopvotes', 'stopframes', 'stopdefaults'
   )
 )
 
@@ -100,7 +100,7 @@ try {
       }
       { $_ -in 'argo', 'routing', 'collapse', 'benchmark', 'learnedpaths',
           'transforms', 'edit', 'editcompare', 'editdiscover', 'historystop',
-          'trusthistory', 'truststore', 'stopstack' } {
+          'trusthistory', 'truststore', 'stopstack', 'stopdefaults' } {
         & $executable "$run/$test"
       }
       'sessions' {

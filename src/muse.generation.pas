@@ -26,6 +26,9 @@ type
     Mask: TBridgeMask;
     CloudLookup: TCloudLookupLimits;
     CloudMask: TCloudMask;
+    { A native comparison override for one call, like an explicit policy.
+      Service requests and stored context options do not carry policies. }
+    BaselineStopping: Boolean;
   end;
 
   TGenerationReason = (grNoEvidence, grComplete, grBudget, grContradiction,
@@ -76,6 +79,9 @@ type
   end;
 
 function DefaultGenerationOptions: TGenerationOptions;
+function BaselineGenerationOptions: TGenerationOptions;
+function DefaultGenerationPolicy(const AReader: TMuseReader;
+  const AOptions: TGenerationOptions): TStopPolicy;
 function Generate(const AReader: TMuseReader; const APrompt: RawByteString;
   const AHistory: TMuseSpans; const AOptions: TGenerationOptions): TReplyGraph;
 function GenerateWithStopping(const AReader: TMuseReader; const APrompt: RawByteString;
@@ -101,6 +107,7 @@ uses
   muse.evaluation,
   muse.topology,
   muse.trust,
+  muse.stop.ensemble,
   muse.internal.collapse;
 
 function DefaultGenerationOptions: TGenerationOptions;
@@ -111,6 +118,28 @@ begin
   Result.MaxBytes := 256;
   Result.MaxBacktracks := 64;
   Result.Lookup := DefaultLookupLimits;
+  Result.CloudLookup := DefaultCloudLookupLimits;
+end;
+
+function BaselineGenerationOptions: TGenerationOptions;
+begin
+  Result := DefaultGenerationOptions;
+  Result.CloudLookup := Default(TCloudLookupLimits);
+  Result.BaselineStopping := True;
+end;
+
+function DefaultGenerationPolicy(const AReader: TMuseReader;
+  const AOptions: TGenerationOptions): TStopPolicy;
+begin
+  if AOptions.BaselineStopping then
+  begin
+    Exit(Default(TStopPolicy));
+  end;
+  Result := DefaultStoppingPolicy;
+  if AReader is TCalibratedReader then
+  begin
+    Result.Trust := TCalibratedReader(AReader).StoppingTrust;
+  end;
 end;
 
 function HasTarget(const AActive: TActivation; const AId: Cardinal): Boolean;
@@ -1601,7 +1630,7 @@ var
   LTrace: TStopTrace;
 begin
   Result := GenerateWithStopping(AReader, APrompt, AHistory, AOptions,
-    Default(TStopPolicy), LTrace);
+    DefaultGenerationPolicy(AReader, AOptions), LTrace);
 end;
 
 function GenerateWithStopping(const AReader: TMuseReader; const APrompt: RawByteString;
@@ -3832,7 +3861,7 @@ var
   LTrace: TStopTrace;
 begin
   Result := ContinueGraphWithStopping(AReader, APrompt, AHistory, AOptions, APrior,
-    Default(TStopPolicy), LTrace);
+    DefaultGenerationPolicy(AReader, AOptions), LTrace);
 end;
 
 function ContinueGraphWithStopping(const AReader: TMuseReader; const APrompt: RawByteString;

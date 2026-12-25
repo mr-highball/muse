@@ -62,7 +62,7 @@ const
 
 function MakeModeOptions(const AMode: TCompareMode): TGenerationOptions;
 begin
-  Result := DefaultGenerationOptions;
+  Result := BaselineGenerationOptions;
   Result.Seed := 42;
   Result.Lookup.Islands := 128;
   Result.MaxBytes := 32;
@@ -940,7 +940,7 @@ begin
     16, 0);
   LReader := TMemoryModelReader.Create('useful-repeats', 'v1', LIslands, 16);
   try
-    LOpts := DefaultGenerationOptions;
+    LOpts := BaselineGenerationOptions;
     LOpts.Lookup.Islands := 256;
     LOpts.MaxBytes := 64;
     LOpts.MaxRounds := 64;
@@ -1033,7 +1033,7 @@ begin
   LModel.Clouds[0].Members[1].Weight := 1000000;
   LReader := TMemoryModelReader.Create('unrel-1b', 'v1', LModel, 16);
   try
-    LOpts := DefaultGenerationOptions;
+    LOpts := BaselineGenerationOptions;
     LOpts.MaxBytes := 16;
     LOpts.MaxRounds := 16;
     LOpts.CloudLookup := Default(TCloudLookupLimits);
@@ -1075,7 +1075,7 @@ begin
   AddLink(LModel.Islands[4], 6, 'abcabcabc', 10, 0, 10);
   LReader := TMemoryModelReader.Create('unrel-3b', 'v1', LModel, 16);
   try
-    LOpts := DefaultGenerationOptions;
+    LOpts := BaselineGenerationOptions;
     LOpts.MaxBytes := 16;
     LOpts.MaxRounds := 16;
     LBase3B := Generate(LReader, 'S', nil, LOpts);

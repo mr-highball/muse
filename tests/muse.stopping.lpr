@@ -364,7 +364,7 @@ var
   LGraph: TReplyGraph;
 begin
   Result := Default(TOutcome);
-  LOptions := DefaultGenerationOptions;
+  LOptions := BaselineGenerationOptions;
   LOptions.Seed := 42;
   LOptions.MaxBytes := ByteLimit;
   LOptions.MaxRounds := ByteLimit;

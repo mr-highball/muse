@@ -132,7 +132,7 @@ end;
 
 function TrialOptions: TGenerationOptions;
 begin
-  Result := DefaultGenerationOptions;
+  Result := BaselineGenerationOptions;
   Result.Seed := 42;
   Result.MaxBytes := 32;
   Result.MaxRounds := 32;

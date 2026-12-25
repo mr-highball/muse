@@ -751,6 +751,7 @@ begin
     ASnapshot.Revision := AReader.Revision;
     ASnapshot.Graph := CopyReplyGraph(LGraph);
     ASnapshot.Options := AOptions;
+    ASnapshot.Options.BaselineStopping := False;
     ASnapshot.Reference := SnapshotReference(ASnapshot);
     ValidateSnapshot(ASnapshot);
     EncodeContextSnapshot(ASnapshot);
@@ -798,7 +799,7 @@ var
   LTrace: TStopTrace;
 begin
   Result := StartContextWithStopping(AReader, APrompt, AOptions,
-    Default(TStopPolicy), ASnapshot, ADiagnostic, LTrace);
+    DefaultGenerationPolicy(AReader, AOptions), ASnapshot, ADiagnostic, LTrace);
 end;
 
 function StartContextWithStopping(const AReader: TMuseReader;
@@ -821,7 +822,7 @@ var
   LTrace: TStopTrace;
 begin
   Result := ContinueContextWithStopping(AReader, APrompt, AOptions, APrior,
-    Default(TStopPolicy), ASnapshot, ADiagnostic, LTrace);
+    DefaultGenerationPolicy(AReader, AOptions), ASnapshot, ADiagnostic, LTrace);
 end;
 
 function ContinueContextWithStopping(const AReader: TMuseReader;
@@ -852,7 +853,8 @@ var
   LTrace: TStopTrace;
 begin
   Result := ContinueContextReferenceWithStopping(AReader, APrompt, AOptions,
-    AStore, AReference, Default(TStopPolicy), ASnapshot, ADiagnostic, LTrace);
+    AStore, AReference, DefaultGenerationPolicy(AReader, AOptions),
+    ASnapshot, ADiagnostic, LTrace);
 end;
 
 function ContinueContextReferenceWithStopping(const AReader: TMuseReader;
@@ -999,6 +1001,7 @@ begin
     ASnapshot.Revision := AReader.Revision;
     ASnapshot.Graph := CopyReplyGraph(LGraph);
     ASnapshot.Options := AOptions;
+    ASnapshot.Options.BaselineStopping := False;
     ASnapshot.NeutralRebind := ADiagnostic.NeutralRebind;
     ASnapshot.Reference := '';
     ASnapshot.Reference := SnapshotReference(ASnapshot);
@@ -1791,7 +1794,8 @@ function TContextSession.Continue(const AReader: TMuseReader;
 var
   LTrace: TStopTrace;
 begin
-  Result := ContinueWithStopping(AReader, APrompt, AOptions, Default(TStopPolicy),
+  Result := ContinueWithStopping(AReader, APrompt, AOptions,
+    DefaultGenerationPolicy(AReader, AOptions),
     ASnapshot, ADiagnostic, LTrace);
 end;
 

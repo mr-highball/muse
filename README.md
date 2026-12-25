@@ -9,6 +9,13 @@ harness ([docs/browser.md](docs/browser.md), built via `./build-browser.ps1`
 and hosted same-origin by `muse.serviced --web-root`), and the
 [draft integrated experiment report](docs/experiment-report.md) (M20).
 
+Generation uses Cloud WFC with two adaptive Bia instances and five soft
+boundary voters. The API, sessions, service, browser and trial CLI share
+the [default policy](docs/stopping.md#default-policy-and-provider-registry).
+Local Argo readers automatically load a matching revision's [trained
+trust graph](docs/trust.md#calibrating-the-default). Use
+`muse.stoptrial providers` to list the linked provider classes.
+
 ## Where to start a review
 
 [The pipeline test](tests/muse.pipeline.lpr) is the shortest end-to-end example.
@@ -27,7 +34,7 @@ process has no training input.
 | P02 | [Learned history stopping and run controls](docs/generation.md) | `historystop` (opt.) |
 | P02 / M09 | [Bia energy and pluggable stop providers](docs/stopping.md) | `grounding,biapower,stopproviders,stopcontext` |
 | P02 / M09 | [Blind training and trust for provider configurations](docs/trust.md) | `feedback,trustfeed,trustcollapse,trusthistory,truststore` |
-| P02 / M09 | [Six stop providers, training and comparison](docs/stop-review.md) | `stopstack,stopvotes,stopcounts,stopframes` |
+| P02 / M09 | [Six stop providers, training and comparison](docs/stop-review.md) | `stopstack,stopvotes,stopcounts,stopframes,stopdefaults` |
 | M07 | [Versioned Argo v2/v3/v4 manifests and cache](docs/argo.md) | `argo` |
 | M08 | [Adaptive graph retrieval](docs/lookup.md) | `routing` |
 | M09 | [Iterative collapse and partial replies](docs/generation.md) | `collapse` |
@@ -73,7 +80,7 @@ and resolves `fpc` from PATH. Set `FPC` or supply `-Compiler` to select
 another executable. The explicit parameter takes precedence. In a Git checkout
 the build checks the WFC revision against the repository's gitlink.
 
-The default build runs thirty-five native test programs (including `accounts`
+The default build runs thirty-six native test programs (including `accounts`
 and `harness`) with assertions, range, overflow and I/O checks, and compiles
 `muse.atlas`, `muse.stoptrial`, `muse.serviced` (including `--web-root` static hosting), and
 the peer tools (`argo.peer`, `argo.export-peer`). Use `-Rebuild` to recompile

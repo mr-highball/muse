@@ -279,7 +279,7 @@ var
   LOpts: TGenerationOptions;
   LGraph: TReplyGraph;
 begin
-  LOpts := DefaultGenerationOptions;
+  LOpts := BaselineGenerationOptions;
   LOpts.Seed := 42;
   LOpts.MaxBytes := 64;
   LOpts.MaxRounds := 64;

@@ -186,7 +186,7 @@ function MakeWfcOptions(const AIslandBudget: Integer = 128;
   const AMaxBytes: Integer = 32;
   const AMaxRounds: Integer = 32): TGenerationOptions;
 begin
-  Result := DefaultGenerationOptions;
+  Result := BaselineGenerationOptions;
   Result.Seed := 42;
   Result.Lookup.Islands := AIslandBudget;
   Result.MaxBytes := AMaxBytes;
@@ -2230,7 +2230,7 @@ begin
   LStore := PublishAndOpenArgo(PathJoin(ARoot, 's8-cap'), 's8-cap', 'v1',
     LModel, LDigest);
   try
-    LOpts := DefaultGenerationOptions;
+    LOpts := BaselineGenerationOptions;
     LOpts.Seed := 42;
     LOpts.Lookup.Islands := 1;
     LOpts.MaxBytes := 16;

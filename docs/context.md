@@ -5,6 +5,10 @@ model. A snapshot contains immutable authored bytes plus the actual reply graph
 that generation can continue. Sessions are only a convenience pointer to the
 latest snapshot; explicit snapshots remain the authoritative API.
 
+Ordinary turns use the [default ensemble](stopping.md#default-policy-and-provider-registry)
+and the pinned reader's calibration. A new model branch resolves its own
+weights. Explicit policies and native baseline selection are per-call
+overrides and never become inherited snapshot options.
 The [stop-provider variants](stopping.md) accept a per-turn policy and return
 its trace. The chosen graph persists as usual. Each new turn starts a fresh
 energy balance, including sibling branches restored from the same snapshot.

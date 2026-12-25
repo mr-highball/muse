@@ -64,18 +64,21 @@ type
     function Reading: TVacuumReading;
   end;
 
-  TVacuumStopProvider = class(TInterfacedObject, IStopProvider,
+  TVacuumStopProvider = class(TStopProviderBase,
     IStopConfiguration, IStopBoundaryProvider)
   private
     FOptions: TVacuumStopOptions;
   public
-    constructor Create(const AOptions: TVacuumStopOptions);
-    function Name: String;
+    constructor Create; overload; override;
+    constructor Create(const AOptions: TVacuumStopOptions); reintroduce;
+      overload; virtual;
+    class function Family: String; override;
     function ConfigurationKey: String;
-    function NeedsTopology: Boolean;
+    function NeedsTopology: Boolean; override;
     procedure Evaluate(const AStep: TStopStep; const AParent: IStopState;
-      out AChild: IStopState; out AVote: TStopVote);
+      out AChild: IStopState; out AVote: TStopVote); override;
   end;
+  TVacuumStopProviderClass = class of TVacuumStopProvider;
 
 function ClampUnit(const AValue: Double): Double;
 begin
@@ -171,12 +174,18 @@ end;
 
 function VacuumStopProvider: IStopProvider;
 begin
-  Result := VacuumStopProvider(DefaultVacuumStopOptions);
+  Result := StopProviders.Instantiate(TVacuumStopProvider.Family);
 end;
 
 function VacuumStopProvider(const AOptions: TVacuumStopOptions): IStopProvider;
 begin
-  Result := TVacuumStopProvider.Create(AOptions);
+  Result := TVacuumStopProviderClass(
+    StopProviders.Require(TVacuumStopProvider.Family)).Create(AOptions);
+end;
+
+constructor TVacuumStopProvider.Create;
+begin
+  Create(DefaultVacuumStopOptions);
 end;
 
 constructor TVacuumStopProvider.Create(const AOptions: TVacuumStopOptions);
@@ -186,7 +195,7 @@ begin
   FOptions := AOptions;
 end;
 
-function TVacuumStopProvider.Name: String;
+class function TVacuumStopProvider.Family: String;
 begin
   Result := 'vacuum';
 end;
@@ -506,5 +515,8 @@ begin
   LReading.Directive := sdSoft;
   AVote.Details := TVacuumDetails.Create(LReading);
 end;
+
+initialization
+  StopProviders.RegisterProvider(TVacuumStopProvider);
 
 end.

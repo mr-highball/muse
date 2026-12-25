@@ -2552,6 +2552,9 @@ begin
   if ARequest.UseOptions then
   begin
     LOptions := ARequest.Options;
+    { Service policy belongs to the pinned revision. Normalize native
+      requests to the same options as HTTP before checking idempotency. }
+    LOptions.BaselineStopping := False;
   end
   else
   begin
@@ -3115,6 +3118,7 @@ begin
   if ARequest.UseOptions then
   begin
     LOptions := ARequest.Options;
+    LOptions.BaselineStopping := False;
   end
   else
   begin

@@ -79,6 +79,8 @@ type
     CloudWeight: Double;
     Bia: TBiaOptions;
     BiaVariants: TBiaVariants;
+    Providers: TStringArray;
+    DefaultProfile: Boolean;
     EqualEnsemble: Boolean;
     HasWinnerFlags: Boolean;
     SoftWinners: Boolean;
@@ -241,7 +243,7 @@ begin
     begin
       LArg := ParamStr(LIndex);
       if (LArg <> '--history-file') and (LArg <> '--history-hex') and
-          (LArg <> '--bia-variant') then
+          (LArg <> '--bia-variant') and (LArg <> '--provider') then
       begin
         if LSeen.IndexOf(LArg) >= 0 then
         begin
@@ -258,6 +260,7 @@ begin
           (LArg = '--pid') or (LArg = '--negspace') or
           (LArg = '--petri') or (LArg = '--all-winners') or
           (LArg = '--equal-ensemble') or (LArg = '--soft-winners') or
+          (LArg = '--hard-winners') or (LArg = '--no-trust') or
           (LArg = '--bia-kirchhoff') then
       begin
         Continue;
@@ -268,7 +271,7 @@ begin
         Inc(LPromptCount);
       end
       else if (LArg <> '--weights') and (LArg <> '--winner-weights') and
-        (LArg <> '--bia-variant') and
+        (LArg <> '--bia-variant') and (LArg <> '--provider') and
         (LArg <> '--initial-energy') and
         (LArg <> '--byte-cost') and (LArg <> '--decay') and
         (LArg <> '--trust') and (LArg <> '--island-budget') and
@@ -307,6 +310,52 @@ begin
   end;
 end;
 
+function HasExplicitProviderComposition: Boolean;
+begin
+  Result := HasArgument('--weights') or
+    HasArgument('--winner-weights') or HasArgument('--bia-variant') or
+    HasArgument('--provider') or
+    HasArgument('--initial-energy') or HasArgument('--byte-cost') or
+    HasArgument('--decay') or HasArgument('--vacuum') or
+    HasArgument('--kirchhoff') or HasArgument('--pid') or
+    HasArgument('--negspace') or HasArgument('--petri') or
+    HasArgument('--all-winners') or HasArgument('--equal-ensemble');
+end;
+
+procedure ApplyDefaultTrialProfile;
+var
+  LIndex: Integer;
+  LVariant: TDefaultBiaVariant;
+begin
+  GConfig.LearnedWeight := 0;
+  GConfig.BiaWeight := 0;
+  GConfig.CloudWeight := 0;
+  SetLength(GConfig.BiaVariants, Length(DefaultBiaVariants));
+  for LIndex := 0 to High(DefaultBiaVariants) do
+  begin
+    LVariant := DefaultBiaVariants[LIndex];
+    GConfig.BiaVariants[LIndex].Options := DefaultBiaOptions;
+    GConfig.BiaVariants[LIndex].Options.Adaptive :=
+      not HasArgument('--fixed-power');
+    GConfig.BiaVariants[LIndex].Options.UseKirchhoffObservability :=
+      GConfig.BiaKirchhoff;
+    GConfig.BiaVariants[LIndex].Options.InitialEnergy := LVariant.InitialEnergy;
+    GConfig.BiaVariants[LIndex].Options.ByteCost := LVariant.ByteCost;
+    GConfig.BiaVariants[LIndex].Options.RechargeDecay := LVariant.RechargeDecay;
+    GConfig.BiaVariants[LIndex].Weight := LVariant.Weight;
+    GConfig.BiaVariants[LIndex].Specification :=
+      FloatToStr(LVariant.InitialEnergy, TFormatSettings.Invariant) + ',' +
+      FloatToStr(LVariant.ByteCost, TFormatSettings.Invariant) + ',' +
+      FloatToStr(LVariant.RechargeDecay, TFormatSettings.Invariant) + ',' +
+      FloatToStr(LVariant.Weight, TFormatSettings.Invariant);
+  end;
+  for LIndex := 0 to High(GConfig.WinnerWeights) do
+  begin
+    GConfig.WinnerWeights[LIndex] := 1.0;
+  end;
+  GConfig.HasWinnerFlags := True;
+end;
+
 function ParseBiaVariant(const AText: String): TBiaVariant;
 var
   LFields: TStringArray;
@@ -336,7 +385,7 @@ begin
   end;
   Result.Specification := AText;
   { Validate every profile before model or output access. }
-  BiaProvider(Result.Options);
+  ValidateBiaOptions(Result.Options);
 end;
 
 function ParseWinnerWeights(const AText: String): TWinnerWeights;
@@ -399,6 +448,7 @@ end;
 
 procedure LoadConfiguration;
 var
+  LDefaultProfile: Boolean;
   LIndex: Integer;
   LFirst: Integer;
   LSecond: Integer;
@@ -406,6 +456,19 @@ var
   LVariant: TBiaVariant;
 begin
   GConfig := Default(TTrialConfig);
+  if HasArgument('--soft-winners') and HasArgument('--hard-winners') then
+  begin
+    raise EArgumentException.Create(
+      'Choose either --soft-winners or --hard-winners');
+  end;
+  if HasArgument('--trust') and HasArgument('--no-trust') then
+  begin
+    raise EArgumentException.Create('Choose either --trust or --no-trust');
+  end;
+  LDefaultProfile := not HasExplicitProviderComposition and
+    ((ArgumentValue('--policy') = '') or
+    SameText(ArgumentValue('--policy'), 'blend'));
+  GConfig.DefaultProfile := LDefaultProfile;
   GConfig.IslandBudget := DefaultIslandBudget;
   GConfig.CloudBudget := DefaultCloudLookupLimits.Clouds;
   GConfig.MaxRounds := DefaultGenerationOptions.MaxRounds;
@@ -431,7 +494,8 @@ begin
       ArgumentValue('--island-budget'), '--island-budget', 1, High(Integer));
   end;
   GConfig.EqualEnsemble := HasArgument('--equal-ensemble');
-  GConfig.SoftWinners := HasArgument('--soft-winners');
+  GConfig.SoftWinners := HasArgument('--soft-winners') or
+    (LDefaultProfile and not HasArgument('--hard-winners'));
   GConfig.BiaKirchhoff := HasArgument('--bia-kirchhoff');
   GConfig.LearnedWeight := 1;
   if GConfig.EqualEnsemble then
@@ -446,6 +510,16 @@ begin
   end
   else
   begin
+    GConfig.CloudWeight := 0;
+  end;
+  if HasArgument('--provider') and GConfig.EqualEnsemble then
+  begin
+    raise EArgumentException.Create('Choose either --provider or --equal-ensemble');
+  end;
+  if HasArgument('--provider') and not HasArgument('--weights') then
+  begin
+    GConfig.LearnedWeight := 0;
+    GConfig.BiaWeight := 0;
     GConfig.CloudWeight := 0;
   end;
   GConfig.Bia := DefaultBiaOptions;
@@ -544,10 +618,24 @@ begin
       GConfig.BiaVariants[High(GConfig.BiaVariants)] := LVariant;
       Inc(LIndex, 2);
     end
+    else if ParamStr(LIndex) = '--provider' then
+    begin
+      if Length(GConfig.Providers) >= StopProviders.Count then
+      begin
+        raise EArgumentException.Create('More provider names than registered families');
+      end;
+      SetLength(GConfig.Providers, Length(GConfig.Providers) + 1);
+      GConfig.Providers[High(GConfig.Providers)] := ParamStr(LIndex + 1);
+      Inc(LIndex, 2);
+    end
     else
     begin
       Inc(LIndex);
     end;
+  end;
+  if LDefaultProfile then
+  begin
+    ApplyDefaultTrialProfile;
   end;
   if (GConfig.LearnedWeight < 0) or (GConfig.BiaWeight < 0) or
       (GConfig.CloudWeight < 0) then
@@ -556,12 +644,12 @@ begin
   end;
   if (GConfig.LearnedWeight = 0) and (GConfig.BiaWeight = 0) and
     (GConfig.CloudWeight = 0) and (Length(GConfig.BiaVariants) = 0) and
-    not HasPositiveWinnerWeight then
+    (Length(GConfig.Providers) = 0) and not HasPositiveWinnerWeight then
   begin
     raise EArgumentException.Create('Supply at least one positive blend weight');
   end;
   { Validate before opening the model or creating the output file. }
-  BiaProvider(GConfig.Bia);
+  ValidateBiaOptions(GConfig.Bia);
 end;
 
 function HexBytes(const ABytes: RawByteString): String;
@@ -691,29 +779,19 @@ begin
   end;
 end;
 
-function MakeStopPolicy(const AKind: TTrialPolicy;
-  const AExplore, AUseTrust: Boolean): TStopPolicy; forward;
-
-function ProviderOrder(const APolicy: TTrialPolicy): String;
+function ProviderOrder(const APolicy: TStopPolicy): String;
 var
   LIndex: Integer;
-  LPolicy: TStopPolicy;
 begin
   Result := '';
-  LPolicy := MakeStopPolicy(APolicy, False, False);
-  for LIndex := 0 to LPolicy.Count - 1 do
+  for LIndex := 0 to APolicy.Count - 1 do
   begin
     if Result <> '' then
     begin
       Result := Result + ',';
     end;
-    Result := Result + LPolicy.ProviderName(LIndex);
+    Result := Result + APolicy.ProviderName(LIndex);
   end;
-end;
-
-function TrustActive(const APolicy: TTrialPolicy): Boolean;
-begin
-  Result := (APolicy = tpBlend) and (GTrust <> nil);
 end;
 
 function BiaVariantSpecifications: String;
@@ -803,10 +881,20 @@ begin
   end;
 end;
 
+function UsesCentralDefaultProfile: Boolean;
+begin
+  Result := GConfig.DefaultProfile and
+    not HasArgument('--soft-winners') and
+    not HasArgument('--hard-winners') and
+    not HasArgument('--fixed-power') and
+    not HasArgument('--bia-kirchhoff');
+end;
+
 function MakeStopPolicy(const AKind: TTrialPolicy;
   const AExplore, AUseTrust: Boolean): TStopPolicy;
 var
   LCustomBia: Boolean;
+  LProvider: String;
   LUseEqualHelper: Boolean;
   LVariant: TBiaVariant;
 begin
@@ -818,6 +906,19 @@ begin
   else
   begin
     Result.Mode := smSupported;
+  end;
+  if (AKind = tpBlend) and UsesCentralDefaultProfile then
+  begin
+    Result := DefaultStoppingPolicy;
+    if AExplore then
+    begin
+      Result.Mode := smExplore;
+    end;
+    if AUseTrust then
+    begin
+      Result.Trust := GTrust;
+    end;
+    Exit;
   end;
   Result.AllowSoftDirectives := GConfig.SoftWinners;
   case AKind of
@@ -855,6 +956,10 @@ begin
         begin
           AddStopProvider(Result, BiaProvider(LVariant.Options), LVariant.Weight);
         end;
+        for LProvider in GConfig.Providers do
+        begin
+          AddStopProvider(Result, StopProviders.Instantiate(LProvider));
+        end;
         if GConfig.CloudWeight > 0 then
         begin
           AddStopProvider(Result, CloudStopProvider, GConfig.CloudWeight);
@@ -874,6 +979,10 @@ begin
         begin
           AddStopProvider(Result, BiaProvider(LVariant.Options), LVariant.Weight);
         end;
+        for LProvider in GConfig.Providers do
+        begin
+          AddStopProvider(Result, StopProviders.Instantiate(LProvider));
+        end;
         if GConfig.CloudWeight > 0 then
         begin
           AddStopProvider(Result, CloudStopProvider, GConfig.CloudWeight);
@@ -890,21 +999,19 @@ begin
   end;
 end;
 
-function GenerateTrial(const AReader: TMuseReader;
-  const APrompt: RawByteString; const AHistory: TMuseSpans;
-  const AOptions: TGenerationOptions; const AKind: TTrialPolicy;
-  const AExplore: Boolean; out ATrace: TStopTrace): TReplyGraph;
-var
-  LPolicy: TStopPolicy;
+function TrialPolicy(const AReader: TMuseReader; const AOptions: TGenerationOptions;
+  const AKind: TTrialPolicy; const AExplore: Boolean): TStopPolicy;
 begin
-  ATrace := Default(TStopTrace);
-  if AKind = tpBaseline then
+  if (AKind = tpBlend) and UsesCentralDefaultProfile and
+      not AExplore and not HasArgument('--trust') and
+      not HasArgument('--no-trust') then
   begin
-    Exit(Generate(AReader, APrompt, AHistory, AOptions));
+    Result := DefaultGenerationPolicy(AReader, AOptions);
+  end
+  else
+  begin
+    Result := MakeStopPolicy(AKind, AExplore, True);
   end;
-  LPolicy := MakeStopPolicy(AKind, AExplore, True);
-  Result := GenerateWithStopping(AReader, APrompt, AHistory, AOptions,
-    LPolicy, ATrace);
 end;
 
 function PrefixMatch(const AOutput, AReference: RawByteString): Integer;
@@ -1150,6 +1257,7 @@ begin
 end;
 
 procedure WriteResult(var AOutput: TextFile; const APolicy: TTrialPolicy;
+  const AStopping: TStopPolicy;
   const AExplore: Boolean; const AMode: TEvalMode; const AIndex: Integer;
   const AOffset: Int64; const APrompt, AReference: RawByteString;
   const AReply: TReplyGraph; const ATrace: TStopTrace;
@@ -1174,11 +1282,11 @@ begin
   LReferenceOverrun := (AOffset >= 0) and
     (LMatch = Length(AReference)) and
     (Length(AReply.Output) > Length(AReference));
-  Write(AOutput, PolicyName(APolicy), #9, ProviderOrder(APolicy), #9,
-    Ord(TrustActive(APolicy)), #9);
-  if TrustActive(APolicy) then
+  Write(AOutput, PolicyName(APolicy), #9, ProviderOrder(AStopping), #9,
+    Ord(AStopping.Trust <> nil), #9);
+  if AStopping.Trust <> nil then
   begin
-    Write(AOutput, GTrust.EdgeCount);
+    Write(AOutput, AStopping.Trust.EdgeCount);
   end
   else
   begin
@@ -1232,18 +1340,19 @@ var
   LReply: TReplyGraph;
   LStart: QWord;
   LStats: TArgoReadStats;
+  LStopping: TStopPolicy;
   LTrace: TStopTrace;
 begin
   LOptions := ModeOptions(AMode);
+  LStopping := TrialPolicy(AReader, LOptions, APolicy, AExplore);
   AReader.ClearCache;
   AReader.ResetStats;
   LStart := GetTickCount64;
-  LReply := GenerateTrial(AReader, APrompt, AHistory, LOptions, APolicy,
-    AExplore, LTrace);
+  LReply := GenerateWithStopping(AReader, APrompt, AHistory, LOptions, LStopping, LTrace);
   LElapsed := GetTickCount64 - LStart;
   LStats := AReader.Stats;
   WriteHeader(Output);
-  WriteResult(Output, APolicy, AExplore, AMode, 0, -1, APrompt, '', LReply,
+  WriteResult(Output, APolicy, LStopping, AExplore, AMode, 0, -1, APrompt, '', LReply,
     LTrace, LStats, LElapsed, AReader.IslandCount, AReader.CloudCount);
 end;
 
@@ -1264,6 +1373,7 @@ var
   LReply: TReplyGraph;
   LStart: QWord;
   LStats: TArgoReadStats;
+  LStopping: array[TTrialPolicy] of TStopPolicy;
   LTrace: TStopTrace;
   LFirstHits: array[TTrialPolicy, TEvalMode] of Integer;
   LTwoHits: array[TTrialPolicy, TEvalMode] of Integer;
@@ -1291,6 +1401,12 @@ begin
   begin
     LFirstPolicy := ParsePolicy(ArgumentValue('--policy'));
     LLastPolicy := LFirstPolicy;
+  end;
+  { Construct only requested policies. Provider instances are immutable,
+    while each call to GenerateWithStopping creates fresh branch state. }
+  for LPolicy := LFirstPolicy to LLastPolicy do
+  begin
+    LStopping[LPolicy] := TrialPolicy(AReader, ModeOptions(LFirstMode), LPolicy, AExplore);
   end;
   FillChar(LFirstHits, SizeOf(LFirstHits), 0);
   FillChar(LTwoHits, SizeOf(LTwoHits), 0);
@@ -1337,19 +1453,19 @@ begin
             end;
             AReader.ResetStats;
             LStart := GetTickCount64;
-            LReply := GenerateTrial(AReader, LPrompt, nil, LOptions,
-              LPolicy, AExplore, LTrace);
+            LReply := GenerateWithStopping(AReader, LPrompt, nil, LOptions,
+              LStopping[LPolicy], LTrace);
             LElapsed := GetTickCount64 - LStart;
             LStats := AReader.Stats;
             if LOffset >= 0 then
             begin
-              WriteResult(LOutput, LPolicy, AExplore, LMode, LIndex,
+              WriteResult(LOutput, LPolicy, LStopping[LPolicy], AExplore, LMode, LIndex,
                 GlobalBase + LOffset, LPrompt, LReference, LReply, LTrace,
                 LStats, LElapsed, AReader.IslandCount, AReader.CloudCount);
             end
             else
             begin
-              WriteResult(LOutput, LPolicy, AExplore, LMode, LIndex, -1,
+              WriteResult(LOutput, LPolicy, LStopping[LPolicy], AExplore, LMode, LIndex, -1,
                 LPrompt, LReference, LReply, LTrace, LStats, LElapsed,
                 AReader.IslandCount, AReader.CloudCount);
             end;
@@ -1652,6 +1768,7 @@ end;
 procedure ShowUsage;
 begin
   WriteLn('Usage:');
+  WriteLn('  muse.stoptrial providers');
   WriteLn('  muse.stoptrial prompt ARGO_ROOT REVISION (--prompt-hex HEX | --prompt-file PATH)');
   WriteLn('    [--history-hex HEX | --history-file PATH]...');
   WriteLn('    [--policy baseline|learned|bia|blend]');
@@ -1659,18 +1776,21 @@ begin
   WriteLn('    [--explore] [--validate]');
   WriteLn('    [--weights LEARNED,BIA,CLOUD] [--initial-energy N] [--byte-cost N] [--decay N]');
   WriteLn('    [--bia-variant INITIAL_ENERGY,BYTE_COST,DECAY,WEIGHT]...');
-  WriteLn('    [--fixed-power] [--trust TRUST_GRAPH]');
+  WriteLn('    [--provider FAMILY]...');
+  WriteLn('    [--fixed-power] [--trust TRUST_GRAPH | --no-trust]');
   WriteLn('  muse.stoptrial eval ARGO_ROOT REVISION PREPARED_5M_SLICE OUTPUT_TSV');
   WriteLn('    [--policy POLICY] [--cloud-mode MODE] [--midpoints]');
   WriteLn('    [--explore] [--fixed-power] [--weights LEARNED,BIA,CLOUD]');
   WriteLn('    [--initial-energy N] [--byte-cost N] [--decay N]');
   WriteLn('    [--bia-variant INITIAL_ENERGY,BYTE_COST,DECAY,WEIGHT]...');
-  WriteLn('    [--trust TRUST_GRAPH]');
+  WriteLn('    [--provider FAMILY]...');
+  WriteLn('    [--trust TRUST_GRAPH | --no-trust]');
   WriteLn('  muse.stoptrial learn ARGO_ROOT REVISION FRAMES_TSV NEW_GRAPH');
   WriteLn('    [--trust PRIOR_GRAPH] [--cloud-mode MODE] [--fixed-power]');
   WriteLn('    [--weights LEARNED,BIA,CLOUD] [--initial-energy N]');
   WriteLn('    [--byte-cost N] [--decay N]');
   WriteLn('    [--bia-variant INITIAL_ENERGY,BYTE_COST,DECAY,WEIGHT]...');
+  WriteLn('    [--provider FAMILY]...');
   WriteLn('    [--source [--prompt-bytes N] [--lookahead N] [--stride N]');
   WriteLn('      [--examples N]]');
   WriteLn('  All commands accept [--island-budget N] (default 64),');
@@ -1680,7 +1800,19 @@ begin
   WriteLn('    [--vacuum] [--kirchhoff] [--pid] [--negspace] [--petri]');
   WriteLn('    [--all-winners] [--equal-ensemble]');
   WriteLn('    [--winner-weights W_VAC,W_KIR,W_PID,W_NEG,W_PET]');
-  WriteLn('    [--soft-winners] [--bia-kirchhoff].');
+  WriteLn('    [--soft-winners | --hard-winners] [--bia-kirchhoff].');
+  WriteLn('  Prompt and learn default to the adaptive soft seven-provider');
+  WriteLn('    profile. Explicit provider composition retains legacy defaults.');
+end;
+
+procedure ListProviders;
+var
+  LIndex: Integer;
+begin
+  for LIndex := 0 to StopProviders.Count - 1 do
+  begin
+    WriteLn(StopProviders.Items[LIndex].Family);
+  end;
 end;
 
 procedure Main;
@@ -1690,7 +1822,6 @@ var
   LHistory: TMuseSpans;
   LMode: TEvalMode;
   LPolicy: TTrialPolicy;
-  LPreflight: TStopPolicy;
   LPrompt: RawByteString;
   LReader: TArgoStore;
 begin
@@ -1698,6 +1829,16 @@ begin
   begin
     ShowUsage;
     Halt(2);
+  end;
+  if ParamStr(1) = 'providers' then
+  begin
+    if ParamCount <> 1 then
+    begin
+      raise EArgumentException.Create(
+        'The providers command accepts no arguments');
+    end;
+    ListProviders;
+    Exit;
   end;
   if (ParamStr(1) <> 'prompt') and (ParamStr(1) <> 'eval') and
       (ParamStr(1) <> 'learn') then
@@ -1712,11 +1853,6 @@ begin
   end;
   CheckArguments;
   LoadConfiguration;
-  LPreflight := MakeStopPolicy(tpBlend, False, False);
-  if LPreflight.Count = 0 then
-  begin
-    raise EArgumentException.Create('Blend has no stopping providers');
-  end;
   LReader := TArgoStore.Create(ParamStr(2), ParamStr(3), 512);
   try
     if LReader.OpenStatus <> rsReady then
@@ -1744,7 +1880,14 @@ begin
     begin
       if ArgumentValue('--cloud-mode') = '' then
       begin
-        LMode := emIslandsOnly;
+        if GConfig.DefaultProfile then
+        begin
+          LMode := emCloudWfc;
+        end
+        else
+        begin
+          LMode := emIslandsOnly;
+        end;
       end
       else
       begin
@@ -1769,7 +1912,14 @@ begin
       LHistory := LoadHistory;
       if ArgumentValue('--cloud-mode') = '' then
       begin
-        LMode := emIslandsOnly;
+        if GConfig.DefaultProfile then
+        begin
+          LMode := emCloudWfc;
+        end
+        else
+        begin
+          LMode := emIslandsOnly;
+        end;
       end
       else
       begin

@@ -11,6 +11,31 @@ The [feedback loop](../src/muse.trust.learning.pas) takes inspiration from
 each vote before the driver reveals the answer. A later update can use that
 exact decision even when the driver returns the outcomes out of order.
 
+## Calibrating the default
+
+For a fresh local revision, set `$root` and `$rev` to the Argo store and
+revision ID. Supply separate framed calibration examples as described below.
+Train before publishing the revision. Choose a new revision when replacing
+a published graph. The CLI refuses to overwrite an existing destination.
+
+```powershell
+$trial = './build/native/3.3.1/x86_64-win64/bin/muse.stoptrial.exe'
+$graph = Join-Path $root "revisions/$rev/adaptive-soft-v1.trust"
+& $trial learn $root $rev $frames $graph
+& $trial prompt $root $rev --prompt-hex 4142
+& $trial prompt $root $rev --prompt-hex 4142 --no-trust
+```
+
+The default learner uses the same two adaptive Bia configurations, five
+boundary providers and Cloud WFC settings as chat. Each new local reader
+automatically opens this graph for its exact model and revision. Training
+only incorporates prior feedback when given an explicit `--trust` graph.
+Chat never writes feedback. `--no-trust` keeps the ensemble active without
+calibration. A custom experiment must supply its own graph explicitly.
+The file validates model and revision identity, but cannot infer the
+arbitration settings used during training. Reserve this filename for the
+default profile.
+
 ## Try two configurations
 
 Build the native trial tool and its focused tests from the checkout.
@@ -36,15 +61,15 @@ $promptHex = '6D6574726963206F75746572206D656173'
 
 Replace the paths with a pinned atlas, separate calibration data and a
 writable destination. The first prompt uses fixed weights. The second adds
-learned trust. Ordinary generation, HTTP requests and the browser keep their
-existing defaults.
+learned trust. These commands explicitly select a different policy.
 
 - `--weights` controls learned stopping, the primary Bia instance and cloud
   stopping in that order. The example gives learned stopping weight 1 and
   splits one unit of Bia weight between the two variants. This keeps the
   family's starting influence comparable to a single Bia. Specify weights
-  explicitly for matched runs. The defaults are `1,1,1` for training and
-  `1,1,0` for prompt and evaluation. With `--equal-ensemble` the default is
+  explicitly for matched runs. Custom variant commands start with `1,1,1`
+  for training and `1,1,0` for prompt and evaluation unless overridden.
+  With `--equal-ensemble` the default is
   `0,1,0` plus all five boundary providers, six providers in total.
 - Each `--bia-variant` supplies initial energy, byte cost, recharge decay
   and a positive weight. Two optional trailing fields override island and

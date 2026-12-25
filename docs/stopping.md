@@ -12,12 +12,54 @@ next lookup bring new islands or clouds into play.
 [Bia](../src/muse.bia.pas) is named for the personification of force in
 [Hesiod's *Theogony*, lines 383–385](https://www.uvm.edu/~jbailly/courses/jdhp/texts/hesiodtheogony104.html).
 It estimates how much support remains for continuing a particular path.
-It is an experimental, configurable heuristic. The learned model still
-supplies the bytes and ordinary `Generate` still uses learned stopping.
+It is an experimental, configurable heuristic. The learned model supplies
+candidate bytes and terminal evidence to the same WFC search.
 
 [Provider trust](trust.md) adds experimental training from withheld answers.
 Use repeated `--bia-variant` arguments to run differently configured Bia
 providers together. Each has its own energy state and feedback history.
+
+## Default policy and provider registry
+
+`DefaultGenerationOptions` enables Cloud WFC with 64 islands, 32 clouds,
+scoring and collapse. `DefaultStoppingPolicy` uses soft votes from Vacuum,
+Kirchhoff, PID, Negative Space and Petri, each starting at weight 1. Two
+adaptive Bia instances each start at weight 0.5 and byte cost 1. Initial
+energies are 0.5 and 1.5, with recharge decays 0.2 and 0.7 respectively.
+Both receive independent feedback. Exact learned probabilities of zero
+and one remain binding in supported mode.
+
+`DefaultGenerationPolicy` attaches [revision-specific calibration](trust.md#calibrating-the-default).
+When no trust graph is installed and all boundary voters abstain, the
+observed link support supplies prior trials at its learned stop rate.
+This keeps energy alone from erasing a frequently observed continuation.
+
+Each provider unit registers a metaclass in its Pascal `initialization`
+section. Link the unit in a program or in `muse.stop.ensemble` to include
+its family in the process-wide `StopProviders` registry. Registration and
+enumeration construct no providers. Calibrated policies select by stable
+family names so a newly linked class cannot silently alter a trained blend.
+The original `learned` and `cloud` families are available for custom policies.
+
+```pascal
+LPolicy := Default(TStopPolicy);
+LBiaClass := TBiaProviderClass(StopProviders.Require('bia'));
+LOptions := DefaultBiaOptions;
+LOptions.InitialEnergy := 0.5;
+AddStopProvider(LPolicy, LBiaClass.Create(LOptions), 0.5);
+LOptions.InitialEnergy := 1.5;
+AddStopProvider(LPolicy, LBiaClass.Create(LOptions), 0.5);
+AddStopProvider(LPolicy, StopProviders.Instantiate('vacuum'));
+```
+
+For a new class derive from `TStopProviderBase`. Override `Family`,
+`NeedsTopology` and `Evaluate`, and override the parameterless virtual
+constructor if defaults are needed. Call
+`StopProviders.RegisterProvider(TMyProvider)` during unit initialization.
+Configuration-specific identities use `IStopConfiguration`. Duplicate
+family registration and duplicate identities within a policy are rejected.
+See [the test provider](../tests/fixtures/muse.lazyprovider.pas) and
+[the registry test](../tests/muse.stopdefaults.lpr).
 
 ## Try it on a pinned Argo revision
 
@@ -27,25 +69,31 @@ five-winner stack (`stopstack`) and checks identical prefixes with different
 intended endings. It needs no corpus.
 
 For an existing model, set `$root` and `$revision` to your local store and revision.
-This example sends the bytes of `metric outer meas` and includes all three providers.
+These examples send the bytes of `metric outer meas` to different policies.
 
 ```powershell
 $trial = './build/native/3.3.1/x86_64-win64/bin/muse.stoptrial.exe'
 $root = 'E:/muse-data/enwik8/results-004/argo-v61-90m'
 $revision = 'v6-90000000'
 $promptHex = '6D6574726963206F75746572206D656173'
+& $trial providers
+& $trial prompt $root $revision --prompt-hex $promptHex
+& $trial prompt $root $revision --prompt-hex $promptHex --provider bia --provider vacuum
 & $trial prompt $root $revision --prompt-hex $promptHex --policy blend --cloud-mode cloud-wfc --weights '1,1,1'
 & $trial prompt $root $revision --prompt-hex $promptHex --policy bia --fixed-power
 ```
 
 - Specify one `--prompt-hex` or `--prompt-file`. Repeat `--history-hex` or
   `--history-file` to supply ordered frames. File arguments preserve arbitrary bytes.
-- Policies are `baseline` (ordinary API), `learned`, `bia`, and `blend` (default).
-  Blend weights are learned, Bia and cloud in that order. Defaults are
-  `1,1,0`. Zero leaves a provider out. Use `0,0,1` for the cloud provider alone.
-- Cloud modes are `islands-only` (default), `cloud-hints`, `cloud-scoring`,
+- Policies are `baseline` (provider-free), `learned`, `bia`, and `blend` (default).
+  Use repeated `--provider FAMILY` for a custom list or `--bia-variant`
+  for configured instances. Explicit `--weights` are learned, Bia and cloud,
+  in that order. Zero leaves a provider out.
+- Cloud modes are `islands-only`, `cloud-hints`, `cloud-scoring`,
   `cloud-wfc` and `cloud-wfc-spatial`. The sequence provider needs scoring
   or collapse to produce a vote. Bia can use active cloud topology in hints mode.
+  Default prompts and learning use `cloud-wfc`. Explicit compositions retain
+  `islands-only` unless overridden. Evaluation still sweeps all modes unless filtered.
 - `--initial-energy`, `--byte-cost`, `--decay`, `--fixed-power` and `--explore`
   also work with `eval`. Prompt mode reads on demand. `--validate` explicitly
   scans the revision first. Evaluation always validates.
@@ -188,8 +236,7 @@ limits remain the hard guards.
 
 ## Five-winner stopping stack and Argo v4
 
-Five specialized, WFC-independent providers complement Bia under one unified
-`TStopPolicy` contract while leaving ordinary `Generate` bit-for-bit unchanged:
+Five specialized providers complement Bia under one `TStopPolicy` contract.
 
 1. **#1 Vacuum ([`muse.stop.vacuum.pas`](../src/muse.stop.vacuum.pas)):**
    Evaluates explicit out-of-band `tkVacuum` cloud/history endings and root
@@ -234,15 +281,14 @@ Each vote carries a discrete `TStopDirective`:
   with a learned ending.
 - `sdConflict` — simultaneous incompatible hard directives (`grContradiction`).
 
-In default authoritative `smSupported` mode (`M05-07`/`M05-08`), validated hard
+With `--hard-winners` in `smSupported` mode, validated hard
 directives and void vetoes apply site-wide in `CollapsePaths`'s 4-phase Z-axis
 (`{CEnd_Vacuum, CLive, CStop_Observed, CUnknown_Void}` inside
 [`muse.internal.collapse.pas`](../src/internal/muse.internal.collapse.pas)),
 and `Available()` keeps non-root empty/backoff handling active only under
-`GenerateWithStopping` (preserving ordinary `Generate` and `muse.transforms`
-bit-for-bit). Passing `--soft-winners`
-(`TStopPolicy.AllowSoftDirectives := True`) downgrades hard directives into
-weighted soft votes for controlled ablations.
+an active policy. The default ensemble uses
+`TStopPolicy.AllowSoftDirectives := True` to convert hard directives into
+weighted soft votes. Use `--soft-winners` for this behavior on an explicit blend.
 
 ### Backward-readable Argo v4 persistence
 

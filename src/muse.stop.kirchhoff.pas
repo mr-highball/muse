@@ -78,18 +78,21 @@ type
     function Reading: TKirchhoffReading;
   end;
 
-  TKirchhoffStopProvider = class(TInterfacedObject, IStopProvider,
+  TKirchhoffStopProvider = class(TStopProviderBase,
     IStopConfiguration, IStopBoundaryProvider)
   private
     FOptions: TKirchhoffStopOptions;
   public
-    constructor Create(const AOptions: TKirchhoffStopOptions);
-    function Name: String;
+    constructor Create; overload; override;
+    constructor Create(const AOptions: TKirchhoffStopOptions); reintroduce;
+      overload; virtual;
+    class function Family: String; override;
     function ConfigurationKey: String;
-    function NeedsTopology: Boolean;
+    function NeedsTopology: Boolean; override;
     procedure Evaluate(const AStep: TStopStep; const AParent: IStopState;
-      out AChild: IStopState; out AVote: TStopVote);
+      out AChild: IStopState; out AVote: TStopVote); override;
   end;
+  TKirchhoffStopProviderClass = class of TKirchhoffStopProvider;
 
 function ClampUnit(const AValue: Double): Double;
 begin
@@ -218,13 +221,19 @@ end;
 
 function KirchhoffStopProvider: IStopProvider;
 begin
-  Result := KirchhoffStopProvider(DefaultKirchhoffStopOptions);
+  Result := StopProviders.Instantiate(TKirchhoffStopProvider.Family);
 end;
 
 function KirchhoffStopProvider(
   const AOptions: TKirchhoffStopOptions): IStopProvider;
 begin
-  Result := TKirchhoffStopProvider.Create(AOptions);
+  Result := TKirchhoffStopProviderClass(
+    StopProviders.Require(TKirchhoffStopProvider.Family)).Create(AOptions);
+end;
+
+constructor TKirchhoffStopProvider.Create;
+begin
+  Create(DefaultKirchhoffStopOptions);
 end;
 
 constructor TKirchhoffStopProvider.Create(const AOptions: TKirchhoffStopOptions);
@@ -234,7 +243,7 @@ begin
   FOptions := AOptions;
 end;
 
-function TKirchhoffStopProvider.Name: String;
+class function TKirchhoffStopProvider.Family: String;
 begin
   Result := 'kirchhoff';
 end;
@@ -554,5 +563,8 @@ begin
 
   AVote.Details := TKirchhoffDetails.Create(LReading);
 end;
+
+initialization
+  StopProviders.RegisterProvider(TKirchhoffStopProvider);
 
 end.

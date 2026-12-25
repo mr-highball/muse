@@ -404,7 +404,8 @@ The [matched comparisons and replay instructions](stop-review.md) cover
 both framed records and two sets of prose prompts. Fixing obligation
 counts restored Cloud WFC completions on the 90 MB model. Training improved
 the seven-instance soft blend on structured notes, with more variable
-results on prose. The experimental providers remain opt-in.
+results on prose. [The default profile](stopping.md#default-policy-and-provider-registry)
+now uses the adaptive soft ensemble for further evaluation.
 
 ## 5. Reproduction Commands
 

@@ -482,22 +482,22 @@ const
 function DefaultBrowserGenOptions: TBrowserGenOptions;
 begin
   Result := Default(TBrowserGenOptions);
-  Result.Seed := 1;
+  Result.Seed := 42;
   Result.MaxRounds := 16;
   Result.MaxBytes := 256;
   Result.MaxBacktracks := 64;
-  Result.LookupProbes := 32;
-  Result.LookupIslands := 16;
-  Result.LookupLinks := 64;
-  Result.LookupDepth := 2;
-  Result.CloudEnabled := False;
-  Result.CloudProbes := 16;
-  Result.CloudClouds := 16;
-  Result.CloudTransitions := 64;
-  Result.CloudMaxActiveStates := 32;
+  Result.LookupProbes := 1024;
+  Result.LookupIslands := 64;
+  Result.LookupLinks := 4096;
+  Result.LookupDepth := 3;
+  Result.CloudEnabled := True;
+  Result.CloudProbes := 256;
+  Result.CloudClouds := 32;
+  Result.CloudTransitions := 128;
+  Result.CloudMaxActiveStates := 16;
   Result.CloudUseSpatialBias := False;
-  Result.CloudUseInCollapse := False;
-  Result.CloudUseScoring := False;
+  Result.CloudUseInCollapse := True;
+  Result.CloudUseScoring := True;
 end;
 
 function CopyBytes(const ASource: TByteArray): TByteArray;
