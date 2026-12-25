@@ -15,7 +15,8 @@ uses
   Classes,
   SysUtils,
   muse.model,
-  muse.generation;
+  muse.generation,
+  muse.termination;
 
 const
   ContextSnapshotVersion = 5;
@@ -86,21 +87,39 @@ type
     function Continue(const AReader: TMuseReader; const APrompt: RawByteString;
       const AOptions: TGenerationOptions; out ASnapshot: TContextSnapshot;
       out ADiagnostic: TContextDiagnostic): Boolean;
+    function ContinueWithStopping(const AReader: TMuseReader;
+      const APrompt: RawByteString; const AOptions: TGenerationOptions;
+      const APolicy: TStopPolicy; out ASnapshot: TContextSnapshot;
+      out ADiagnostic: TContextDiagnostic; out ATrace: TStopTrace): Boolean;
     property LatestReference: String read FLatestReference;
   end;
 
 function StartContext(const AReader: TMuseReader; const APrompt: RawByteString;
   const AOptions: TGenerationOptions; out ASnapshot: TContextSnapshot;
   out ADiagnostic: TContextDiagnostic): Boolean;
+function StartContextWithStopping(const AReader: TMuseReader;
+  const APrompt: RawByteString; const AOptions: TGenerationOptions;
+  const APolicy: TStopPolicy; out ASnapshot: TContextSnapshot;
+  out ADiagnostic: TContextDiagnostic; out ATrace: TStopTrace): Boolean;
 function ContinueContext(const AReader: TMuseReader;
   const APrompt: RawByteString; const AOptions: TGenerationOptions;
   const APrior: TContextSnapshot; out ASnapshot: TContextSnapshot;
   out ADiagnostic: TContextDiagnostic): Boolean;
+function ContinueContextWithStopping(const AReader: TMuseReader;
+  const APrompt: RawByteString; const AOptions: TGenerationOptions;
+  const APrior: TContextSnapshot; const APolicy: TStopPolicy;
+  out ASnapshot: TContextSnapshot; out ADiagnostic: TContextDiagnostic;
+  out ATrace: TStopTrace): Boolean;
 function ContinueContextReference(const AReader: TMuseReader;
   const APrompt: RawByteString; const AOptions: TGenerationOptions;
   const AStore: TContextStore; const AReference: String;
   out ASnapshot: TContextSnapshot;
   out ADiagnostic: TContextDiagnostic): Boolean;
+function ContinueContextReferenceWithStopping(const AReader: TMuseReader;
+  const APrompt: RawByteString; const AOptions: TGenerationOptions;
+  const AStore: TContextStore; const AReference: String;
+  const APolicy: TStopPolicy; out ASnapshot: TContextSnapshot;
+  out ADiagnostic: TContextDiagnostic; out ATrace: TStopTrace): Boolean;
 function RebindContext(const AReader: TMuseReader;
   const AOptions: TGenerationOptions; const APrior: TContextSnapshot;
   out ASnapshot: TContextSnapshot;
@@ -599,14 +618,16 @@ end;
 function GeneratedContext(const AReader: TMuseReader;
   const APrompt: RawByteString; const AOptions: TGenerationOptions;
   const APrior: TContextSnapshot; const AHasPrior: Boolean;
+  const APolicy: TStopPolicy;
   out ASnapshot: TContextSnapshot;
-  out ADiagnostic: TContextDiagnostic): Boolean;
+  out ADiagnostic: TContextDiagnostic; out ATrace: TStopTrace): Boolean;
 var
   LGraph: TReplyGraph;
   LHistory: TMuseSpans;
   LSameRevision: Boolean;
 begin
   Result := False;
+  ATrace := Default(TStopTrace);
   ASnapshot := Default(TContextSnapshot);
   ADiagnostic := Default(TContextDiagnostic);
   ADiagnostic.Status := csNoCandidate;
@@ -673,13 +694,14 @@ begin
     if LSameRevision then
     begin
       LHistory := HistorySpans(ASnapshot.Frames, True);
-      LGraph := ContinueGraph(AReader, APrompt, LHistory, AOptions,
-        APrior.Graph);
+      LGraph := ContinueGraphWithStopping(AReader, APrompt, LHistory,
+        AOptions, APrior.Graph, APolicy, ATrace);
     end
     else
     begin
       LHistory := HistorySpans(ASnapshot.Frames, False);
-      LGraph := Generate(AReader, APrompt, LHistory, AOptions);
+      LGraph := GenerateWithStopping(AReader, APrompt, LHistory, AOptions,
+        APolicy, ATrace);
     end;
   except
     on LException: ERangeError do
@@ -773,20 +795,44 @@ function StartContext(const AReader: TMuseReader; const APrompt: RawByteString;
   const AOptions: TGenerationOptions; out ASnapshot: TContextSnapshot;
   out ADiagnostic: TContextDiagnostic): Boolean;
 var
+  LTrace: TStopTrace;
+begin
+  Result := StartContextWithStopping(AReader, APrompt, AOptions,
+    Default(TStopPolicy), ASnapshot, ADiagnostic, LTrace);
+end;
+
+function StartContextWithStopping(const AReader: TMuseReader;
+  const APrompt: RawByteString; const AOptions: TGenerationOptions;
+  const APolicy: TStopPolicy; out ASnapshot: TContextSnapshot;
+  out ADiagnostic: TContextDiagnostic; out ATrace: TStopTrace): Boolean;
+var
   LEmpty: TContextSnapshot;
 begin
   LEmpty := Default(TContextSnapshot);
   Result := GeneratedContext(AReader, APrompt, AOptions, LEmpty, False,
-    ASnapshot, ADiagnostic);
+    APolicy, ASnapshot, ADiagnostic, ATrace);
 end;
 
 function ContinueContext(const AReader: TMuseReader;
   const APrompt: RawByteString; const AOptions: TGenerationOptions;
   const APrior: TContextSnapshot; out ASnapshot: TContextSnapshot;
   out ADiagnostic: TContextDiagnostic): Boolean;
+var
+  LTrace: TStopTrace;
+begin
+  Result := ContinueContextWithStopping(AReader, APrompt, AOptions, APrior,
+    Default(TStopPolicy), ASnapshot, ADiagnostic, LTrace);
+end;
+
+function ContinueContextWithStopping(const AReader: TMuseReader;
+  const APrompt: RawByteString; const AOptions: TGenerationOptions;
+  const APrior: TContextSnapshot; const APolicy: TStopPolicy;
+  out ASnapshot: TContextSnapshot; out ADiagnostic: TContextDiagnostic;
+  out ATrace: TStopTrace): Boolean;
 begin
   if APrior.Reference = '' then
   begin
+    ATrace := Default(TStopTrace);
     ASnapshot := Default(TContextSnapshot);
     ADiagnostic := Default(TContextDiagnostic);
     ADiagnostic.Status := csMissing;
@@ -794,7 +840,7 @@ begin
     Exit(False);
   end;
   Result := GeneratedContext(AReader, APrompt, AOptions, APrior, True,
-    ASnapshot, ADiagnostic);
+    APolicy, ASnapshot, ADiagnostic, ATrace);
 end;
 
 function ContinueContextReference(const AReader: TMuseReader;
@@ -803,8 +849,21 @@ function ContinueContextReference(const AReader: TMuseReader;
   out ASnapshot: TContextSnapshot;
   out ADiagnostic: TContextDiagnostic): Boolean;
 var
+  LTrace: TStopTrace;
+begin
+  Result := ContinueContextReferenceWithStopping(AReader, APrompt, AOptions,
+    AStore, AReference, Default(TStopPolicy), ASnapshot, ADiagnostic, LTrace);
+end;
+
+function ContinueContextReferenceWithStopping(const AReader: TMuseReader;
+  const APrompt: RawByteString; const AOptions: TGenerationOptions;
+  const AStore: TContextStore; const AReference: String;
+  const APolicy: TStopPolicy; out ASnapshot: TContextSnapshot;
+  out ADiagnostic: TContextDiagnostic; out ATrace: TStopTrace): Boolean;
+var
   LPrior: TContextSnapshot;
 begin
+  ATrace := Default(TStopTrace);
   ASnapshot := Default(TContextSnapshot);
   ADiagnostic := Default(TContextDiagnostic);
   if (AStore = nil) or (AReference = '') or
@@ -815,8 +874,8 @@ begin
     ADiagnostic.Message := 'Prior graph reference was not found';
     Exit(False);
   end;
-  Result := ContinueContext(AReader, APrompt, AOptions, LPrior,
-    ASnapshot, ADiagnostic);
+  Result := ContinueContextWithStopping(AReader, APrompt, AOptions, LPrior,
+    APolicy, ASnapshot, ADiagnostic, ATrace);
 end;
 
 function RebindContext(const AReader: TMuseReader;
@@ -1729,15 +1788,27 @@ function TContextSession.Continue(const AReader: TMuseReader;
   const APrompt: RawByteString; const AOptions: TGenerationOptions;
   out ASnapshot: TContextSnapshot;
   out ADiagnostic: TContextDiagnostic): Boolean;
+var
+  LTrace: TStopTrace;
+begin
+  Result := ContinueWithStopping(AReader, APrompt, AOptions, Default(TStopPolicy),
+    ASnapshot, ADiagnostic, LTrace);
+end;
+
+function TContextSession.ContinueWithStopping(const AReader: TMuseReader;
+  const APrompt: RawByteString; const AOptions: TGenerationOptions;
+  const APolicy: TStopPolicy; out ASnapshot: TContextSnapshot;
+  out ADiagnostic: TContextDiagnostic; out ATrace: TStopTrace): Boolean;
 begin
   if FLatestReference = '' then
   begin
-    Result := StartContext(AReader, APrompt, AOptions, ASnapshot, ADiagnostic);
+    Result := StartContextWithStopping(AReader, APrompt, AOptions, APolicy,
+      ASnapshot, ADiagnostic, ATrace);
   end
   else
   begin
-    Result := ContinueContextReference(AReader, APrompt, AOptions, FStore,
-      FLatestReference, ASnapshot, ADiagnostic);
+    Result := ContinueContextReferenceWithStopping(AReader, APrompt, AOptions,
+      FStore, FLatestReference, APolicy, ASnapshot, ADiagnostic, ATrace);
   end;
   if Result then
   begin

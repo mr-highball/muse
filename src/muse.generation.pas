@@ -13,7 +13,8 @@ interface
 
 uses
   muse.model,
-  muse.lookup;
+  muse.lookup,
+  muse.termination;
 
 type
   TGenerationOptions = record
@@ -77,12 +78,19 @@ type
 function DefaultGenerationOptions: TGenerationOptions;
 function Generate(const AReader: TMuseReader; const APrompt: RawByteString;
   const AHistory: TMuseSpans; const AOptions: TGenerationOptions): TReplyGraph;
+function GenerateWithStopping(const AReader: TMuseReader; const APrompt: RawByteString;
+  const AHistory: TMuseSpans; const AOptions: TGenerationOptions;
+  const APolicy: TStopPolicy; out ATrace: TStopTrace): TReplyGraph;
 function RefineGraph(const AReader: TMuseReader; const APrompt: RawByteString;
   const AHistory: TMuseSpans; const AOptions: TGenerationOptions;
   const AGraph: TReplyGraph): TReplyGraph;
 function ContinueGraph(const AReader: TMuseReader; const APrompt: RawByteString;
   const AHistory: TMuseSpans; const AOptions: TGenerationOptions;
   const APrior: TReplyGraph): TReplyGraph;
+function ContinueGraphWithStopping(const AReader: TMuseReader; const APrompt: RawByteString;
+  const AHistory: TMuseSpans; const AOptions: TGenerationOptions;
+  const APrior: TReplyGraph; const APolicy: TStopPolicy;
+  out ATrace: TStopTrace): TReplyGraph;
 
 implementation
 
@@ -91,6 +99,7 @@ uses
   Math,
   muse.clouds,
   muse.evaluation,
+  muse.topology,
   muse.internal.collapse;
 
 function DefaultGenerationOptions: TGenerationOptions;
@@ -696,8 +705,27 @@ end;
 function Generate(const AReader: TMuseReader; const APrompt: RawByteString;
   const AHistory: TMuseSpans; const AOptions: TGenerationOptions): TReplyGraph;
 var
+  LTrace: TStopTrace;
+begin
+  Result := GenerateWithStopping(AReader, APrompt, AHistory, AOptions,
+    Default(TStopPolicy), LTrace);
+end;
+
+function GenerateWithStopping(const AReader: TMuseReader; const APrompt: RawByteString;
+  const AHistory: TMuseSpans; const AOptions: TGenerationOptions;
+  const APolicy: TStopPolicy; out ATrace: TStopTrace): TReplyGraph;
+type
+  TStopPath = record
+    States: TStopStates;
+    Decision: TStopDecision;
+  end;
+var
   LStates: TPathStates;
   LPaths: TProposals;
+  LStopPaths: array of TStopPath;
+  LUseProviders: Boolean;
+  LAtlasIslands: Cardinal;
+  LAtlasClouds: Cardinal;
   LCache: TExplorationCache;
   LCount: Integer;
   LParent: Integer;
@@ -879,7 +907,8 @@ var
 
   procedure AddChoice(const AParent: Integer; const AChoice: TPrediction;
     const ADomain: TMuseSpans; const AStop: Boolean;
-    const AActive: TActivation; const AStreamLength: Integer;
+    const AActive: TActivation; const ASignal: TCloudCandidateSignal;
+    const AStopPath: TStopPath;
     var AHardRejected: Boolean);
   var
     LScore: Double;
@@ -901,7 +930,7 @@ var
     LCycleLen: Integer;
     LAnc: Integer;
   begin
-    LScore := SegmentScore(AChoice.Probability, AChoice.StopChance, AStop);
+    LScore := SegmentScore(AChoice.Probability, AStopPath.Decision.Effective, AStop);
     if LScore <= 0 then
     begin
       Exit;
@@ -915,15 +944,9 @@ var
     LNode.Domain := ADomain;
     LNode.Parent := LDepth - 1;
     AssignChoice(LNode, AChoice);
-    LSignal := Default(TCloudCandidateSignal);
-    if AOptions.CloudLookup.Enabled and
-      (AOptions.CloudLookup.UseScoring or AOptions.CloudLookup.UseInCollapse) and
-      (Length(AActive.Clouds.Clouds) > 0) then
+    LSignal := ASignal;
+    if LSignal.Matched then
     begin
-      LSignal := EvaluateCloudCandidate(AActive.Clouds, LNode.Target,
-        LNode.Value, AStreamLength, AOptions.CloudMask,
-        AOptions.CloudLookup.UseSpatialBias,
-        IslandPositionById(AActive.Islands, LNode.Target));
       ApplyNodeCloudSignal(LNode, LSignal);
     end;
     if AParent >= 0 then
@@ -1136,6 +1159,13 @@ var
       LNodeIsSequence := LSignal.IsSequence;
       LNodeCloudHard := LSignal.Hard;
     end;
+    if LUseProviders then
+    begin
+      LStopPaths[LCount] := AStopPath;
+      LStopPaths[LCount].Decision.Terminal := AStop;
+      LStopPaths[LCount].Decision.Exploratory :=
+        SegmentScore(AChoice.Probability, AChoice.StopChance, AStop) = 0;
+    end;
     LPaths[LCount].Node := LNode;
     LPaths[LCount].LogScore := Ln(LScore);
     LPaths[LCount].CloudTarget := LNodeCloudTarget;
@@ -1197,6 +1227,45 @@ var
     LSame: Boolean;
     LHardRejected: Boolean;
     LStepClouds: TCloudLookupLimits;
+    LStep: TStopStep;
+    LParentStates: TStopStates;
+
+    procedure Offer(const AChoice: TPrediction);
+    var
+      LStopPath: TStopPath;
+    begin
+      LStep.Choice := AChoice;
+      LStep.Signal := Default(TCloudCandidateSignal);
+      if AOptions.CloudLookup.Enabled and
+        (AOptions.CloudLookup.UseScoring or AOptions.CloudLookup.UseInCollapse) and
+        (Length(LActive.Clouds.Clouds) > 0) then
+      begin
+        LStep.Signal := EvaluateCloudCandidate(LActive.Clouds, AChoice.Link.Target,
+          AChoice.Link.Value, Length(LPrefix), AOptions.CloudMask,
+          AOptions.CloudLookup.UseSpatialBias,
+          IslandPositionById(LActive.Islands, AChoice.Link.Target));
+      end;
+      { Keep the stored node's learned evidence intact. Only the two weights
+        entering the path solver reflect this request's stop policy. }
+      if LUseProviders then
+      begin
+        Inc(ATrace.Proposals);
+        EvaluateStopping(APolicy, LStep, LParentStates, LStopPath.States,
+          LStopPath.Decision);
+      end
+      else
+      begin
+        LStopPath.Decision.Effective := AChoice.StopChance;
+      end;
+      AddChoice(AParent, AChoice, LMask, True, LActive, LStep.Signal,
+        LStopPath, LHardRejected);
+      if AChoice.Link.Value <> '' then
+      begin
+        AddChoice(AParent, AChoice, LMask, False, LActive, LStep.Signal,
+          LStopPath, LHardRejected);
+      end;
+    end;
+
   begin
     LPrefix := APrompt;
     LRemaining := AOptions.MaxBytes;
@@ -1235,7 +1304,28 @@ var
       Exit;
     end;
     LMask := OriginalDomain(LActive, LChoices[0].Link.Cue);
-    if Length(LChoices) > MaximumPathStates - LCount then
+    LParentStates := nil;
+    if LUseProviders then
+    begin
+      LStep.Prompt := APrompt;
+      LStep.Depth := LDepth;
+      LStep.AtlasIslands := LAtlasIslands;
+      LStep.AtlasClouds := LAtlasClouds;
+      LStep.History := AHistory;
+      if AParent >= 0 then
+      begin
+        LStep.Prefix := LPaths[AParent].Text;
+        LParentStates := LStopPaths[AParent].States;
+      end;
+      if APolicy.NeedsTopology or APolicy.CaptureTopology then
+      begin
+        LStep.Topology := ActiveTopology(LActive, Length(APrompt),
+          AOptions.Mask, AOptions.CloudMask);
+        Inc(ATrace.TopologyPasses);
+      end;
+    end;
+    if (Length(LChoices) > MaximumPathStates - LCount) and
+      not (LUseProviders and (APolicy.Mode = smExplore)) then
     begin
       LExtent := Length(LChoices[0].Link.Value);
       LSame := True;
@@ -1257,8 +1347,7 @@ var
           AOptions.MaxBacktracks, LPick) = csResolved then
         begin
           LHardRejected := False;
-          AddChoice(AParent, LChoices[LPick], LMask, True, LActive,
-            Length(LPrefix), LHardRejected);
+          Offer(LChoices[LPick]);
           if LHardRejected and (AParent = LBest) then
           begin
             RememberOpen(LActive, LPrefix);
@@ -1270,13 +1359,12 @@ var
     LHardRejected := False;
     for LChoice in LChoices do
     begin
-      AddChoice(AParent, LChoice, LMask, True, LActive, Length(LPrefix),
-        LHardRejected);
-      if LChoice.Link.Value <> '' then
+      if LCount >= MaximumPathStates then
       begin
-        AddChoice(AParent, LChoice, LMask, False, LActive, Length(LPrefix),
-          LHardRejected);
+        LTruncated := True;
+        Break;
       end;
+      Offer(LChoice);
     end;
     if LHardRejected and (AParent = LBest) then
     begin
@@ -1291,6 +1379,8 @@ var
   end;
 
 begin
+  ATrace := Default(TStopTrace);
+  LUseProviders := APolicy.Count > 0;
   CheckOptions(AReader, AOptions);
   Result := Default(TReplyGraph);
   Result.ModelId := AReader.ModelId;
@@ -1300,6 +1390,12 @@ begin
   LCache := Default(TExplorationCache);
   SetLength(LStates, MaximumPathStates);
   SetLength(LPaths, MaximumPathStates);
+  if LUseProviders then
+  begin
+    LAtlasIslands := AReader.IslandCount;
+    LAtlasClouds := AReader.CloudCount;
+    SetLength(LStopPaths, MaximumPathStates);
+  end;
   LOpen := Default(TReplyNode);
   LBest := -1;
   LCount := 0;
@@ -1601,8 +1697,16 @@ begin
     Result.Uncertainty := 0;
     SetLength(Result.Nodes, LStates[LSelected].Layer + 1);
     SetLength(LNodeCloudTargets, Length(Result.Nodes));
+    if LUseProviders then
+    begin
+      SetLength(ATrace.Steps, Length(Result.Nodes));
+    end;
     while LSelected >= 0 do
     begin
+      if LUseProviders then
+      begin
+        ATrace.Steps[LStates[LSelected].Layer] := LStopPaths[LSelected].Decision;
+      end;
       Result.Nodes[LStates[LSelected].Layer] := LPaths[LSelected].Node;
       LNodeCloudTargets[LStates[LSelected].Layer] :=
         LPaths[LSelected].CloudTarget;
@@ -1979,6 +2083,17 @@ function ContinueGraph(const AReader: TMuseReader; const APrompt: RawByteString;
   const AHistory: TMuseSpans; const AOptions: TGenerationOptions;
   const APrior: TReplyGraph): TReplyGraph;
 var
+  LTrace: TStopTrace;
+begin
+  Result := ContinueGraphWithStopping(AReader, APrompt, AHistory, AOptions, APrior,
+    Default(TStopPolicy), LTrace);
+end;
+
+function ContinueGraphWithStopping(const AReader: TMuseReader; const APrompt: RawByteString;
+  const AHistory: TMuseSpans; const AOptions: TGenerationOptions;
+  const APrior: TReplyGraph; const APolicy: TStopPolicy;
+  out ATrace: TStopTrace): TReplyGraph;
+var
   LDomainValue: RawByteString;
   LHistory: TMuseSpans;
   LId: Cardinal;
@@ -2013,6 +2128,7 @@ var
   end;
 
 begin
+  ATrace := Default(TStopTrace);
   if (AReader = nil) or (APrior.ModelId <> AReader.ModelId) or
     (APrior.Revision <> AReader.Revision) then
   begin
@@ -2083,7 +2199,7 @@ begin
     end;
   end;
   SetLength(LHistory, LCount);
-  Result := Generate(AReader, APrompt, LHistory, AOptions);
+  Result := GenerateWithStopping(AReader, APrompt, LHistory, AOptions, APolicy, ATrace);
 end;
 
 end.

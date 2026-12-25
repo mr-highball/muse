@@ -90,6 +90,7 @@ type
       out AId: Cardinal): TReadStatus; override;
     function ReadIsland(const AId: Cardinal;
       out AIsland: TMuseIsland): TReadStatus; override;
+    function IslandCount: Cardinal; override;
     function HasClouds: Boolean; override;
     function CloudCount: Cardinal; override;
     function FindCloudsBySpan(const ASpan: RawByteString;
@@ -197,6 +198,11 @@ begin
     end;
   end;
   Result := rsMissing;
+end;
+
+function TMemoryModelReader.IslandCount: Cardinal;
+begin
+  Result := Cardinal(Length(FIslands));
 end;
 
 function TMemoryModelReader.HasClouds: Boolean;

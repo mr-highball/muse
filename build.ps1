@@ -10,11 +10,13 @@ param(
   [switch] $Rebuild,
   [switch] $Win64,
   [switch] $CompileScaleProbes,
+  [switch] $CompareStopping,
   [string[]] $Tests = @(
     'boundary', 'smoke', 'replay', 'benchmark', 'evidence', 'adaptive',
     'cloud', 'ranking', 'argo', 'routing', 'collapse', 'sessions', 'pipeline',
     'lifecycle', 'remote', 'nextbyte', 'propagation', 'learnedpaths',
-    'edit', 'editcompare', 'accounts', 'harness'
+    'edit', 'editcompare', 'accounts', 'harness',
+    'grounding', 'biapower', 'stopproviders', 'stopcontext'
   )
 )
 
@@ -73,6 +75,9 @@ try {
     }
   }
   Write-Host "Checks $run"
+  if ($CompareStopping -and $Tests -notcontains 'historystop') {
+    $Tests += 'historystop'
+  }
   foreach ($test in $Tests) {
     & $fpc.Source @options "tests/muse.$test.lpr"
     if ($LASTEXITCODE -ne 0) {
@@ -80,6 +85,10 @@ try {
     }
     $executable = "./$bin/muse.$test$suffix"
     switch ($test) {
+      { $_ -eq 'historystop' -and $CompareStopping } {
+        & $executable "$run/$test" --providers
+        break
+      }
       'replay' {
         & $executable emit "$run/replay.txt"
         if ($LASTEXITCODE -ne 0) {
@@ -143,6 +152,7 @@ try {
   if (Test-Path -LiteralPath 'tools/muse.serviced.lpr' -PathType Leaf) {
     $tools += 'muse.serviced'
   }
+  $tools += 'muse.stoptrial'
   if ($CompileScaleProbes) {
     $tools += 'muse.scale', 'muse.stage-scale', 'argo.scale', 'muse.predict'
   }

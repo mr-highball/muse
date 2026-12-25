@@ -17,6 +17,7 @@ uses
   Math,
   SysUtils,
   argo.store,
+  muse.bia,
   muse.checks,
   muse.clouds,
   muse.evaluation,
@@ -24,6 +25,7 @@ uses
   muse.learning,
   muse.lookup,
   muse.model,
+  muse.termination,
   muse.training;
 
 type
@@ -245,6 +247,131 @@ begin
   Check(not LSignal.Matched,
     'Unconditional island transition widened into a prefix match');
   WriteLn('CONTEXT-SPAN exact=pass longer_prefix=pass negative=pass owner=pass');
+end;
+
+{ Score after generation. The policies never receive the requested answer or
+  its length. The same reopened Argo model supplies all six comparisons. }
+procedure CompareStopProviders(const AReader: TMuseReader; const ALabel: String;
+  const ASamePrefix: Boolean);
+const
+  CNames: array[0..5] of String = ('learned', 'bia', 'blend', 'three',
+    'bia-explore', 'blend-explore');
+var
+  LPolicy: TStopPolicy;
+  LOptions: TGenerationOptions;
+  LTrace: TStopTrace;
+  LReply: TReplyGraph;
+  LBase: TReplyGraph;
+  LProfile: Integer;
+  LIndex: Integer;
+  LWhole: Integer;
+  LEarly: Integer;
+  LLong: Integer;
+  LMatched: Integer;
+  LExplored: Integer;
+  LTotal: Integer;
+  LExhausted: Integer;
+  LIncomplete: Integer;
+
+  procedure Trial(const APrompt, AHistory, AExpected: RawByteString);
+  var
+    LStep: TStopDecision;
+  begin
+    LReply := GenerateWithStopping(AReader, APrompt, [AHistory], LOptions,
+      LPolicy, LTrace);
+    if LProfile = 0 then
+    begin
+      LBase := Generate(AReader, APrompt, [AHistory], LOptions);
+      Check((LBase.Output = LReply.Output) and (LBase.Reason = LReply.Reason) and
+        (LBase.HasCandidate = LReply.HasCandidate), 'Learned provider changed baseline');
+    end;
+    Inc(LTotal);
+    if not LReply.HasCandidate or (LReply.Reason <> grComplete) then
+    begin
+      Inc(LIncomplete);
+    end
+    else if LReply.Output = AExpected then
+    begin
+      Inc(LWhole);
+    end;
+    if Length(LReply.Output) < Length(AExpected) then
+    begin
+      Inc(LEarly);
+    end
+    else if Length(LReply.Output) > Length(AExpected) then
+    begin
+      Inc(LLong);
+    end;
+    Inc(LMatched, SharedPrefixLength(LReply.Output, AExpected));
+    for LStep in LTrace.Steps do
+    begin
+      if LStep.Exploratory then
+      begin
+        Inc(LExplored);
+      end;
+      if LStep.Exhausted then
+      begin
+        Inc(LExhausted);
+      end;
+    end;
+    if ASamePrefix then
+    begin
+      WriteLn('PROVIDER-EOF policy=', CNames[LProfile], ' history=', AHistory,
+        ' output=', LReply.Output, ' reason=', ReasonName(LReply.Reason));
+    end;
+  end;
+
+begin
+  if ParamStr(2) <> '--providers' then
+  begin
+    Exit;
+  end;
+  LOptions := MakeModeOptions(cmWfc);
+  for LProfile := Low(CNames) to High(CNames) do
+  begin
+    LPolicy := Default(TStopPolicy);
+    if LProfile >= 4 then
+    begin
+      LPolicy.Mode := smExplore;
+    end;
+    if not (LProfile in [1, 4]) then
+    begin
+      AddStopProvider(LPolicy, LearnedStopProvider);
+    end;
+    if LProfile <> 0 then
+    begin
+      AddStopProvider(LPolicy, BiaProvider);
+    end;
+    if LProfile = 3 then
+    begin
+      AddStopProvider(LPolicy, CloudStopProvider);
+    end;
+    LWhole := 0;
+    LEarly := 0;
+    LLong := 0;
+    LIncomplete := 0;
+    LExplored := 0;
+    LExhausted := 0;
+    LMatched := 0;
+    LTotal := 0;
+    if ASamePrefix then
+    begin
+      Trial('S1>', 'BR#XYZ', 'ok');
+      Trial('S1>', 'DT#XYZ', 'ok+more!');
+    end
+    else
+    begin
+      for LIndex := Low(CPrompts) to High(CPrompts) do
+      begin
+        Trial(CPrompts[LIndex], 'BR#XYZ', CShortStops[LIndex]);
+        Trial(CPrompts[LIndex], 'DT#XYZ', CLongReplies[LIndex]);
+      end;
+    end;
+    WriteLn('PROVIDER regime=', ALabel, ' policy=', CNames[LProfile],
+      ' whole=', LWhole, '/', LTotal, ' short=', LEarly, ' long=', LLong,
+      ' incomplete=', LIncomplete, ' matched=', LMatched,
+      ' exploratory_edges=', LExplored, ' depleted_steps=', LExhausted);
+  end;
 end;
 
 procedure RunLearnedHistoryRegime(const ARoot, ALabel: String;
@@ -478,6 +605,7 @@ begin
         ' argo_cloud_bytes=', LMetrics[LMode].CloudBytes);
     end;
 
+    CompareStopProviders(LStore, ALabel, False);
     LBaselineDetail := LMetrics[cmWfc].DetailWhole;
     Check((LMetrics[cmIslands].Whole = 6) and
       (LMetrics[cmIslands].BriefWhole = 6) and
@@ -747,6 +875,7 @@ begin
   LStore := TArgoStore.Create(ARoot, 'v1', 256);
   try
     Check(LStore.OpenStatus = rsReady, LStore.LastError);
+    CompareStopProviders(LStore, 'eof', True);
     for LMode := Low(TCompareMode) to High(TCompareMode) do
     begin
       LOpts := MakeModeOptions(LMode);

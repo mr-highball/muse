@@ -193,6 +193,8 @@ type
       out AId: Cardinal): TReadStatus; virtual; abstract;
     function ReadIsland(const AId: Cardinal;
       out AIsland: TMuseIsland): TReadStatus; virtual; abstract;
+    { Population metadata only. Readers without a count return zero. }
+    function IslandCount: Cardinal; virtual;
     function HasClouds: Boolean; virtual;
     function CloudCount: Cardinal; virtual;
     function FindCloudsBySpan(const ASpan: RawByteString;
@@ -234,6 +236,11 @@ begin
   Result.MinDescriptionGain := 1;
   Result.MaxScratchBytes := 67108864;
   Result.Workers := 0;
+end;
+
+function TMuseReader.IslandCount: Cardinal;
+begin
+  Result := 0;
 end;
 
 function TMuseReader.HasClouds: Boolean;

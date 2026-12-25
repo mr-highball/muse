@@ -279,7 +279,7 @@ type
     function LastError: String;
     function OpenStatus: TReadStatus;
     function FormatVersion: Cardinal;
-    function IslandCount: Cardinal;
+    function IslandCount: Cardinal; override;
     function LinkCount: QWord;
     function ListIslandIDs(out AIDs: TArgoIslandIDs): TReadStatus; overload;
     function ListIslandIDs(out AIDs: TArgoIslandIDs;
