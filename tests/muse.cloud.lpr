@@ -429,14 +429,23 @@ begin
     end;
     for LLink in LCloud.Links do
     begin
-      Check((LLink.TargetCloud > 0) or (LLink.TargetIsland > 0),
-        'Cloud link lacked both TargetCloud and TargetIsland');
-      if LLink.TargetSpan <> '' then
+      if LLink.TargetKind = tkVacuum then
       begin
-        Check(LLink.TargetIsland > 0,
-          'Cloud link with nonempty TargetSpan lacked TargetIsland');
-        Check(IslandOwnsSpan(AModel.Islands, LLink.TargetIsland,
-          LLink.TargetSpan), 'Cloud link TargetIsland does not own TargetSpan');
+        Check((LLink.TargetCloud = 0) and (LLink.TargetIsland = 0) and
+          (LLink.TargetSpan = ''),
+          'Vacuum cloud link carried non-zero target or TargetSpan');
+      end
+      else
+      begin
+        Check((LLink.TargetCloud > 0) or (LLink.TargetIsland > 0),
+          'Cloud link lacked both TargetCloud and TargetIsland');
+        if LLink.TargetSpan <> '' then
+        begin
+          Check(LLink.TargetIsland > 0,
+            'Cloud link with nonempty TargetSpan lacked TargetIsland');
+          Check(IslandOwnsSpan(AModel.Islands, LLink.TargetIsland,
+            LLink.TargetSpan), 'Cloud link TargetIsland does not own TargetSpan');
+        end;
       end;
     end;
   end;
@@ -502,6 +511,7 @@ var
       for LJ := 0 to High(ALeft[LI].Links) do
       begin
         Check((ALeft[LI].Links[LJ].ConditionCloud = ARight[LI].Links[LJ].ConditionCloud) and
+          (ALeft[LI].Links[LJ].TargetKind = ARight[LI].Links[LJ].TargetKind) and
           (ALeft[LI].Links[LJ].TargetCloud = ARight[LI].Links[LJ].TargetCloud) and
           (ALeft[LI].Links[LJ].TargetIsland = ARight[LI].Links[LJ].TargetIsland) and
           (ALeft[LI].Links[LJ].Support = ARight[LI].Links[LJ].Support) and
@@ -1238,13 +1248,23 @@ begin
     end;
     for J := 0 to High(LModelA.Clouds[I].Links) do
     begin
-      Check((LModelA.Clouds[I].Links[J].TargetCloud > 0) or
-        (LModelA.Clouds[I].Links[J].TargetIsland > 0),
-        'RemapCloudIslands left an orphan cloud link');
-      if LModelA.Clouds[I].Links[J].TargetSpan <> '' then
+      if LModelA.Clouds[I].Links[J].TargetKind = tkVacuum then
       begin
-        Check(LModelA.Clouds[I].Links[J].TargetIsland > 100,
-          'RemapCloudIslands did not update Link.TargetIsland');
+        Check((LModelA.Clouds[I].Links[J].TargetCloud = 0) and
+          (LModelA.Clouds[I].Links[J].TargetIsland = 0) and
+          (LModelA.Clouds[I].Links[J].TargetSpan = ''),
+          'RemapCloudIslands corrupted vacuum cloud link');
+      end
+      else
+      begin
+        Check((LModelA.Clouds[I].Links[J].TargetCloud > 0) or
+          (LModelA.Clouds[I].Links[J].TargetIsland > 0),
+          'RemapCloudIslands left an orphan cloud link');
+        if LModelA.Clouds[I].Links[J].TargetSpan <> '' then
+        begin
+          Check(LModelA.Clouds[I].Links[J].TargetIsland > 100,
+            'RemapCloudIslands did not update Link.TargetIsland');
+        end;
       end;
     end;
   end;

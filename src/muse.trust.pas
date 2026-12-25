@@ -12,6 +12,7 @@ unit muse.trust;
 interface
 
 uses
+  muse.model,
   muse.lookup;
 
 const
@@ -65,7 +66,8 @@ function ValidTrustEdge(const AEdge: TTrustEdge): Boolean;
 function CreateTrustGraph(const AModelId, ARevision: String;
   const AEdges: TTrustEdges): ITrustGraph;
 procedure CheckTrustRevision(const AGraph: ITrustGraph; const AModelId, ARevision: String);
-function TrustRegions(const AActive: TActivation; const AInputLength: Integer): TTrustRegions;
+function TrustRegions(const AActive: TActivation; const AInputLength: Integer;
+  const AExcludeClouds: TCloudIds = nil): TTrustRegions;
 function EstimateTrust(const AGraph: ITrustGraph; const ARegions: TTrustRegions;
   const AProvider: String): TTrustEstimate;
 
@@ -73,8 +75,7 @@ implementation
 
 uses
   SysUtils,
-  Math,
-  muse.model;
+  Math;
 
 type
   TMemoryTrustGraph = class(TInterfacedObject, ITrustGraph)
@@ -268,7 +269,8 @@ begin
   end;
 end;
 
-function TrustRegions(const AActive: TActivation; const AInputLength: Integer): TTrustRegions;
+function TrustRegions(const AActive: TActivation; const AInputLength: Integer;
+  const AExcludeClouds: TCloudIds): TTrustRegions;
 var
   LEvent: TReadEvent;
   LHypothesis: TCloudHypothesis;
@@ -276,6 +278,20 @@ var
   LKind: TTrustKind;
   LCount: Integer;
   LGroups: array[TTrustKind] of TTrustRegions;
+
+  function IsExcludedCloud(const ACloudId: Cardinal): Boolean;
+  var
+    LIndex: Integer;
+  begin
+    for LIndex := 0 to High(AExcludeClouds) do
+    begin
+      if AExcludeClouds[LIndex] = ACloudId then
+      begin
+        Exit(True);
+      end;
+    end;
+    Result := False;
+  end;
 
   procedure IncludeRegion(const AKind: TTrustKind; const AId: Cardinal; const ASpan: Integer);
   var
@@ -346,6 +362,10 @@ begin
   end;
   for LHypothesis in AActive.Clouds.Hypotheses do
   begin
+    if IsExcludedCloud(LHypothesis.CloudId) then
+    begin
+      Continue;
+    end;
     if LHypothesis.Cause = ccHistory then
     begin
       IncludeRegion(trHistoryCloud, LHypothesis.CloudId, LHypothesis.MatchedBytes);

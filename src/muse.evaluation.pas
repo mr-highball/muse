@@ -446,6 +446,10 @@ var
   LCloudIndex: Integer;
   LMember: TCloudMember;
 begin
+  if ALink.TargetKind = tkVacuum then
+  begin
+    Exit(False);
+  end;
   if ALink.TargetSpan <> '' then
   begin
     if ALink.TargetSpan = AValue then
@@ -614,8 +618,8 @@ begin
     LCloud := AClouds.Clouds[LGap];
     for LLink in LCloud.Links do
     begin
-      if (LLink.Support <= 0) or (LLink.Conflict < 0) or
-        CloudLinkMasked(LCloud.Id, LLink, AMask) or
+      if (LLink.TargetKind = tkVacuum) or (LLink.Support <= 0) or
+        (LLink.Conflict < 0) or CloudLinkMasked(LCloud.Id, LLink, AMask) or
         not CloudMatchesCandidate(AClouds.Clouds, LLink, ATargetIsland, AValue) then
       begin
         Continue;

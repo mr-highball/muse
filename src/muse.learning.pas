@@ -50,6 +50,12 @@ type
   TSpanEvidence = record
     Span: RawByteString;
     Count: Int64;
+    EofCount: Int64;
+    PrunedOutFlux: Int64;
+    HeuristicLeakFlux: Int64;
+    MaxSingleLeakTail: Int64;
+    StartContCount: Int64;
+    NegSpace: TNegativeSpaceMask;
     Contributions: TSourceContributions;
   end;
   TSpanEvidenceList = array of TSpanEvidence;
@@ -88,6 +94,8 @@ type
     JointObservations: Int64;
     PrunedEvidence: Int64;
     PrunedLinks: Int64;
+    RevTotalStop: Int64;
+    RevTotalCont: Int64;
   end;
 
   TLinkIntervention = record
@@ -111,6 +119,12 @@ function DisableLink(var AIslands: TMuseIslands; const AIslandIndex,
   ALinkIndex: Integer): TLinkIntervention;
 procedure RestoreLink(var AIslands: TMuseIslands;
   var AIntervention: TLinkIntervention);
+procedure RecordFollowerByte(var AMask: TNegativeSpaceMask; const AByte: Byte;
+  const ACount: Int64 = 1);
+procedure RecordEofExposure(var AMask: TNegativeSpaceMask;
+  const ACount: Int64 = 1);
+function MergeNegativeSpace(const ALeft,
+  ARight: TNegativeSpaceMask): TNegativeSpaceMask;
 
 implementation
 
@@ -164,7 +178,7 @@ type
     FPosition: Int64;
     function Span(const AEndBack, AWidth: Integer): Integer; inline;
     procedure Trace(var AList: TSourceContributions; const AOffset, AOrdinal: Int64);
-    procedure RecordLink(const AContext, AValue: Integer; const AStop: Boolean;
+    procedure RecordLink(const ACue, AContext, AValue: Integer; const AStop: Boolean;
       const AOffset: Int64);
     procedure Observe(const ACue, AGiven, AValue, AWidth: Integer; const ALast: Boolean);
     procedure Consume(const AByte: Byte; const ALast: Boolean);
@@ -174,6 +188,57 @@ type
     function Learn(const ASources: array of TLearningSource;
       const ALimits: TLearningLimits): TLearningResult;
   end;
+
+function SaturatingAddU32(const ALeft: Cardinal; const ARight: Int64): Cardinal;
+begin
+  if ARight <= 0 then
+  begin
+    Exit(ALeft);
+  end;
+  if QWord(ARight) >= QWord(High(Cardinal)) - QWord(ALeft) then
+  begin
+    Exit(High(Cardinal));
+  end;
+  Result := Cardinal(QWord(ALeft) + QWord(ARight));
+end;
+
+procedure RecordFollowerByte(var AMask: TNegativeSpaceMask; const AByte: Byte;
+  const ACount: Int64);
+begin
+  if ACount <= 0 then
+  begin
+    Exit;
+  end;
+  AMask.SeenFollowers[AByte shr 6] :=
+    AMask.SeenFollowers[AByte shr 6] or (QWord(1) shl (AByte and 63));
+  AMask.TotalExposures := SaturatingAddU32(AMask.TotalExposures, ACount);
+end;
+
+procedure RecordEofExposure(var AMask: TNegativeSpaceMask; const ACount: Int64);
+begin
+  if ACount <= 0 then
+  begin
+    Exit;
+  end;
+  AMask.TotalExposures := SaturatingAddU32(AMask.TotalExposures, ACount);
+  AMask.EofExposures := SaturatingAddU32(AMask.EofExposures, ACount);
+end;
+
+function MergeNegativeSpace(const ALeft,
+  ARight: TNegativeSpaceMask): TNegativeSpaceMask;
+var
+  LIdx: Integer;
+begin
+  for LIdx := 0 to 3 do
+  begin
+    Result.SeenFollowers[LIdx] :=
+      ALeft.SeenFollowers[LIdx] or ARight.SeenFollowers[LIdx];
+  end;
+  Result.TotalExposures :=
+    SaturatingAddU32(ALeft.TotalExposures, Int64(ARight.TotalExposures));
+  Result.EofExposures :=
+    SaturatingAddU32(ALeft.EofExposures, Int64(ARight.EofExposures));
+end;
 
 function DefaultLearningLimits: TLearningLimits;
 begin
@@ -300,20 +365,36 @@ begin
   AList[LIndex].OccurrenceOrdinal := AOrdinal;
 end;
 
-procedure TLearner.RecordLink(const AContext, AValue: Integer; const AStop: Boolean;
-  const AOffset: Int64);
+procedure TLearner.RecordLink(const ACue, AContext, AValue: Integer;
+  const AStop: Boolean; const AOffset: Int64);
 var
   LId: Integer;
 begin
   if (AContext < 0) or (AValue < 0) then
   begin
     Inc(FData.PrunedLinks);
+    if ACue >= 0 then
+    begin
+      Inc(FData.Evidence[ACue].PrunedOutFlux);
+      if FData.Evidence[ACue].MaxSingleLeakTail < 1 then
+      begin
+        FData.Evidence[ACue].MaxSingleLeakTail := 1;
+      end;
+    end;
     Exit;
   end;
   LId := FLinks.Locate(AContext, AValue, FData.Limits.MaxLinks);
   if LId < 0 then
   begin
     Inc(FData.PrunedLinks);
+    if ACue >= 0 then
+    begin
+      Inc(FData.Evidence[ACue].PrunedOutFlux);
+      if FData.Evidence[ACue].MaxSingleLeakTail < 1 then
+      begin
+        FData.Evidence[ACue].MaxSingleLeakTail := 1;
+      end;
+    end;
     Exit;
   end;
   if LId >= Length(FData.LinkEvidence) then
@@ -343,6 +424,14 @@ begin
   if (ACue < 0) or ((AValue < 0) and (AWidth > 0)) then
   begin
     Inc(FData.PrunedLinks);
+    if (ACue >= 0) and (AWidth > 0) then
+    begin
+      Inc(FData.Evidence[ACue].PrunedOutFlux);
+      if FData.Evidence[ACue].MaxSingleLeakTail < 1 then
+      begin
+        FData.Evidence[ACue].MaxSingleLeakTail := 1;
+      end;
+    end;
     Exit;
   end;
   { End-only contexts never preempt real successors in the global budget. }
@@ -366,6 +455,11 @@ begin
   if LId < 0 then
   begin
     Inc(FData.PrunedLinks);
+    Inc(FData.Evidence[ACue].PrunedOutFlux);
+    if FData.Evidence[ACue].MaxSingleLeakTail < 1 then
+    begin
+      FData.Evidence[ACue].MaxSingleLeakTail := 1;
+    end;
     Exit;
   end;
   if LId >= Length(FCounts) then
@@ -378,7 +472,7 @@ begin
   begin
     Inc(FCounts[LId].Trials);
   end;
-  RecordLink(LId, AValue, ALast, FPosition - AWidth + 1);
+  RecordLink(ACue, LId, AValue, ALast, FPosition - AWidth + 1);
 end;
 
 procedure TLearner.Consume(const AByte: Byte; const ALast: Boolean);
@@ -389,6 +483,7 @@ var
   LPrefix: Integer;
   LCount: Integer;
   LId: Integer;
+  LPrev: Integer;
   LCue: Integer;
   LGiven: Integer;
   LCueWidth: Integer;
@@ -445,6 +540,34 @@ begin
     Trace(FData.Evidence[LId].Contributions, FPosition - LWidth + 1,
       FData.Evidence[LId].Count);
     Inc(FData.Evidence[LId].Count);
+  end;
+
+  if FPosition > 0 then
+  begin
+    for LWidth := 1 to Integer(Min(Int64(FData.Limits.MaxSpan), FPosition)) do
+    begin
+      LPrev := Span(1, LWidth);
+      if LPrev >= 0 then
+      begin
+        RecordFollowerByte(FData.Evidence[LPrev].NegSpace, AByte);
+        if FPosition = LWidth then
+        begin
+          Inc(FData.Evidence[LPrev].StartContCount);
+        end;
+      end;
+    end;
+  end;
+  if ALast then
+  begin
+    for LWidth := 1 to LMax do
+    begin
+      LId := FWindow[FHead][LWidth];
+      if LId >= 0 then
+      begin
+        Inc(FData.Evidence[LId].EofCount);
+        RecordEofExposure(FData.Evidence[LId].NegSpace);
+      end;
+    end;
   end;
 
   { Record each local suffix as a possible cue. Longer values use one
@@ -1277,6 +1400,7 @@ var
   LSizes: TIndices;
   LLinks: TIndices;
   LIndex: Integer;
+  LLinkIndex: Integer;
   LOwner: Integer;
   LLink: TIslandLink;
 begin
@@ -1358,6 +1482,56 @@ begin
     end;
     AData.Islands[LOwner].Links[LLinks[LOwner]] := LLink;
     Inc(LLinks[LOwner]);
+  end;
+  AData.RevTotalStop := 0;
+  AData.RevTotalCont := 0;
+  for LIndex := 0 to High(AData.Islands) do
+  begin
+    AData.Islands[LIndex].Flux := Default(TKirchhoffFlux);
+    AData.Islands[LIndex].Glue := Default(TFragmentGlueFlux);
+    AData.Islands[LIndex].NegSpace := Default(TNegativeSpaceMask);
+    AData.Islands[LIndex].FluxLegacySynthesized := False;
+  end;
+  for LIndex := 0 to High(LGroup) do
+  begin
+    LOwner := LGroup[LIndex];
+    Inc(AData.Islands[LOwner].Flux.SinkFlux, AData.Evidence[LIndex].EofCount);
+    Inc(AData.Islands[LOwner].Flux.HeuristicLeakFlux,
+      AData.Evidence[LIndex].HeuristicLeakFlux);
+    Inc(AData.Islands[LOwner].Flux.LeakFlux,
+      AData.Evidence[LIndex].PrunedOutFlux +
+      AData.Evidence[LIndex].HeuristicLeakFlux);
+    if (AData.Evidence[LIndex].EofCount > 0) and
+      (AData.Evidence[LIndex].StartContCount > 0) then
+    begin
+      Inc(AData.Islands[LOwner].Glue.StartGlueFlux,
+        AData.Evidence[LIndex].StartContCount);
+    end;
+    if AData.Evidence[LIndex].MaxSingleLeakTail >
+      AData.Islands[LOwner].Glue.MaxSingleLeakTail then
+    begin
+      AData.Islands[LOwner].Glue.MaxSingleLeakTail :=
+        AData.Evidence[LIndex].MaxSingleLeakTail;
+    end;
+    AData.Islands[LOwner].NegSpace := MergeNegativeSpace(
+      AData.Islands[LOwner].NegSpace, AData.Evidence[LIndex].NegSpace);
+  end;
+  for LIndex := 0 to High(AData.Islands) do
+  begin
+    for LLinkIndex := 0 to High(AData.Islands[LIndex].Links) do
+    begin
+      if AData.Islands[LIndex].Links[LLinkIndex].Value <> '' then
+      begin
+        Inc(AData.Islands[LIndex].Flux.OutFlux,
+          AData.Islands[LIndex].Links[LLinkIndex].Support);
+      end;
+    end;
+    AData.Islands[LIndex].Flux.InFlux :=
+      AData.Islands[LIndex].Flux.OutFlux +
+      AData.Islands[LIndex].Flux.SinkFlux +
+      AData.Islands[LIndex].Flux.LeakFlux;
+    Inc(AData.RevTotalStop, AData.Islands[LIndex].Flux.SinkFlux);
+    Inc(AData.RevTotalCont, AData.Islands[LIndex].Flux.OutFlux);
   end;
 end;
 
@@ -1556,6 +1730,16 @@ begin
     AppendTrace(Result.Evidence[LWrite].Contributions, LSpan.Contributions,
       Result.Evidence[LWrite].Count);
     Inc(Result.Evidence[LWrite].Count, LSpan.Count);
+    Inc(Result.Evidence[LWrite].EofCount, LSpan.EofCount);
+    Inc(Result.Evidence[LWrite].PrunedOutFlux, LSpan.PrunedOutFlux);
+    Inc(Result.Evidence[LWrite].HeuristicLeakFlux, LSpan.HeuristicLeakFlux);
+    if LSpan.MaxSingleLeakTail > Result.Evidence[LWrite].MaxSingleLeakTail then
+    begin
+      Result.Evidence[LWrite].MaxSingleLeakTail := LSpan.MaxSingleLeakTail;
+    end;
+    Inc(Result.Evidence[LWrite].StartContCount, LSpan.StartContCount);
+    Result.Evidence[LWrite].NegSpace := MergeNegativeSpace(
+      Result.Evidence[LWrite].NegSpace, LSpan.NegSpace);
   end;
   SetLength(Result.Evidence, LWrite + 1);
   LWrite := -1;
@@ -1659,6 +1843,13 @@ begin
   AIslands[AIslandIndex].Links[ALinkIndex].Support := 0;
   AIslands[AIslandIndex].Links[ALinkIndex].Conflict := 0;
   AIslands[AIslandIndex].Links[ALinkIndex].Stops := 0;
+  if (not AIslands[AIslandIndex].FluxLegacySynthesized) and
+    (Result.Link.Value <> '') and (Result.Link.Support > 0) and
+    (AIslands[AIslandIndex].Flux.OutFlux >= Result.Link.Support) then
+  begin
+    Dec(AIslands[AIslandIndex].Flux.OutFlux, Result.Link.Support);
+    Inc(AIslands[AIslandIndex].Flux.LeakFlux, Result.Link.Support);
+  end;
 end;
 
 procedure RestoreLink(var AIslands: TMuseIslands;
@@ -1698,6 +1889,16 @@ begin
     Copy(AIslands[AIntervention.IslandIndex].Links);
   AIslands[AIntervention.IslandIndex].Links[AIntervention.LinkIndex] :=
     AIntervention.Link;
+  if (not AIslands[AIntervention.IslandIndex].FluxLegacySynthesized) and
+    (AIntervention.Link.Value <> '') and (AIntervention.Link.Support > 0) and
+    (AIslands[AIntervention.IslandIndex].Flux.LeakFlux >=
+    AIntervention.Link.Support) then
+  begin
+    Inc(AIslands[AIntervention.IslandIndex].Flux.OutFlux,
+      AIntervention.Link.Support);
+    Dec(AIslands[AIntervention.IslandIndex].Flux.LeakFlux,
+      AIntervention.Link.Support);
+  end;
   AIntervention.Active := False;
 end;
 

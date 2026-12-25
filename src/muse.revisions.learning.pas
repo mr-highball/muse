@@ -292,8 +292,13 @@ begin
   AStats := Default(TRevisionBuildStats);
   AError := '';
   Result := Build(ASources, AMode, AControl, AModel.Islands, AStats, AError);
-  if (not Result) or (not FCloudOptions.Enabled) then
+  if not Result then
   begin
+    Exit;
+  end;
+  if not FCloudOptions.Enabled then
+  begin
+    FinalizeModelRevisionTotals(AModel);
     Exit;
   end;
   SetLength(LLearningSources, Length(ASources));
@@ -325,6 +330,7 @@ begin
       end;
       AModel.Clouds := LearnClouds(LLearningSources, AModel.Islands,
         FCloudOptions, LCloudStats);
+      FinalizeModelRevisionTotals(AModel);
       if (AControl <> nil) and AControl.Cancelled then
       begin
         AModel := Default(TMuseModel);

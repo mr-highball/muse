@@ -17,7 +17,8 @@ param(
     'lifecycle', 'remote', 'nextbyte', 'propagation', 'learnedpaths',
     'edit', 'editcompare', 'accounts', 'harness',
     'grounding', 'biapower', 'stopproviders', 'stopcontext',
-    'feedback', 'trustfeed', 'trustcollapse', 'trusthistory', 'truststore'
+    'feedback', 'trustfeed', 'trustcollapse', 'trusthistory', 'truststore',
+    'stopstack'
   )
 )
 
@@ -99,7 +100,7 @@ try {
       }
       { $_ -in 'argo', 'routing', 'collapse', 'benchmark', 'learnedpaths',
           'transforms', 'edit', 'editcompare', 'editdiscover', 'historystop',
-          'trusthistory', 'truststore' } {
+          'trusthistory', 'truststore', 'stopstack' } {
         & $executable "$run/$test"
       }
       'sessions' {

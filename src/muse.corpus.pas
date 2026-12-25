@@ -33,6 +33,7 @@ implementation
 uses
   SysUtils,
   Math,
+  muse.model,
   muse.lifecycle.lock,
   {$IFDEF MSWINDOWS}
   Windows;
@@ -97,6 +98,7 @@ type
     Count: Integer;
     Source: Integer;
     Offset: Int64;
+    SourceLength: Int64;
     Last: Boolean;
     Right: Integer;
   end;
@@ -174,6 +176,11 @@ type
     FCount: TCounts;
     FStops: TCounts;
     FHistory: TCounts;
+    FSpanEof: TCounts;
+    FSpanPrunedOut: TCounts;
+    FSpanHeuristicLeak: TCounts;
+    FSpanStartCont: TCounts;
+    FSpanNegSpace: array of TNegativeSpaceMask;
     FTraceData: array of TSamples;
     FBoundaries: Int64;
     FSpanTrials: Int64;
@@ -1477,6 +1484,45 @@ begin
   end;
   SetLength(ADict.MultiGivenMask, ADict.SpanCount);
   SetLength(AData.Evidence, ADict.SpanCount);
+  for I := 0 to CChannels - 1 do
+  begin
+    if (APairs[I] > 0) and (ADict.Forward[I] = 0) then
+    begin
+      LParent := ADict.Unigrams[I shr 8];
+      if (LParent >= 0) and
+        (APairs[I] > AData.Evidence[LParent].MaxSingleLeakTail) then
+      begin
+        AData.Evidence[LParent].MaxSingleLeakTail := APairs[I];
+      end;
+    end;
+  end;
+  for I := 0 to LUnifiedCount - 1 do
+  begin
+    LItem := LUnified[I];
+    if LItem.Key.Width < 3 then
+    begin
+      Continue;
+    end;
+    LParent := ADict.Unigrams[LItem.Key.Bytes[0]];
+    for J := 1 to LItem.Key.Width - 2 do
+    begin
+      if LParent < 0 then
+      begin
+        Break;
+      end;
+      LParent := ADict.Child(LParent, LItem.Key.Bytes[J]);
+    end;
+    if LParent < 0 then
+    begin
+      Continue;
+    end;
+    LId := ADict.Child(LParent, LItem.Key.Bytes[LItem.Key.Width - 1]);
+    if ((LId < 0) or (ADict.Edges[LId] = 0)) and
+      (LItem.Mass > AData.Evidence[LParent].MaxSingleLeakTail) then
+    begin
+      AData.Evidence[LParent].MaxSingleLeakTail := LItem.Mass;
+    end;
+  end;
 end;
 
 procedure FinishEndLinks(var AData: TLearningResult; var ADict: TDictionary;
@@ -1793,6 +1839,8 @@ var
   LSeenFlag: Boolean;
   LMCIdx: Integer;
   LDist: Integer;
+  LHasFwd: Boolean;
+  LChildId: Integer;
 
   procedure PushMultiRing(const ASpanId, AEndPos: Integer);
   var
@@ -1844,13 +1892,35 @@ var
     Inc(FCount[AId]);
   end;
 
+  procedure RecordSpanObs(const ASpanId, AEndPos: Integer;
+    const AHasRetainedForward: Boolean); inline;
+  begin
+    if LOrigin + AEndPos + 1 = LPart.SourceLength then
+    begin
+      Inc(FSpanEof[ASpanId]);
+      RecordEofExposure(FSpanNegSpace[ASpanId]);
+    end
+    else if AEndPos + 1 < LRight then
+    begin
+      RecordFollowerByte(FSpanNegSpace[ASpanId], FBytes[AEndPos + 1]);
+      if LOrigin + I = 0 then
+      begin
+        Inc(FSpanStartCont[ASpanId]);
+      end;
+      if not AHasRetainedForward then
+      begin
+        Inc(FSpanPrunedOut[ASpanId]);
+      end;
+    end;
+  end;
+
   procedure RecordEdge(const AId, APosition, ASpanId: Integer); inline;
   var
     LAtEof: Boolean;
+    LCueSpan: Integer;
   begin
     RecordHit(FDict^.SpanCount + AId, APosition);
-    LAtEof := (APosition + 1 >= LRight) and
-      (LPart.Last or (APosition + 1 < LEnd));
+    LAtEof := (LOrigin + APosition + 1 = LPart.SourceLength);
     if LAtEof then
     begin
       Inc(FStops[AId]);
@@ -1873,6 +1943,22 @@ var
       Exit;
     end;
     Inc(FStops[AId]);
+    if AId < FDict^.LocalCount then
+    begin
+      LCueSpan := FDict^.Condition[AId];
+    end
+    else if (APosition > 0) and (AId < FDict^.EndStart) then
+    begin
+      LCueSpan := FDict^.Unigrams[FBytes[APosition - 1]];
+    end
+    else
+    begin
+      LCueSpan := -1;
+    end;
+    if (LCueSpan >= 0) and (LCueSpan < FDict^.SpanCount) then
+    begin
+      Inc(FSpanHeuristicLeak[LCueSpan]);
+    end;
   end;
 
 begin
@@ -1880,6 +1966,11 @@ begin
   SetLength(FTraceData, Length(FCount));
   SetLength(FStops, FDict^.LinkCount);
   SetLength(FHistory, FDict^.Conditions);
+  SetLength(FSpanEof, FDict^.SpanCount);
+  SetLength(FSpanPrunedOut, FDict^.SpanCount);
+  SetLength(FSpanHeuristicLeak, FDict^.SpanCount);
+  SetLength(FSpanStartCont, FDict^.SpanCount);
+  SetLength(FSpanNegSpace, FDict^.SpanCount);
   for LPart in FParts do
   begin
     LEnd := LPart.Start + LPart.Count;
@@ -1926,6 +2017,9 @@ begin
       if LId >= 0 then
       begin
         RecordHit(LId, I);
+        LHasFwd := (I + 1 < LRight) and
+          (FDict^.Forward[Integer(FBytes[I]) * 256 + FBytes[I + 1]] > 0);
+        RecordSpanObs(LId, I, LHasFwd);
       end;
       if LPart.Last and (I = LEnd - 1) then
       begin
@@ -2051,6 +2145,13 @@ begin
         Continue;
       end;
       RecordHit(LId, I);
+      LHasFwd := False;
+      if (I + 2 < LRight) and (FWidth > 2) then
+      begin
+        LChildId := FDict^.Child(LId, FBytes[I + 2]);
+        LHasFwd := (LChildId >= 0) and (FDict^.Edges[LChildId] > 0);
+      end;
+      RecordSpanObs(LId, I + 1, LHasFwd);
       for J := I + 2 to LLast do
       begin
         LId := FDict^.Child(LId, FBytes[J]);
@@ -2059,6 +2160,13 @@ begin
           Break;
         end;
         RecordHit(LId, I);
+        LHasFwd := False;
+        if (J + 1 < LRight) and (J - I + 1 < FWidth) then
+        begin
+          LChildId := FDict^.Child(LId, FBytes[J + 1]);
+          LHasFwd := (LChildId >= 0) and (FDict^.Edges[LChildId] > 0);
+        end;
+        RecordSpanObs(LId, J, LHasFwd);
         if (FDict^.MultiCondCount > 0) and (FDict^.MultiGivenMask[LId] > 0) then
         begin
           PushMultiRing(LId, J);
@@ -2413,7 +2521,7 @@ var
     AWorker.FMultiDistance := Min(64, AData.Limits.MaxDistance);
     AWorker.FTrace := AData.Limits.MaxProvenance;
     AWorker.FStride := LStride;
-    SetLength(AWorker.FBytes, CBlockSize + DefaultMaximumSpan + LMaxLeft);
+    SetLength(AWorker.FBytes, CBlockSize + DefaultMaximumSpan + 1 + LMaxLeft);
     while (LSource < Length(ASources)) and (LCount > 0) do
     begin
       if not ASources[LSource].Selected or (AData.SourceLengths[LSource] = 0) then
@@ -2425,10 +2533,11 @@ var
       LLeft := Min(LOffset, Int64(LMaxLeft));
       LPart.Source := LSource;
       LPart.Offset := LOffset;
+      LPart.SourceLength := AData.SourceLengths[LSource];
       LPart.Start := LAt + LLeft;
       LPart.Count := Min(Int64(LCount), LRemain);
       LPart.Last := LPart.Count = LRemain;
-      LRight := Min(LRemain - LPart.Count, Int64(DefaultMaximumSpan));
+      LRight := Min(LRemain - LPart.Count, Int64(DefaultMaximumSpan + 1));
       LPart.Right := LRight;
       FInput.Position := LBase + LOffset - LLeft;
       FInput.ReadBuffer(AWorker.FBytes[LAt], LLeft + LPart.Count + LRight);
@@ -2526,6 +2635,12 @@ var
     for I := 0 to LDict.SpanCount - 1 do
     begin
       MergeTrace(AData.Evidence[I].Contributions, AWorker, I, AData.Evidence[I].Count);
+      Inc(AData.Evidence[I].EofCount, AWorker.FSpanEof[I]);
+      Inc(AData.Evidence[I].PrunedOutFlux, AWorker.FSpanPrunedOut[I]);
+      Inc(AData.Evidence[I].HeuristicLeakFlux, AWorker.FSpanHeuristicLeak[I]);
+      Inc(AData.Evidence[I].StartContCount, AWorker.FSpanStartCont[I]);
+      AData.Evidence[I].NegSpace := MergeNegativeSpace(
+        AData.Evidence[I].NegSpace, AWorker.FSpanNegSpace[I]);
     end;
     for I := 0 to LDict.LinkCount - 1 do
     begin
@@ -2652,6 +2767,17 @@ begin
   for LIndex := 0 to High(AData.Evidence) do
   begin
     Dec(AData.PrunedEvidence, AData.Evidence[LIndex].Count);
+    if AData.Evidence[LIndex].MaxSingleLeakTail >
+      AData.Evidence[LIndex].PrunedOutFlux then
+    begin
+      AData.Evidence[LIndex].MaxSingleLeakTail :=
+        AData.Evidence[LIndex].PrunedOutFlux;
+    end
+    else if (AData.Evidence[LIndex].PrunedOutFlux > 0) and
+      (AData.Evidence[LIndex].MaxSingleLeakTail = 0) then
+    begin
+      AData.Evidence[LIndex].MaxSingleLeakTail := 1;
+    end;
   end;
   AData.PrunedLinks := AData.PairObservations + AData.JointObservations;
   for LIndex := 0 to High(AData.LinkEvidence) do

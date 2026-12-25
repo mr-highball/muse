@@ -26,6 +26,52 @@ type
   end;
   TStopStates = array of IStopState;
 
+  { Discrete epistemic directive for stopping providers. }
+  TStopDirective = (
+    sdSoft,
+    sdRequireStop,
+    sdForbidStop,
+    sdVoidNoEvidence,
+    sdVoidBudget,
+    sdConflict
+  );
+
+  { Compact read-only cloud snapshot projected onto TStopStep without reader
+    handles or mutable search references. }
+  TStopCloudEvidence = record
+    CloudId: Cardinal;
+    Kind: TCloudKind;
+    Complete: Boolean;
+    Cause: TCloudCause;
+    Flux: TKirchhoffFlux;
+    CloudStop: Int64;
+    CloudCont: Int64;
+    AcceptSupport: Int64;
+    EmptyAcceptSupport: Int64;
+    HasVacuumLink: Boolean;
+    VacuumHard: Boolean;
+    VacuumConditioned: Boolean;
+    VacuumScope: TCloudLinkScope;
+    VacuumWeight: Integer;
+    VacuumSupport: Int64;
+    VacuumConflict: Int64;
+    VacuumTrials: Int64;
+    VacuumPid: TPidContingency;
+    HasCondLink: Boolean;
+    CondLinkHard: Boolean;
+    CondLinkConditioned: Boolean;
+    CondLinkScope: TCloudLinkScope;
+    CondLinkSupport: Int64;
+    CondLinkConflict: Int64;
+    CondLinkTrials: Int64;
+    CondLinkPid: TPidContingency;
+    HasNegSpace: Boolean;
+    NegSpaceFlags: Byte;
+    NegSpace: TNegativeSpaceMask;
+    Obligations: TCloudObligations;
+  end;
+  TStopCloudEvidences = array of TStopCloudEvidence;
+
   TStopStep = record
     Prompt: RawByteString;
     Prefix: RawByteString;
@@ -34,6 +80,23 @@ type
     { Populations of the pinned revision, independent of the working set. }
     AtlasIslands: Cardinal;
     AtlasClouds: Cardinal;
+    RevTotalStop: Int64;
+    RevTotalCont: Int64;
+    LookupLimited: Boolean;
+    CloudLimited: Boolean;
+    IsRootEmpty: Boolean;
+    SourceIslandFlux: TKirchhoffFlux;
+    SourceIslandGlue: TFragmentGlueFlux;
+    SourceIslandFluxLegacy: Boolean;
+    SourceLoadedSupportSum: Int64;
+    SourceIslandNegSpace: TNegativeSpaceMask;
+    GlobalCueStop: Int64;
+    GlobalCueCont: Int64;
+    HasConditionedCue: Boolean;
+    ConditionedCueLink: TIslandLink;
+    ConditionedCueStop: Int64;
+    ConditionedCueCont: Int64;
+    ActiveClouds: TStopCloudEvidences;
     Choice: TPrediction;
     Signal: TCloudCandidateSignal;
     Topology: TActiveTopology;
@@ -50,6 +113,14 @@ type
     TrustKind: TTrustKind;
     TrustId: Cardinal;
     Exhausted: Boolean;
+    Directive: TStopDirective;
+    HasSuppressedBytes: Boolean;
+    SuppressedBytes: TByteMask256;
+    WitnessedBytes: TByteMask256;
+    RedundantCloudIds: TCloudIds;
+    Observability: Double;
+    HasObservability: Boolean;
+    LivelockDetected: Boolean;
     { Optional immutable, provider-specific evidence. Never retain mutable
       search state, the model reader, or a reference to a caller's buffers. }
     Details: IInterface;
@@ -88,6 +159,7 @@ type
     Mode: TStopMode;
     CaptureTopology: Boolean;
     CaptureRegions: Boolean;
+    AllowSoftDirectives: Boolean;
     Trust: ITrustGraph;
     property Count: Integer read GetCount;
     property NeedsTopology: Boolean read FNeedsTopology;
@@ -100,6 +172,15 @@ type
     Exhausted: Boolean;
     Exploratory: Boolean;
     Terminal: Boolean;
+    Directive: TStopDirective;
+    SiteForbidsStop: Boolean;
+    SiteRequiresStop: Boolean;
+    EpistemicVoid: Boolean;
+    BudgetVoid: Boolean;
+    LivelockDetected: Boolean;
+    HasSuppressedBytes: Boolean;
+    SuppressedBytes: TByteMask256;
+    RedundantCloudIds: TCloudIds;
     Votes: TStopVotes;
     Topology: TActiveTopology;
     Regions: TTrustRegions;
@@ -319,18 +400,47 @@ begin
   end;
 end;
 
+procedure AppendUniqueCloudId(var ATarget: TCloudIds; const ACloudId: Cardinal);
+var
+  LIndex: Integer;
+begin
+  if ACloudId = 0 then
+  begin
+    Exit;
+  end;
+  for LIndex := 0 to High(ATarget) do
+  begin
+    if ATarget[LIndex] = ACloudId then
+    begin
+      Exit;
+    end;
+  end;
+  SetLength(ATarget, Length(ATarget) + 1);
+  ATarget[High(ATarget)] := ACloudId;
+end;
+
 procedure EvaluateStopping(const APolicy: TStopPolicy; const AStep: TStopStep;
   const AParents: TStopStates; out AChildren: TStopStates; out ADecision: TStopDecision;
   const AResolved: TStopTrust);
 var
+  LCloudIndex: Integer;
+  LHasConflict: Boolean;
+  LHasForbidStop: Boolean;
+  LHasPositiveEvidence: Boolean;
+  LHasRequireStop: Boolean;
+  LHasVoidBudget: Boolean;
+  LHasVoidNoEvidence: Boolean;
   LIndex: Integer;
-  LParent: IStopState;
-  LVote: TStopVote;
-  LTrust: TTrustEstimate;
-  LScale: Double;
   LMass: Double;
-  LWeight: Double;
+  LParent: IStopState;
+  LScale: Double;
   LSum: Double;
+  LSuppressedUnion: TByteMask256;
+  LTrust: TTrustEstimate;
+  LVote: TStopVote;
+  LWeight: Double;
+  LWitnessedUnion: TByteMask256;
+  LWord: Integer;
 begin
   ADecision := Default(TStopDecision);
   ADecision.Learned := AStep.Choice.StopChance;
@@ -350,6 +460,14 @@ begin
   SetLength(AChildren, APolicy.Count);
   SetLength(ADecision.Votes, APolicy.Count);
   LScale := 0;
+  LHasRequireStop := False;
+  LHasForbidStop := False;
+  LHasConflict := False;
+  LHasVoidBudget := False;
+  LHasVoidNoEvidence := False;
+  LHasPositiveEvidence := False;
+  LSuppressedUnion := Default(TByteMask256);
+  LWitnessedUnion := Default(TByteMask256);
   for LIndex := 0 to APolicy.Count - 1 do
   begin
     LParent := nil;
@@ -362,6 +480,51 @@ begin
       AChildren[LIndex], LVote);
     ValidateProbability(LVote.Confidence);
     ValidateProbability(LVote.StopChance);
+    if LVote.HasObservability then
+    begin
+      ValidateProbability(LVote.Observability);
+    end;
+    case LVote.Directive of
+      sdRequireStop:
+        begin
+          LVote.StopChance := 1.0;
+          if LVote.Confidence <= 0 then
+          begin
+            LVote.Confidence := 1.0;
+          end;
+          if APolicy.AllowSoftDirectives then
+          begin
+            LVote.Directive := sdSoft;
+          end;
+        end;
+      sdForbidStop:
+        begin
+          LVote.StopChance := 0.0;
+          if LVote.Confidence <= 0 then
+          begin
+            LVote.Confidence := 1.0;
+          end;
+          if APolicy.AllowSoftDirectives then
+          begin
+            LVote.Directive := sdSoft;
+          end;
+        end;
+      sdConflict:
+        begin
+          if APolicy.AllowSoftDirectives then
+          begin
+            LVote.Directive := sdSoft;
+            LVote.StopChance := 0.5;
+            if LVote.Confidence <= 0 then
+            begin
+              LVote.Confidence := 1.0;
+            end;
+          end;
+        end;
+      sdSoft, sdVoidNoEvidence, sdVoidBudget:
+        begin
+        end;
+    end;
     LVote.Trust := 1;
     LVote.TrustTrials := 0;
     LVote.TrustKind := trGlobal;
@@ -374,7 +537,8 @@ begin
       end
       else
       begin
-        LTrust := EstimateTrust(APolicy.Trust, AStep.Regions, APolicy.ProviderName(LIndex));
+        LTrust := EstimateTrust(APolicy.Trust, AStep.Regions,
+          APolicy.ProviderName(LIndex));
       end;
       LVote.Trust := LTrust.Multiplier;
       LVote.TrustTrials := LTrust.Trials;
@@ -384,32 +548,131 @@ begin
     ADecision.Votes[LIndex] := LVote;
     if LVote.Confidence > 0 then
     begin
-      LScale := Max(LScale, APolicy.FProviders[LIndex].Weight);
       ADecision.Exhausted := ADecision.Exhausted or LVote.Exhausted;
+      if LVote.Directive = sdSoft then
+      begin
+        LScale := Max(LScale, APolicy.FProviders[LIndex].Weight);
+        LHasPositiveEvidence := True;
+      end;
+    end;
+    case LVote.Directive of
+      sdRequireStop:
+        begin
+          LHasRequireStop := True;
+          LHasPositiveEvidence := True;
+        end;
+      sdForbidStop:
+        begin
+          LHasForbidStop := True;
+          LHasPositiveEvidence := True;
+        end;
+      sdConflict:
+        begin
+          LHasConflict := True;
+          LHasPositiveEvidence := True;
+        end;
+      sdVoidBudget:
+        begin
+          LHasVoidBudget := True;
+        end;
+      sdVoidNoEvidence:
+        begin
+          LHasVoidNoEvidence := True;
+        end;
+      sdSoft:
+        begin
+        end;
+    end;
+    if LVote.HasSuppressedBytes then
+    begin
+      for LWord := 0 to 3 do
+      begin
+        LSuppressedUnion[LWord] :=
+          LSuppressedUnion[LWord] or LVote.SuppressedBytes[LWord];
+      end;
+    end;
+    for LWord := 0 to 3 do
+    begin
+      LWitnessedUnion[LWord] :=
+        LWitnessedUnion[LWord] or LVote.WitnessedBytes[LWord];
+    end;
+    for LCloudIndex := 0 to High(LVote.RedundantCloudIds) do
+    begin
+      AppendUniqueCloudId(ADecision.RedundantCloudIds,
+        LVote.RedundantCloudIds[LCloudIndex]);
+    end;
+    if LVote.LivelockDetected then
+    begin
+      ADecision.LivelockDetected := True;
     end;
   end;
-  if (LScale = 0) or (AStep.Choice.Link.Value = '') or
-    ((APolicy.Mode = smSupported) and
+  for LWord := 0 to 3 do
+  begin
+    ADecision.SuppressedBytes[LWord] :=
+      LSuppressedUnion[LWord] and (not LWitnessedUnion[LWord]);
+    if ADecision.SuppressedBytes[LWord] <> 0 then
+    begin
+      ADecision.HasSuppressedBytes := True;
+    end;
+  end;
+  if (LScale > 0) and (AStep.Choice.Link.Value <> '') and
+    not ((APolicy.Mode = smSupported) and
     ((ADecision.Learned = 0) or (ADecision.Learned = 1))) then
   begin
-    Exit;
-  end;
-  LMass := 0;
-  LSum := 0;
-  for LIndex := 0 to APolicy.Count - 1 do
-  begin
-    LVote := ADecision.Votes[LIndex];
-    if LVote.Confidence > 0 then
+    LMass := 0;
+    LSum := 0;
+    for LIndex := 0 to APolicy.Count - 1 do
     begin
-      LWeight := (APolicy.FProviders[LIndex].Weight / LScale) *
-        LVote.Confidence * LVote.Trust;
-      LMass := LMass + LWeight;
-      LSum := LSum + LWeight * LVote.StopChance;
+      LVote := ADecision.Votes[LIndex];
+      if (LVote.Directive = sdSoft) and (LVote.Confidence > 0) then
+      begin
+        LWeight := (APolicy.FProviders[LIndex].Weight / LScale) *
+          LVote.Confidence * LVote.Trust;
+        LMass := LMass + LWeight;
+        LSum := LSum + LWeight * LVote.StopChance;
+      end;
+    end;
+    if LMass > 0 then
+    begin
+      ADecision.Effective := EnsureRange(LSum / LMass, 0.0, 1.0);
     end;
   end;
-  if LMass > 0 then
+  if not APolicy.AllowSoftDirectives then
   begin
-    ADecision.Effective := EnsureRange(LSum / LMass, 0.0, 1.0);
+    if LHasConflict or (LHasRequireStop and LHasForbidStop) then
+    begin
+      ADecision.Directive := sdConflict;
+      ADecision.SiteRequiresStop := True;
+      ADecision.SiteForbidsStop := True;
+    end
+    else if LHasForbidStop then
+    begin
+      ADecision.Directive := sdForbidStop;
+      ADecision.SiteForbidsStop := True;
+      ADecision.Effective := 0.0;
+    end
+    else if LHasRequireStop then
+    begin
+      ADecision.Directive := sdRequireStop;
+      ADecision.SiteRequiresStop := True;
+      ADecision.Effective := 1.0;
+    end;
+    if LHasVoidBudget and not LHasRequireStop and not LHasConflict then
+    begin
+      ADecision.BudgetVoid := True;
+      if ADecision.Directive = sdSoft then
+      begin
+        ADecision.Directive := sdVoidBudget;
+      end;
+    end;
+    if LHasVoidNoEvidence and not LHasPositiveEvidence then
+    begin
+      ADecision.EpistemicVoid := True;
+      if ADecision.Directive = sdSoft then
+      begin
+        ADecision.Directive := sdVoidNoEvidence;
+      end;
+    end;
   end;
 end;
 

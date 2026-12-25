@@ -18,9 +18,10 @@ providers together. Each has its own energy state and feedback history.
 
 ## Try it on a pinned Argo revision
 
-Build with `./build.ps1 -Win64 -Tests grounding,biapower,stopproviders,stopcontext -CompareStopping`.
-This also compares six policies on held-out framed histories and a pair of
-identical prefixes with different intended endings. It needs no corpus.
+Build with `./build.ps1 -Win64 -Tests grounding,biapower,stopproviders,stopcontext,stopstack -CompareStopping`.
+This also compares six policies on held-out framed histories, verifies the
+five-winner stack (`stopstack`) and checks identical prefixes with different
+intended endings. It needs no corpus.
 
 For an existing model, set `$root` and `$revision` to your local store and revision.
 This example sends the bytes of `metric outer meas` and includes all three providers.
@@ -45,6 +46,13 @@ $promptHex = '6D6574726963206F75746572206D656173'
 - `--initial-energy`, `--byte-cost`, `--decay`, `--fixed-power` and `--explore`
   also work with `eval`. Prompt mode reads on demand. `--validate` explicitly
   scans the revision first. Evaluation always validates.
+- Five-winner and ensemble flags work across `prompt`, `eval` and `learn`:
+  `--vacuum`, `--kirchhoff`, `--pid`, `--negspace`, `--petri`, `--all-winners`,
+  `--equal-ensemble` (registers all five winners plus Bia at equal `1.0`
+  starting weight alongside optional learned stopping), `--winner-weights`
+  (comma-separated weights in `vacuum,kirchhoff,pid,negspace,petri` order),
+  `--soft-winners` (sets `TStopPolicy.AllowSoftDirectives := True`), and
+  `--bia-kirchhoff` (enables `TBiaOptions.UseKirchhoffObservability`).
 - A TSV row records the output as hex. Per-step arrays follow the selected
   path, then `provider_order` within each step for vote and energy columns.
   Providers without Bia details emit zero in Bia-only columns. A depletion
@@ -171,6 +179,74 @@ A multi-byte span can overspend it, supported mode can require a continuation
 and a blend can outvote depletion. The generator's byte, round and search
 limits remain the hard guards.
 
+## Five-winner stopping stack and Argo v4
+
+Five specialized, WFC-independent providers complement Bia under one unified
+`TStopPolicy` contract while leaving ordinary `Generate` bit-for-bit unchanged:
+
+1. **#1 Vacuum ([`muse.stop.vacuum.pas`](../src/muse.stop.vacuum.pas)):**
+   Evaluates explicit out-of-band `tkVacuum` cloud/history endings and root
+   empty completions (`t >= 0`), resolving `BR -> ok` vs `DT -> ok+more!`.
+2. **#2 Kirchhoff ([`muse.stop.kirchhoff.pas`](../src/muse.stop.kirchhoff.pas)):**
+   Checks exact `InFlux = OutFlux + SinkFlux + LeakFlux` conservation against
+   read-time `UnloadedOutFlux = OutFlux - SourceLoadedSupportSum` and
+   `StartGlueFlux` fragment quarantine (`FDict^.Stop` heuristic cuts stay in
+   `LeakFlux`, never `SinkFlux`).
+3. **#3 PID ([`muse.stop.pid.pas`](../src/muse.stop.pid.pas)):**
+   Runs `O(1)` integer Williams-Beer Partial Information Decomposition
+   (`Red`/`Unq`/`Syn`) over additive 16-byte contingencies (plus native
+   `(Cue, Given)` island links), flagging redundant soft clouds via
+   `RedundantCloudIds` (`skew93 Q5:`) and promoting high-`Syn` pairs
+   (`PairedHeaders`).
+4. **#4 NegSpace ([`muse.stop.negspace.pas`](../src/muse.stop.negspace.pas)):**
+   Uses a 40-byte `OR`/`+` 256-bit `TNegativeSpaceMask` monoid for
+   coupon-collector-gated Differential Byte Suppression (`SuppressedBytes`)
+   and high-diversity stop prohibition (`Eof = 0`, `PopCount >= 2`).
+5. **#5 Petri ([`muse.stop.petri.pas`](../src/muse.stop.petri.pas)):**
+   Tracks dynamic `<= 31` precision-gated (`>= 95%`, `M05-07`/`M05-08`)
+   depth-3 obligations plus accepting sink `p_accept` in a per-path `UInt64`,
+   separating accepting closure, cap/missing deadlock and T-invariant livelock.
+
+Opt-in `TBiaOptions.UseKirchhoffObservability` (`--bia-kirchhoff`) lets Bia
+scale its confidence using Kirchhoff's live observability reading instead of a
+flat limited-lookup penalty.
+[`muse.stop.ensemble.pas`](../src/muse.stop.ensemble.pas) exposes
+`AddAllWinnerProviders`, `AddWinnerProvidersWithWeights`, and
+`AddEqualStoppingEnsemble` (`1.0` initial weight across all five winners and
+Bia, plus optional `LearnedStopProvider`) so [`MTRUST01`](trust.md) shifts
+dataset preference organically from a strictly balanced starting point.
+
+### Epistemic directives and 4-phase WFC collapse
+
+Each vote carries a discrete `TStopDirective`:
+
+- `sdSoft` — weighted probability vote blended by `weight × confidence × trust`.
+- `sdRequireStop` / `sdForbidStop` — hard site-wide terminal lock or veto.
+- `sdVoidNoEvidence` / `sdVoidBudget` — explicit OOD absence (`grNoEvidence`)
+  or cap-induced observability gap (`grBudget`, `gbLookup`), never conflated
+  with a learned ending.
+- `sdConflict` — simultaneous incompatible hard directives (`grContradiction`).
+
+In default authoritative `smSupported` mode (`M05-07`/`M05-08`), validated hard
+directives and void vetoes apply site-wide in `CollapsePaths`'s 4-phase Z-axis
+(`{CEnd_Vacuum, CLive, CStop_Observed, CUnknown_Void}` inside
+[`muse.internal.collapse.pas`](../src/internal/muse.internal.collapse.pas)),
+and `Available()` keeps non-root empty/backoff handling active only under
+`GenerateWithStopping` (preserving ordinary `Generate` and `muse.transforms`
+bit-for-bit). Passing `--soft-winners`
+(`TStopPolicy.AllowSoftDirectives := True`) downgrades hard directives into
+weighted soft votes for controlled ablations.
+
+### Backward-readable Argo v4 persistence
+
+[`argo.store.pas`](../src/argo.store.pas) adds `ArgoIslandV4FormatVersion = 4`
+and `ArgoCloudV4FormatVersion = 4` inline inside existing island and `ARGOCLD1`
+packs plus an optional manifest tail storing `(RevTotalStop, RevTotalCont)`.
+All persisted fields are strictly additive (`+` or `OR`) for bit-exact
+`smIncremental = smRebuild`, verified fail-closed by `FullValidation` with
+**0 extra cold seeks**, **0 B warm replay**, and **100% Argo v2/v3 backward
+compatibility**.
+
 ## Evidence and limits
 
 In `stopproviders`, the prompt `A` opens the same candidates on both runs.
@@ -253,3 +329,52 @@ and 12,621,505 payload bytes respectively. With cloud WFC they read
 21,395,137 and 17,953,244 bytes. Different paths change total work.
 Topology measurement itself reads only the current activation. No reserved
 holdout data or new training was used for this comparison.
+
+### Five-winner suite and 90 MB Argo v4 receipts
+
+Clean Win64 (`784.9 s`) and Win32 (`877.7 s`) rebuilds with
+`-CompareStopping -CompileScaleProbes` passed all **36** checks (including
+[`tests/muse.stopstack.lpr`](../tests/muse.stopstack.lpr), bit-identical
+`PARITY_HASH=434144487E5F4720`) plus all **5** opt-in suites (preserving
+`muse.transforms` 1,400-row SHA-256
+`88C01542E168FD08D6DBDA12016F77CFA47C593C0EE6803E14448AE7997F44B7`) with zero
+new warnings or notes.
+
+- **`muse.stopstack` highlights:** Legacy v2/v3 read (`warm_bytes=0`), v4 wire
+  tamper rejection (`10/10` writer, `2/2` disk), `smIncremental == smRebuild`
+  (`manifest=cf168394...`), S4 S-Box invariance (`16/16` bijections), `S1-EOF`
+  (`ok_vac_links=146`, `12/12`, `6/6` causal mask/disable flip+restore),
+  `skew93` (`11/12 -> 12/12`), `PairedHeaders` (`0/8 -> 8/8` original &
+  reversed), G01 `Sky?b` backoff cure (`blue`) + start-glue quarantine, OOD
+  `grNoEvidence` vs root-empty `grComplete`, Petri depth `1..3` / livelock
+  `grRepeated`, cap truncation `grBudget` (`budget_skipped=1`) vs dominant hub
+  `grComplete`, and `6/6` equal-weight (`1.0 × 6`) ablations.
+- **90 MB `enwik8` Argo v4 atlas (`[0, 90M)` SHA-256 `f8978bd9...`, zero reads
+  of sealed `[95M, 100M)`):** `36,059` islands, `65,536` links, `543` clouds,
+  `28,110` cloud links, `revStopCount=6` vs `revContCount=429,390,645`
+  (`10,006,042` heuristic cuts quarantined out of `SinkFlux`); total disk
+  `16,391,842 B` (`+5,179,590 B` / `+4.94 MiB` vs v3), `FullValidation 562 ms`
+  (vs v3 `938 ms`), and `0 B` warm island/cloud replay.
+
+Evaluated strictly on `enwik8_val_5m.bin` (`16b8b889...`, 32 scored prompts,
+budget 64, `0` `grContradiction` across every arm, `0/64` Win64/Win32 diffs):
+
+| Mode and arm | 1st / >=2B | Matched B | Premature | Overruns | Complete / Budget |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `islands-only` baseline (v4 ordinary) | `17 / 9` | 45 | 14 | 1 | `32 / 0` |
+| `islands-only` `1.0×6` hard (fixed/+trust) | `19 / 12` | **54** (`+9`) | **5** (`-9`) | 1 | `32 / 0` |
+| `islands-only` `1.0×6` soft (fixed/+trust) | `19 / 11` | **50** (`+5`) | 14 | 1 | `32 / 0` |
+| `cloud-wfc` baseline (v4 ordinary) | `17 / 9` | 45 | 14 | 1 | `32 / 0` |
+| `cloud-wfc` `bia-tandem` (fixed/+trust) | `18 / 10` | 49 | 14 | 1 | `32 / 0` |
+| `cloud-wfc` `1.0×6` hard (fixed/+trust) | — | 5 | 0 | 1 | `1 / 31` |
+| `cloud-wfc` `1.0×6` soft (fixed/+trust) | `19 / 8` | 44 | 16 | 1 | `32 / 0` |
+
+Two distinct empirical findings stand out: on `islands-only` (free of cloud
+cap truncation), the equal-weight hard ensemble lifts matched prefix bytes
+`45 -> 54` (`+9`) while cutting premature stops `14 -> 5` (`-9`) with zero
+extra overruns; on `cloud-wfc`, `CloudLimited = 1` (`32/32` hubs hitting the
+32-cloud cap) causes Kirchhoff's hard observability gate to fail closed cleanly
+into `sdVoidBudget` (`grBudget`) on `31/32` prompts instead of guessing early
+stops (`premature=0`, matching `budget_skipped=62` during calibration). Scaling
+cloud-scope observability cleanly under `CloudLimited = 1` without reintroducing
+premature stops is the key open follow-up before default activation.

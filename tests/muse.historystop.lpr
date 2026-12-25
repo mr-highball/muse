@@ -809,11 +809,11 @@ var
   LSources: array of TLearningSource;
   LStore: TArgoStore;
 begin
-  { Honest P02 boundary check: brief Turn 2 ends at EOF immediately after
-    'S1>ok' while detail Turn 2 continues 'S1>ok+more!'. Because
-    DiscoverHistoryLinks only records non-EOF next bytes (LScan + 1 < Len),
-    LearnModel cannot yet attach a clsHistory link on 'ok' distinguishing EOF
-    from '+'. Record the exact 5-mode behavior without hand-building. }
+  { Argo v4 EOF boundary check: brief Turn 2 ends at EOF immediately after
+    'S1>ok' while detail Turn 2 continues 'S1>ok+more!'. DiscoverHistoryLinks
+    now learns out-of-band tkVacuum and continuation clsHistory links on 'ok'
+    while ordinary Generate preserves baseline parity until stop providers are
+    attached. }
   SetLength(LSources, 2 * 6 + 10 + 2 * 5);
   LIdx := 0;
   try
@@ -864,8 +864,8 @@ begin
   WriteLn('EOF-BOUNDARY islands=', Length(LModel.Islands),
     ' clouds=', Length(LModel.Clouds),
     ' ok_clsHistory_links=', LEofHistLinks);
-  Check(LEofHistLinks = 0,
-    'Unexpected EOF clsHistory link on ok boundary (update P02 boundary check)');
+  Check(LEofHistLinks > 0,
+    'Expected Argo v4 EOF clsHistory links on ok boundary');
 
   if not TArgoWriter.WriteModel(ARoot, 'historystop-eof', 'v1', LModel,
     LError) then

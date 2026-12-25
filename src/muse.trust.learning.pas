@@ -66,6 +66,7 @@ type
     FDecisions: Int64;
     FGaps: Int64;
     FSkipped: Int64;
+    FBudgetSkipped: Int64;
     function PendingIndex(const APrediction: TTrustPrediction): Integer;
     procedure RemovePending(const AIndex: Integer);
   public
@@ -85,6 +86,7 @@ type
     property Decisions: Int64 read FDecisions;
     property Gaps: Int64 read FGaps;
     property Skipped: Int64 read FSkipped;
+    property BudgetSkipped: Int64 read FBudgetSkipped;
   end;
 
 implementation
@@ -320,10 +322,33 @@ var
   LStop: Boolean;
   LCorrect: Boolean;
   LObserved: Boolean;
+  LIsEmptyStep: Boolean;
   LError: Double;
   LDelta: TAccumulator;
   LDecisions: Integer;
   LGaps: Integer;
+  LBudgetSkipped: Int64;
+
+  function HasHardDirectiveOrOverride(const AStep: TStopDecision): Boolean;
+  var
+    LVoteIndex: Integer;
+    LStepVote: TStopVote;
+  begin
+    if AStep.Effective <> AStep.Learned then
+    begin
+      Exit(True);
+    end;
+    for LVoteIndex := 0 to High(AStep.Votes) do
+    begin
+      LStepVote := AStep.Votes[LVoteIndex];
+      if (LStepVote.Confidence > 0) and
+        (LStepVote.Directive in [sdRequireStop, sdForbidStop]) then
+      begin
+        Exit(True);
+      end;
+    end;
+    Result := False;
+  end;
 
   procedure Observe(const AProvider: String; const ALoss: Int64);
   var
@@ -349,25 +374,46 @@ begin
   LOffset := 0;
   LDecisions := 0;
   LGaps := 0;
+  LBudgetSkipped := 0;
   LDelta := TAccumulator.Create;
   try
+    if (Length(LPast.Trace.Steps) = 0) and (LPast.Reply.Reason = grBudget) and
+      (LPast.Reply.Diagnostics.Budget = gbLookup) then
+    begin
+      Inc(LBudgetSkipped);
+    end;
     for LDepth := 0 to High(LPast.Trace.Steps) do
     begin
       LStep := LPast.Trace.Steps[LDepth];
       LSpan := LPast.Reply.Nodes[LDepth].Value;
-      { A wrong byte gives no trustworthy label for an ending on that
-        divergent path. A truncated lookahead is never an EOF label. }
-      if (LSpan = '') or (Length(LSpan) > Length(AExpected) - LOffset) or
-        (Copy(AExpected, LOffset + 1, Length(LSpan)) <> LSpan) then
+      LIsEmptyStep := LSpan = '';
+      if not LIsEmptyStep then
       begin
-        Break;
+        { A wrong byte gives no trustworthy label for an ending on that
+          divergent path. A truncated lookahead is never an EOF label. }
+        if (Length(LSpan) > Length(AExpected) - LOffset) or
+          (Copy(AExpected, LOffset + 1, Length(LSpan)) <> LSpan) then
+        begin
+          Break;
+        end;
+        Inc(LOffset, Length(LSpan));
       end;
-      Inc(LOffset, Length(LSpan));
       if (LOffset = Length(AExpected)) and not AIsEnd then
       begin
         Break;
       end;
-      if (LPast.Mode = smSupported) and ((LStep.Learned = 0) or (LStep.Learned = 1)) then
+      if LStep.BudgetVoid then
+      begin
+        Inc(LBudgetSkipped);
+        if LIsEmptyStep then
+        begin
+          Break;
+        end;
+        Continue;
+      end;
+      if (not LIsEmptyStep) and (LPast.Mode = smSupported) and
+        ((LStep.Learned = 0) or (LStep.Learned = 1)) and
+        not HasHardDirectiveOrOverride(LStep) then
       begin
         Continue;
       end;
@@ -377,7 +423,8 @@ begin
       for LProvider := 0 to High(LStep.Votes) do
       begin
         LVote := LStep.Votes[LProvider];
-        if LVote.Confidence <= 0 then
+        if (LVote.Confidence <= 0) or
+          (LVote.Directive in [sdVoidNoEvidence, sdVoidBudget]) then
         begin
           Continue;
         end;
@@ -399,6 +446,10 @@ begin
         end;
         Observe(TrustCoverage, Int64(Ord(not LCorrect)) * TrustLossScale);
       end;
+      if LIsEmptyStep then
+      begin
+        Break;
+      end;
     end;
     FData.Merge(LDelta);
   finally
@@ -407,6 +458,7 @@ begin
   Inc(FFrames);
   Inc(FDecisions, LDecisions);
   Inc(FGaps, LGaps);
+  Inc(FBudgetSkipped, LBudgetSkipped);
   if LDecisions = 0 then
   begin
     Inc(FSkipped);

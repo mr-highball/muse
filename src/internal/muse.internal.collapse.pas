@@ -17,6 +17,12 @@ uses
 const
   MaximumPathStates = 512;
   MaximumActiveCloudStates = 32;
+  bsDefaultLegacy = 0;
+  bsLiveOnly = 1;
+  bsAllowsStop = 2;
+  bsRequiresStop = 3;
+  bsZeroByteVacuum = 4;
+  bsVoid = 5;
 
 type
   TCollapseState = (csResolved, csContradiction, csLimit);
@@ -34,6 +40,8 @@ type
     Target: Cardinal;
     FollowsValue: Boolean;
     Terminal: Boolean;
+    BoundarySocket: Byte;
+    SiteForbidsStop: Boolean;
     Weight: Double;
     CloudTransitions: TCloudStepTransitions;
   end;
@@ -162,10 +170,11 @@ function CollapsePaths(const AStates: TPathStates;
   const ABacktracks: Integer; out ALeaf: Integer;
   out AResolvedClouds: TCloudStateArray): TCollapseState;
 const
-  CEnd = 0;
+  CEnd_Vacuum = 0;
   CLive = 1;
-  CStop = 2;
-  CFirst = 3;
+  CStop_Observed = 2;
+  CUnknown_Void = 3;
+  CFirst = 4;
   CTime = 1;
   CBinding = 0;
   CBoundary = 4;
@@ -185,7 +194,9 @@ var
   LParent: Integer;
   LValue: Integer;
   LOwner: Integer;
-  LBoundary: Integer;
+  LAllowLive: Boolean;
+  LAllowStop: Boolean;
+  LAllowVoid: Boolean;
   LTransValue: Integer;
   LLen: Integer;
   LPairHead: array[0..MaximumActiveCloudStates - 1,
@@ -275,7 +286,8 @@ begin
   LLast := 0;
   for I := 0 to High(AStates) do
   begin
-    if (AStates[I].Layer < 0) or (AStates[I].Layer >= Length(AStates)) then
+    if (AStates[I].Layer < 0) or (AStates[I].Layer >= Length(AStates)) or
+      (AStates[I].BoundarySocket > bsVoid) then
     begin
       Exit(csContradiction);
     end;
@@ -411,7 +423,7 @@ begin
     if I >= 4 then
     begin
       Connect(I - 4, CTime, I);
-      Permit(I, CEnd);
+      Permit(I, CEnd_Vacuum);
     end;
     if I mod 2 = 0 then
     begin
@@ -422,15 +434,17 @@ begin
       Connect(I, CBoundary, I + 2);
     end;
   end;
-  Bind(CEnd, CTime, CEnd);
-  Bind(CEnd, CBinding, CEnd);
-  Bind(CEnd, CBoundary, CEnd);
+  Bind(CEnd_Vacuum, CTime, CEnd_Vacuum);
+  Bind(CEnd_Vacuum, CBinding, CEnd_Vacuum);
+  Bind(CEnd_Vacuum, CBoundary, CEnd_Vacuum);
   Bind(CLive, CTime, CLive);
-  Bind(CLive, CTime, CStop);
-  Bind(CStop, CTime, CEnd);
+  Bind(CLive, CTime, CStop_Observed);
+  Bind(CLive, CTime, CUnknown_Void);
+  Bind(CStop_Observed, CTime, CEnd_Vacuum);
+  { CUnknown_Void intentionally has zero CTime compatibility into CEnd_Vacuum. }
   for I := 0 to LPairCount - 1 do
   begin
-    Bind(LTransBase + I, CTime, CEnd);
+    Bind(LTransBase + I, CTime, CEnd_Vacuum);
     for J := 0 to LPairCount - 1 do
     begin
       if LPairNext[I] = LPairPrev[J] then
@@ -452,22 +466,87 @@ begin
     LCell := AStates[I].Layer * 4;
     LValue := CFirst + I;
     LOwner := LValue + Length(AStates);
-    LBoundary := CLive + Ord(AStates[I].Terminal);
+    LAllowLive := False;
+    LAllowStop := False;
+    LAllowVoid := False;
+    case AStates[I].BoundarySocket of
+      bsDefaultLegacy:
+        begin
+          if AStates[I].Terminal then
+          begin
+            LAllowStop := not AStates[I].SiteForbidsStop;
+          end
+          else
+          begin
+            LAllowLive := True;
+          end;
+        end;
+      bsLiveOnly:
+        begin
+          LAllowLive := True;
+        end;
+      bsAllowsStop:
+        begin
+          if AStates[I].Terminal then
+          begin
+            LAllowStop := not AStates[I].SiteForbidsStop;
+          end
+          else
+          begin
+            LAllowLive := True;
+            LAllowStop := not AStates[I].SiteForbidsStop;
+          end;
+        end;
+      bsRequiresStop, bsZeroByteVacuum:
+        begin
+          LAllowStop := not AStates[I].SiteForbidsStop;
+        end;
+      bsVoid:
+        begin
+          LAllowVoid := True;
+        end;
+    else
+      Exit(csContradiction);
+    end;
     LModel.ValueWeights[LValue] :=
       Max(1, Min(1000000, Round(AStates[I].Weight * 1000000)));
     Permit(LCell, LValue);
     Permit(LCell + 1, LOwner);
-    Permit(LCell + 2, LBoundary);
     Bind(LValue, CBinding, LOwner);
-    Bind(LValue, CBoundary, LBoundary);
-    Bind(LValue, CTime, CEnd);
-    Bind(LOwner, CTime, CEnd);
+    Bind(LValue, CTime, CEnd_Vacuum);
+    Bind(LOwner, CTime, CEnd_Vacuum);
+    if LAllowLive then
+    begin
+      Permit(LCell + 2, CLive);
+      Bind(LValue, CBoundary, CLive);
+    end;
+    if LAllowStop then
+    begin
+      Permit(LCell + 2, CStop_Observed);
+      Bind(LValue, CBoundary, CStop_Observed);
+    end;
+    if LAllowVoid then
+    begin
+      Permit(LCell + 2, CUnknown_Void);
+      Bind(LValue, CBoundary, CUnknown_Void);
+    end;
     for J := 0 to High(LStateTrans[I]) do
     begin
       LTransValue := LTransBase + LStateTrans[I][J];
       Permit(LCell + 3, LTransValue);
       Bind(LOwner, CBoundary, LTransValue);
-      Bind(LBoundary, CBinding, LTransValue);
+      if LAllowLive then
+      begin
+        Bind(CLive, CBinding, LTransValue);
+      end;
+      if LAllowStop then
+      begin
+        Bind(CStop_Observed, CBinding, LTransValue);
+      end;
+      if LAllowVoid then
+      begin
+        Bind(CUnknown_Void, CBinding, LTransValue);
+      end;
     end;
     if LParent >= 0 then
     begin
@@ -498,7 +577,7 @@ begin
     LLen := 0;
     for I := 0 to LLast - 1 do
     begin
-      if LAssignment[4 * I] = CEnd then
+      if LAssignment[4 * I] = CEnd_Vacuum then
       begin
         Break;
       end;
@@ -510,7 +589,9 @@ begin
       ALeaf := J;
       Inc(LLen);
     end;
-    if (ALeaf < 0) or not AStates[ALeaf].Terminal or (LLen < 1) then
+    if (ALeaf < 0) or (LLen < 1) or
+      (LAssignment[4 * (LLen - 1) + 2] <> CStop_Observed) or
+      AStates[ALeaf].SiteForbidsStop then
     begin
       Exit(csContradiction);
     end;

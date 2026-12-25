@@ -11,9 +11,73 @@ unit muse.model;
 
 interface
 
+const
+  CNegSpaceFlagValidatedLocal = 1;
+  CNegSpaceFlagValidatedBroader = 2;
+  CNegSpaceFlagAuthoredTurn = 4;
+
+  CObligFlagInject = 1;
+  CObligFlagValidatedLocal = 2;
+  CObligFlagValidatedBroader = 4;
+  CObligFlagAllowSelfNest = 8;
+
 type
   { Length-delimited binary strings. A span has no text encoding or reserved byte. }
   TMuseSpans = array of RawByteString;
+
+  { Revision-local cloud identifiers start at 1. Zero denotes uncovered state. }
+  TCloudIds = array of Cardinal;
+  TCloudLinkScope = (clsPrompt, clsHistory);
+  TCloudLinkTargetKind = (tkNode, tkVacuum);
+  TCloudKind = (ckSequence, ckContext, ckHybrid);
+
+  { Probability-current continuity counts for Argo v4 stopping. }
+  TKirchhoffFlux = record
+    InFlux: Int64;
+    OutFlux: Int64;
+    SinkFlux: Int64;
+    LeakFlux: Int64;
+    HeuristicLeakFlux: Int64;
+  end;
+
+  TFragmentGlueFlux = record
+    StartGlueFlux: Int64;
+    MaxSingleLeakTail: Int64;
+  end;
+
+  TByteMask256 = array[0..3] of QWord;
+
+  TNegativeSpaceMask = packed record
+    SeenFollowers: TByteMask256;
+    TotalExposures: Cardinal;
+    EofExposures: Cardinal;
+  end;
+
+  TCloudNegativeSpace = record
+    TargetIsland: Cardinal;
+    TargetSpan: RawByteString;
+    Scope: TCloudLinkScope;
+    Flags: Byte;
+    Mask: TNegativeSpaceMask;
+  end;
+  TCloudNegativeSpaces = array of TCloudNegativeSpace;
+
+  TPidContingency = packed record
+    JointStop: Cardinal;
+    JointCont: Cardinal;
+    LocalOnlyStop: Cardinal;
+    LocalOnlyCont: Cardinal;
+  end;
+
+  TCloudObligation = packed record
+    TargetCloudId: Cardinal;
+    Flags: Byte;
+    MaxDepth: Byte;
+    MaxDelayBytes: Word;
+    FulfillSupport: Int64;
+    UnfulfilledConflict: Int64;
+  end;
+  TCloudObligations = array of TCloudObligation;
 
   { A learned alternative after Cue, optionally conditioned on Given. Target
     identifies the island containing Value. All IDs are local to one revision. }
@@ -42,15 +106,14 @@ type
     Position: TIslandPosition;
     Spans: TMuseSpans;
     Links: TIslandLinks;
+    Flux: TKirchhoffFlux;
+    Glue: TFragmentGlueFlux;
+    NegSpace: TNegativeSpaceMask;
+    FluxLegacySynthesized: Boolean;
   end;
   TMuseIslands = array of TMuseIsland;
 
   TReadStatus = (rsMissing, rsReady, rsUnavailable, rsDamaged, rsIncompatible);
-
-  { Revision-local cloud identifiers start at 1. Zero denotes uncovered state. }
-  TCloudIds = array of Cardinal;
-  TCloudLinkScope = (clsPrompt, clsHistory);
-  TCloudKind = (ckSequence, ckContext, ckHybrid);
 
   TCloudMember = record
     Span: RawByteString;
@@ -68,6 +131,7 @@ type
     TargetIsland: Cardinal;
     TargetSpan: RawByteString;
     Scope: TCloudLinkScope;
+    TargetKind: TCloudLinkTargetKind;
     Support: Int64;
     Conflict: Int64;
     Trials: Int64;
@@ -75,6 +139,9 @@ type
     MaxDistance: Integer;
     Weight: Integer;
     Hard: Boolean;
+    SinkFlux: Int64;
+    LeakFlux: Int64;
+    Pid: TPidContingency;
   end;
   TCloudLinks = array of TCloudLink;
 
@@ -88,12 +155,21 @@ type
     DescriptionGain: Int64;
     Members: TCloudMembers;
     Links: TCloudLinks;
+    Flux: TKirchhoffFlux;
+    CloudStop: Int64;
+    CloudCont: Int64;
+    AcceptSupport: Int64;
+    EmptyAcceptSupport: Int64;
+    NegSpaces: TCloudNegativeSpaces;
+    Obligations: TCloudObligations;
   end;
   TMuseClouds = array of TMuseCloud;
 
   TMuseModel = record
     Islands: TMuseIslands;
     Clouds: TMuseClouds;
+    RevTotalStop: Int64;
+    RevTotalCont: Int64;
   end;
 
   TCloudCause = (ccPrompt, ccHistory, ccOutput, ccTransition);
@@ -202,6 +278,8 @@ type
     function ReadCloud(const AId: Cardinal;
       out ACloud: TMuseCloud): TReadStatus; virtual;
     function ListCloudIds(out AIds: TCloudIds): TReadStatus; virtual;
+    function RevisionStopCount: Int64; virtual;
+    function RevisionContCount: Int64; virtual;
   end;
 
 function DefaultCloudLookupLimits: TCloudLookupLimits;
@@ -279,6 +357,16 @@ function TMuseReader.ListCloudIds(out AIds: TCloudIds): TReadStatus;
 begin
   AIds := nil;
   Result := rsMissing;
+end;
+
+function TMuseReader.RevisionStopCount: Int64;
+begin
+  Result := 0;
+end;
+
+function TMuseReader.RevisionContCount: Int64;
+begin
+  Result := 0;
 end;
 
 end.

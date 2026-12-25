@@ -24,6 +24,7 @@ uses
   muse.generation,
   muse.learning,
   muse.model,
+  muse.stop.ensemble,
   muse.termination,
   muse.trust,
   muse.trust.feeder,
@@ -67,6 +68,7 @@ type
     Specification: String;
   end;
   TBiaVariants = array of TBiaVariant;
+  TWinnerWeights = array[0..4] of Double;
   TTrialConfig = record
     IslandBudget: Integer;
     LearnedWeight: Double;
@@ -74,6 +76,11 @@ type
     CloudWeight: Double;
     Bia: TBiaOptions;
     BiaVariants: TBiaVariants;
+    EqualEnsemble: Boolean;
+    HasWinnerFlags: Boolean;
+    SoftWinners: Boolean;
+    BiaKirchhoff: Boolean;
+    WinnerWeights: TWinnerWeights;
   end;
 
   THexFields = array of String;
@@ -242,7 +249,12 @@ begin
       Inc(LIndex);
       if (LArg = '--fixed-power') or (LLearn and (LArg = '--source')) or
           ((LEval or LPrompt) and (LArg = '--explore')) or
-          (LPrompt and (LArg = '--validate')) then
+          (LPrompt and (LArg = '--validate')) or
+          (LArg = '--vacuum') or (LArg = '--kirchhoff') or
+          (LArg = '--pid') or (LArg = '--negspace') or
+          (LArg = '--petri') or (LArg = '--all-winners') or
+          (LArg = '--equal-ensemble') or (LArg = '--soft-winners') or
+          (LArg = '--bia-kirchhoff') then
       begin
         Continue;
       end;
@@ -251,7 +263,8 @@ begin
       begin
         Inc(LPromptCount);
       end
-      else if (LArg <> '--weights') and (LArg <> '--bia-variant') and
+      else if (LArg <> '--weights') and (LArg <> '--winner-weights') and
+        (LArg <> '--bia-variant') and
         (LArg <> '--initial-energy') and
         (LArg <> '--byte-cost') and (LArg <> '--decay') and
         (LArg <> '--trust') and (LArg <> '--island-budget') and
@@ -297,6 +310,7 @@ begin
   Result := Default(TBiaVariant);
   Result.Options := DefaultBiaOptions;
   Result.Options.Adaptive := not HasArgument('--fixed-power');
+  Result.Options.UseKirchhoffObservability := HasArgument('--bia-kirchhoff');
   LFirst := Pos(',', AText);
   LSecond := Pos(',', Copy(AText, LFirst + 1, MaxInt));
   if LSecond > 0 then
@@ -333,6 +347,64 @@ begin
   BiaProvider(Result.Options);
 end;
 
+function ParseWinnerWeights(const AText: String): TWinnerWeights;
+const
+  CNames: array[0..4] of String = (
+    'vacuum weight', 'kirchhoff weight', 'pid weight',
+    'negspace weight', 'petri weight'
+  );
+var
+  LField: Integer;
+  LPos: Integer;
+  LRest: String;
+  LToken: String;
+begin
+  Result := Default(TWinnerWeights);
+  LRest := AText;
+  for LField := 0 to 4 do
+  begin
+    if LField < 4 then
+    begin
+      LPos := Pos(',', LRest);
+      if LPos < 2 then
+      begin
+        raise EArgumentException.Create(
+          '--winner-weights expects W_vac,W_kir,W_pid,W_neg,W_pet decimals');
+      end;
+      LToken := Copy(LRest, 1, LPos - 1);
+      Delete(LRest, 1, LPos);
+    end
+    else
+    begin
+      if (LRest = '') or (Pos(',', LRest) > 0) then
+      begin
+        raise EArgumentException.Create(
+          '--winner-weights expects W_vac,W_kir,W_pid,W_neg,W_pet decimals');
+      end;
+      LToken := LRest;
+    end;
+    Result[LField] := ParseInvariantFloat(LToken, CNames[LField]);
+    if Result[LField] < 0 then
+    begin
+      raise EArgumentException.Create('Winner weights must not be negative');
+    end;
+  end;
+end;
+
+function HasPositiveWinnerWeight: Boolean;
+var
+  LIndex: Integer;
+begin
+  for LIndex := 0 to High(GConfig.WinnerWeights) do
+  begin
+    if GConfig.WinnerWeights[LIndex] > 0 then
+    begin
+      Exit(True);
+    end;
+  end;
+  Result := False;
+end;
+
 procedure LoadConfiguration;
 var
   LIndex: Integer;
@@ -348,9 +420,13 @@ begin
     GConfig.IslandBudget := ParseBoundedInteger(
       ArgumentValue('--island-budget'), '--island-budget', 1, High(Integer));
   end;
+  GConfig.EqualEnsemble := HasArgument('--equal-ensemble');
+  GConfig.SoftWinners := HasArgument('--soft-winners');
+  GConfig.BiaKirchhoff := HasArgument('--bia-kirchhoff');
   GConfig.LearnedWeight := 1;
   GConfig.BiaWeight := 1;
-  if (ParamStr(1) = 'learn') and not HasArgument('--weights') then
+  if (ParamStr(1) = 'learn') and not HasArgument('--weights') and
+      not GConfig.EqualEnsemble then
   begin
     GConfig.CloudWeight := 1;
   end
@@ -360,6 +436,7 @@ begin
   end;
   GConfig.Bia := DefaultBiaOptions;
   GConfig.Bia.Adaptive := not HasArgument('--fixed-power');
+  GConfig.Bia.UseKirchhoffObservability := GConfig.BiaKirchhoff;
   LText := ArgumentValue('--weights');
   if LText <> '' then
   begin
@@ -393,6 +470,52 @@ begin
     GConfig.Bia.RechargeDecay := ParseInvariantFloat(
       ArgumentValue('--decay'), 'decay');
   end;
+  LText := ArgumentValue('--winner-weights');
+  if LText <> '' then
+  begin
+    GConfig.WinnerWeights := ParseWinnerWeights(LText);
+    GConfig.HasWinnerFlags := True;
+  end
+  else if GConfig.EqualEnsemble or HasArgument('--all-winners') then
+  begin
+    for LIndex := 0 to High(GConfig.WinnerWeights) do
+    begin
+      GConfig.WinnerWeights[LIndex] := 1.0;
+    end;
+    GConfig.HasWinnerFlags := True;
+  end
+  else
+  begin
+    if HasArgument('--vacuum') then
+    begin
+      GConfig.WinnerWeights[0] := 1.0;
+      GConfig.HasWinnerFlags := True;
+    end;
+    if HasArgument('--kirchhoff') then
+    begin
+      GConfig.WinnerWeights[1] := 1.0;
+      GConfig.HasWinnerFlags := True;
+    end;
+    if HasArgument('--pid') then
+    begin
+      GConfig.WinnerWeights[2] := 1.0;
+      GConfig.HasWinnerFlags := True;
+    end;
+    if HasArgument('--negspace') then
+    begin
+      GConfig.WinnerWeights[3] := 1.0;
+      GConfig.HasWinnerFlags := True;
+    end;
+    if HasArgument('--petri') then
+    begin
+      GConfig.WinnerWeights[4] := 1.0;
+      GConfig.HasWinnerFlags := True;
+    end;
+  end;
+  if GConfig.SoftWinners then
+  begin
+    GConfig.HasWinnerFlags := True;
+  end;
   LIndex := 1;
   while LIndex < ParamCount do
   begin
@@ -418,7 +541,8 @@ begin
     raise EArgumentException.Create('Provider weights must not be negative');
   end;
   if (GConfig.LearnedWeight = 0) and (GConfig.BiaWeight = 0) and
-    (GConfig.CloudWeight = 0) and (Length(GConfig.BiaVariants) = 0) then
+    (GConfig.CloudWeight = 0) and (Length(GConfig.BiaVariants) = 0) and
+    not HasPositiveWinnerWeight then
   begin
     raise EArgumentException.Create('Supply at least one positive blend weight');
   end;
@@ -662,6 +786,8 @@ end;
 function MakeStopPolicy(const AKind: TTrialPolicy;
   const AExplore, AUseTrust: Boolean): TStopPolicy;
 var
+  LCustomBia: Boolean;
+  LUseEqualHelper: Boolean;
   LVariant: TBiaVariant;
 begin
   Result := Default(TStopPolicy);
@@ -673,6 +799,7 @@ begin
   begin
     Result.Mode := smSupported;
   end;
+  Result.AllowSoftDirectives := GConfig.SoftWinners;
   case AKind of
     tpBaseline:
       ;
@@ -686,21 +813,58 @@ begin
       begin
         Result.Trust := GTrust;
       end;
-      if GConfig.LearnedWeight > 0 then
+      LCustomBia := (not GConfig.Bia.Adaptive) or
+        (ArgumentValue('--initial-energy') <> '') or
+        (ArgumentValue('--byte-cost') <> '') or
+        (ArgumentValue('--decay') <> '');
+      LUseEqualHelper := GConfig.EqualEnsemble and (not LCustomBia) and
+        (not HasArgument('--winner-weights')) and (GConfig.BiaWeight = 1.0);
+      if LUseEqualHelper then
       begin
-        AddStopProvider(Result, LearnedStopProvider, GConfig.LearnedWeight);
-      end;
-      if GConfig.BiaWeight > 0 then
+        if (GConfig.LearnedWeight > 0) and (GConfig.LearnedWeight <> 1.0) then
+        begin
+          AddStopProvider(Result, LearnedStopProvider, GConfig.LearnedWeight);
+          AddEqualStoppingEnsemble(Result, False, 1.0, GConfig.BiaKirchhoff);
+        end
+        else
+        begin
+          AddEqualStoppingEnsemble(Result, GConfig.LearnedWeight > 0, 1.0,
+            GConfig.BiaKirchhoff);
+        end;
+        for LVariant in GConfig.BiaVariants do
+        begin
+          AddStopProvider(Result, BiaProvider(LVariant.Options), LVariant.Weight);
+        end;
+        if GConfig.CloudWeight > 0 then
+        begin
+          AddStopProvider(Result, CloudStopProvider, GConfig.CloudWeight);
+        end;
+      end
+      else
       begin
-        AddStopProvider(Result, BiaProvider(GConfig.Bia), GConfig.BiaWeight);
-      end;
-      for LVariant in GConfig.BiaVariants do
-      begin
-        AddStopProvider(Result, BiaProvider(LVariant.Options), LVariant.Weight);
-      end;
-      if GConfig.CloudWeight > 0 then
-      begin
-        AddStopProvider(Result, CloudStopProvider, GConfig.CloudWeight);
+        if GConfig.LearnedWeight > 0 then
+        begin
+          AddStopProvider(Result, LearnedStopProvider, GConfig.LearnedWeight);
+        end;
+        if GConfig.BiaWeight > 0 then
+        begin
+          AddStopProvider(Result, BiaProvider(GConfig.Bia), GConfig.BiaWeight);
+        end;
+        for LVariant in GConfig.BiaVariants do
+        begin
+          AddStopProvider(Result, BiaProvider(LVariant.Options), LVariant.Weight);
+        end;
+        if GConfig.CloudWeight > 0 then
+        begin
+          AddStopProvider(Result, CloudStopProvider, GConfig.CloudWeight);
+        end;
+        if HasPositiveWinnerWeight then
+        begin
+          AddWinnerProvidersWithWeights(Result,
+            GConfig.WinnerWeights[0], GConfig.WinnerWeights[1],
+            GConfig.WinnerWeights[2], GConfig.WinnerWeights[3],
+            GConfig.WinnerWeights[4]);
+        end;
       end;
     end;
   end;
@@ -783,14 +947,34 @@ begin
     case AFlag of
       0: LValue := LDecision.Terminal;
       1: LValue := LDecision.Exhausted;
+      2: LValue := LDecision.Exploratory;
     else
-      LValue := LDecision.Exploratory;
+      LValue := LDecision.BudgetVoid;
     end;
     if not LFirst then
     begin
       Result := Result + ',';
     end;
     Result := Result + IntToStr(Ord(LValue));
+    LFirst := False;
+  end;
+end;
+
+function TraceDirectives(const ATrace: TStopTrace): String;
+var
+  LDecision: TStopDecision;
+  LFirst: Boolean;
+begin
+  Result := '';
+  LFirst := True;
+  for LDecision in ATrace.Steps do
+  begin
+    if not LFirst then
+    begin
+      Result := Result + ',';
+    end;
+    Result := Result + GetEnumName(TypeInfo(TStopDirective),
+      Ord(LDecision.Directive));
     LFirst := False;
   end;
 end;
@@ -864,6 +1048,10 @@ begin
     Exit('native-terminal');
   end;
   LDecision := ATrace.Steps[High(ATrace.Steps)];
+  if LDecision.Directive = sdRequireStop then
+  begin
+    Exit('provider-require-stop');
+  end;
   if LDecision.Learned >= 1 then
   begin
     Exit('learned-terminal');
@@ -886,7 +1074,7 @@ end;
 
 procedure WriteHeader(var AOutput: TextFile);
 begin
-  WriteLn(AOutput, 'policy'#9'provider_order'#9'trust_active'#9 +
+  Write(AOutput, 'policy'#9'provider_order'#9'trust_active'#9 +
     'trust_edges'#9'learned_weight'#9 +
     'bia_weight'#9'cloud_weight'#9'bia_variants'#9 +
     'adaptive_power'#9'initial_energy'#9 +
@@ -905,6 +1093,11 @@ begin
     'new_islands'#9'new_clouds'#9'vote_confidence'#9'vote_stop_chance'#9 +
     'island_scale'#9'cloud_scale'#9'applied_trust'#9'trust_trials'#9 +
     'island_budget');
+  if GConfig.HasWinnerFlags then
+  begin
+    Write(AOutput, #9'directive_path'#9'budget_void_path');
+  end;
+  WriteLn(AOutput);
 end;
 
 function DecisionValues(const ATrace: TStopTrace;
@@ -971,7 +1164,7 @@ begin
   begin
     Write(AOutput, 0);
   end;
-  WriteLn(AOutput, #9,
+  Write(AOutput, #9,
     GConfig.LearnedWeight:0:6, #9, GConfig.BiaWeight:0:6, #9,
     GConfig.CloudWeight:0:6, #9, BiaVariantSpecifications, #9,
     Ord(GConfig.Bia.Adaptive), #9,
@@ -1001,6 +1194,11 @@ begin
     VoteValues(ATrace, 6), #9, VoteValues(ATrace, 7), #9,
     VoteValues(ATrace, 8), #9, VoteValues(ATrace, 9), #9,
     VoteTrustTrials(ATrace), #9, GConfig.IslandBudget);
+  if GConfig.HasWinnerFlags then
+  begin
+    Write(AOutput, #9, TraceDirectives(ATrace), #9, TraceFlags(ATrace, 3));
+  end;
+  WriteLn(AOutput);
 end;
 
 procedure RunOne(const AReader: TArgoStore; const APrompt: RawByteString;
@@ -1371,6 +1569,7 @@ begin
       ' decisions=', LLearner.Decisions,
       ' gaps=', LLearner.Gaps,
       ' skipped=', LLearner.Skipped,
+      ' budget_skipped=', LLearner.BudgetSkipped,
       ' selected-sources=', LFeedStats.SelectedSources,
       ' source-bytes=', LFeedStats.BytesRead,
       ' examples=', LFeedStats.Examples,
@@ -1406,7 +1605,11 @@ begin
   WriteLn('    [--bia-variant INITIAL_ENERGY,BYTE_COST,DECAY,WEIGHT]...');
   WriteLn('    [--source [--prompt-bytes N] [--lookahead N] [--stride N]');
   WriteLn('      [--examples N]]');
-  WriteLn('  All commands accept [--island-budget N] (default 64).');
+  WriteLn('  All commands accept [--island-budget N] (default 64),');
+  WriteLn('    [--vacuum] [--kirchhoff] [--pid] [--negspace] [--petri]');
+  WriteLn('    [--all-winners] [--equal-ensemble]');
+  WriteLn('    [--winner-weights W_VAC,W_KIR,W_PID,W_NEG,W_PET]');
+  WriteLn('    [--soft-winners] [--bia-kirchhoff].');
 end;
 
 procedure Main;

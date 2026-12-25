@@ -115,18 +115,29 @@ throughout a batch. Inference can only read the published graph.
 
 ## How a vote earns influence
 
-At each nonempty matching span of the selected path, a known following
-byte means continue (0). A true end means stop (1). Credit ends at the
-first divergence or an unknown boundary. Abstentions and forced decisions
-in supported mode earn no credit. A frame with no eligible decision counts
-as skipped. A gap means that no active voter put more than half its mass
-on the correct outcome. Gaps are diagnostic and supply no extra vote.
+At each matching span of the selected path (starting at step 0, `LDepth >= 0`,
+including root empty/vacuum replies where `LSpan = ''`), a known following byte
+means continue (0) and a true end (`AIsEnd = True` at
+`LOffset = Length(AExpected)`) means stop (1). Credit ends at the first
+divergence or an unknown boundary.
+Providers abstain without penalty when `Confidence <= 0` or when emitting an
+epistemic/budget void (`sdVoidNoEvidence`, `sdVoidBudget`). Steps flagged
+`BudgetVoid` (and empty-trace `grBudget`/`gbLookup` replies) increment
+`TTrustLearner.BudgetSkipped` instead of penalizing providers for lookup caps.
+In `smSupported` mode, forced decisions at `Learned in {0, 1}` earn no credit
+*unless* a provider actively overrode the step (`Effective <> Learned` or a
+nonzero-confidence `sdRequireStop`/`sdForbidStop` hard directive via
+`HasHardDirectiveOrOverride`). A frame with no eligible decision counts as
+skipped. A gap means that no active voter put more than half its mass on the
+correct outcome. Gaps are diagnostic and supply no extra vote.
 
 The [trust graph](../src/muse.trust.pas) stores counts and summed squared
-probability errors (Brier loss, rounded to millionths) per provider. It
-records global evidence and up to eight distinct longest direct matches
-in each of four groups covering prompt islands, prompt clouds, history
-islands and history clouds. Generated-only matches are excluded.
+probability errors (Brier loss, rounded to millionths) per provider.
+`TrustRegions(AActive, AInputLength, AExcludeClouds)` records global evidence
+and up to eight distinct longest direct matches in each of four groups covering
+prompt islands, prompt clouds, history islands and history clouds while
+stripping PID-flagged `RedundantCloudIds` (via `AExcludeClouds`) so redundant
+soft clouds cannot capture regional credit. Generated-only matches are excluded.
 
 - The global mean includes eight neutral observations of loss 0.25.
 - For a local edge with `n` trials, the correction is
@@ -148,11 +159,12 @@ duplicates are rejected. Different settings keep separate state and
 statistics even if they are closely correlated. Family weight allocation
 remains the caller's responsibility.
 
-[`SaveTrustGraph` and `OpenTrustGraph`](../src/muse.trust.store.pas) use
-`MTRUST01` version 2. Published files are immutable. The reader verifies
-the header and checks pages as they load, caching four pages of up to
-64 edges each. Explicit training accumulates statistics in memory, capped
-at 1,048,576 edges. The file stores no prompts, replies or session IDs.
+[`SaveTrustGraph` and `OpenTrustGraph`](../src/muse.trust.store.pas) preserve
+the immutable `MTRUST01` version 2 wire format unchanged across the five-winner
+and Bia ensemble updates. The reader verifies the header and checks pages as
+they load, caching four pages of up to 64 edges each. Explicit training
+accumulates statistics in memory, capped at 1,048,576 edges. The file stores no
+prompts, replies or session IDs.
 
 ## Results and limits
 
@@ -187,3 +199,34 @@ across five cloud modes). No selected output changed. The extra matched
 byte came from the configuration choice. A stronger test needs unseen,
 independently framed replies with both stop and continue decisions, plus
 controls for incidental history matches.
+
+### Equal-weight (`1.0 × 6`) cross-regime specialization
+
+Starting all five stopping winners and Bia at strictly equal `1.0` initial
+weight (`AddEqualStoppingEnsemble` in `muse.stop.ensemble.pas`) confirms that
+`MTRUST01` specializes organically to the dataset regime without hardcoded
+prior bias:
+
+- **Controlled cross-regime suite (`tests/muse.stopstack.lpr`, budgets 64 &
+  128):** On framed brief/detail records, `MTRUST01` elevated Vacuum
+  (`framed_vac_mult = 1.8221`) while keeping Bia neutral (`framed_bia_mult =
+  1.0000`, `8/8` on both hard and soft trust); on unframed prose records,
+  `MTRUST01` elevated Bia (`prose_bia_mult = 1.1161`) while keeping Kirchhoff
+  neutral (`prose_kir_mult = 1.0000`).
+- **90 MB `enwik8` Argo v4 calibration (`enwik9_100m_plus_1m.bin`, `cloud-wfc`,
+  256 windows):**
+  - `eq6-hard` (`1.0 × 6`): `decisions=40, gaps=0, skipped=216,
+    budget_skipped=62, edges=1,245` (`bia=2.2128` `[2.2335..2.3993]`,
+    `petri=2.3010` `[2.3440..2.5132]`; the other four providers cleanly
+    abstained or quarantined under `CL=1` cloud truncation).
+  - `eq6-soft` (`1.0 × 6 --soft-winners`): `decisions=132, gaps=5, skipped=151,
+    budget_skipped=0, edges=2,189` (`bia=2.1168` `[1.3955..2.3492]`,
+    `petri=1.8572` `[1.9375..2.1865]`).
+  - `bia-tandem` baseline: `decisions=160, gaps=0, skipped=149,
+    budget_skipped=0, edges=4,288` (`learned=2.3270`, `bia_long=2.4994`,
+    `bia_short=1.9114`), matching `49` prefix bytes on `enwik8_val_5m.bin`
+    (`brier_cont 0.028370 -> 0.028218`).
+
+See [stopping.md](stopping.md#five-winner-suite-and-90-mb-argo-v4-receipts) for
+the full `islands-only` (`matched=54, premature=5`) vs `cloud-wfc` (`CL=1`
+`sdVoidBudget` `31/32`) validation breakdown.

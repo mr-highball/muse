@@ -78,6 +78,8 @@ type
     FMaxSpan: Integer;
     FIslands: TMuseIslands;
     FClouds: TMuseClouds;
+    FRevTotalStop: Int64;
+    FRevTotalCont: Int64;
   public
     constructor Create(const AModelId, ARevision: String;
       const AIslands: TMuseIslands; const AMaxSpan: Integer = 16); overload;
@@ -98,6 +100,8 @@ type
     function ReadCloud(const AId: Cardinal;
       out ACloud: TMuseCloud): TReadStatus; override;
     function ListCloudIds(out AIds: TCloudIds): TReadStatus; override;
+    function RevisionStopCount: Int64; override;
+    function RevisionContCount: Int64; override;
   end;
 
 function DefaultLookupLimits: TLookupLimits;
@@ -125,6 +129,70 @@ uses
   Math,
   muse.evaluation;
 
+procedure ComputeConservativeRevisionTotals(const AIslands: TMuseIslands;
+  const AClouds: TMuseClouds; out ARevTotalStop, ARevTotalCont: Int64);
+var
+  LCloud: TMuseCloud;
+  LCloudLink: TCloudLink;
+  LContSum: Int64;
+  LIsland: TMuseIsland;
+  LLink: TIslandLink;
+  LStopSum: Int64;
+  LStops: Int64;
+  LSupport: Int64;
+begin
+  LStopSum := 0;
+  LContSum := 0;
+  for LIsland in AIslands do
+  begin
+    if (LIsland.Flux.InFlux > 0) or (LIsland.Flux.SinkFlux > 0) or
+      (LIsland.Flux.OutFlux > 0) then
+    begin
+      if LIsland.Flux.SinkFlux > 0 then
+      begin
+        Inc(LStopSum, LIsland.Flux.SinkFlux);
+      end;
+      if LIsland.Flux.OutFlux > 0 then
+      begin
+        Inc(LContSum, LIsland.Flux.OutFlux);
+      end;
+    end
+    else
+    begin
+      for LLink in LIsland.Links do
+      begin
+        LStops := Max(Int64(0), LLink.Stops);
+        LSupport := Max(Int64(0), LLink.Support);
+        Inc(LStopSum, LStops);
+        if LSupport > LStops then
+        begin
+          Inc(LContSum, LSupport - LStops);
+        end;
+      end;
+    end;
+  end;
+  for LCloud in AClouds do
+  begin
+    if LCloud.CloudStop > LStopSum then
+    begin
+      LStopSum := LCloud.CloudStop;
+    end;
+    if LCloud.CloudCont > LContSum then
+    begin
+      LContSum := LCloud.CloudCont;
+    end;
+    for LCloudLink in LCloud.Links do
+    begin
+      LStopSum := Max(LStopSum, Int64(LCloudLink.Pid.JointStop) +
+        Int64(LCloudLink.Pid.LocalOnlyStop));
+      LContSum := Max(LContSum, Int64(LCloudLink.Pid.JointCont) +
+        Int64(LCloudLink.Pid.LocalOnlyCont));
+    end;
+  end;
+  ARevTotalStop := LStopSum;
+  ARevTotalCont := LContSum;
+end;
+
 constructor TMemoryModelReader.Create(const AModelId, ARevision: String;
   const AIslands: TMuseIslands; const AMaxSpan: Integer);
 begin
@@ -134,6 +202,8 @@ begin
   FMaxSpan := Max(1, AMaxSpan);
   FIslands := Copy(AIslands);
   FClouds := nil;
+  ComputeConservativeRevisionTotals(FIslands, FClouds,
+    FRevTotalStop, FRevTotalCont);
 end;
 
 constructor TMemoryModelReader.Create(const AModelId, ARevision: String;
@@ -145,6 +215,16 @@ begin
   FMaxSpan := Max(1, AMaxSpan);
   FIslands := Copy(AModel.Islands);
   FClouds := Copy(AModel.Clouds);
+  if (AModel.RevTotalStop > 0) or (AModel.RevTotalCont > 0) then
+  begin
+    FRevTotalStop := Max(Int64(0), AModel.RevTotalStop);
+    FRevTotalCont := Max(Int64(0), AModel.RevTotalCont);
+  end
+  else
+  begin
+    ComputeConservativeRevisionTotals(FIslands, FClouds,
+      FRevTotalStop, FRevTotalCont);
+  end;
 end;
 
 function TMemoryModelReader.ModelId: String;
@@ -275,6 +355,16 @@ begin
     AIds[LIndex] := FClouds[LIndex].Id;
   end;
   Result := rsReady;
+end;
+
+function TMemoryModelReader.RevisionStopCount: Int64;
+begin
+  Result := FRevTotalStop;
+end;
+
+function TMemoryModelReader.RevisionContCount: Int64;
+begin
+  Result := FRevTotalCont;
 end;
 
 function DefaultLookupLimits: TLookupLimits;
@@ -720,7 +810,8 @@ var
       { Hint distinguishing target islands from active contextual cloud links. }
       for LLink in LCloud.Links do
       begin
-        if (LLink.Support <= 0) or CloudLinkMasked(LCloud.Id, LLink, ACloudMask) then
+        if (LLink.TargetKind = tkVacuum) or (LLink.Support <= 0) or
+          CloudLinkMasked(LCloud.Id, LLink, ACloudMask) then
         begin
           Continue;
         end;

@@ -20,6 +20,8 @@ uses
 const
   ArgoFormatVersion = 2;
   ArgoCloudFormatVersion = 3;
+  ArgoIslandV4FormatVersion = 4;
+  ArgoCloudV4FormatVersion = 4;
   ArgoIndexPageEntries = 64;
 
 type
@@ -207,6 +209,8 @@ type
     FOpenStatus: TReadStatus;
     FPinToken: String;
     FPinTransport: IArgoRevisionPinTransport;
+    FRevTotalCont: Int64;
+    FRevTotalStop: Int64;
     FRevisionID: String;
     FSpanCloudRootID: String;
     FSpanCloudRootSize: Int64;
@@ -272,6 +276,8 @@ type
     function ListCloudIds(out AIds: TCloudIds): TReadStatus; overload; override;
     function ListCloudIds(out AIds: TCloudIds;
       out AError: String): TReadStatus; overload;
+    function RevisionStopCount: Int64; override;
+    function RevisionContCount: Int64; override;
     function FullValidation(out AError: String): TReadStatus;
     procedure ClearCache;
     procedure ResetStats;
@@ -314,6 +320,7 @@ const
   CMaximumIslandItems = 1024 * 1024;
   CMaximumIslandCoordinate = 1000000;
   CMaximumCloudWeight = 1000000;
+  CMaximumCloudObligations = 8;
   CMaximumRootPages = 1024 * 1024;
   CMaximumPinRecordBytes = 512;
   CPinOpenRetryCount = 8;
@@ -768,6 +775,12 @@ begin
   AStream.WriteBuffer(AValue, 1);
 end;
 
+procedure PutU16(const AStream: TStream; const AValue: Word);
+begin
+  PutU8(AStream, Byte(AValue));
+  PutU8(AStream, Byte(AValue shr 8));
+end;
+
 procedure PutU32(const AStream: TStream; const AValue: Cardinal);
 var
   LBytes: array[0..3] of Byte;
@@ -839,6 +852,15 @@ function GetU8(const AStream: TStream): Byte;
 begin
   Need(AStream, 1);
   AStream.ReadBuffer(Result, 1);
+end;
+
+function GetU16(const AStream: TStream): Word;
+var
+  LBytes: array[0..1] of Byte;
+begin
+  Need(AStream, 2);
+  AStream.ReadBuffer(LBytes, 2);
+  Result := Word(LBytes[0]) or (Word(LBytes[1]) shl 8);
 end;
 
 function GetU32(const AStream: TStream): Cardinal;
@@ -1024,14 +1046,272 @@ begin
   Result := ACloud;
   Result.Members := Copy(ACloud.Members);
   Result.Links := Copy(ACloud.Links);
+  Result.NegSpaces := Copy(ACloud.NegSpaces);
+  Result.Obligations := Copy(ACloud.Obligations);
+end;
+
+function PopCount64(const AValue: QWord): Word;
+var
+  LWork: QWord;
+begin
+  LWork := AValue - ((AValue shr 1) and QWord($5555555555555555));
+  LWork := (LWork and QWord($3333333333333333)) +
+    ((LWork shr 2) and QWord($3333333333333333));
+  LWork := (LWork + (LWork shr 4)) and QWord($0F0F0F0F0F0F0F0F);
+  LWork := LWork + (LWork shr 8);
+  LWork := LWork + (LWork shr 16);
+  LWork := LWork + (LWork shr 32);
+  Result := Word(LWork and $7F);
+end;
+
+function PopCount256(const ABits: TByteMask256): Word;
+begin
+  Result := PopCount64(ABits[0]) + PopCount64(ABits[1]) +
+    PopCount64(ABits[2]) + PopCount64(ABits[3]);
+end;
+
+function ValidateKirchhoffFlux(const AFlux: TKirchhoffFlux;
+  out AError: String): Boolean;
+begin
+  AError := '';
+  if (AFlux.InFlux < 0) or (AFlux.OutFlux < 0) or (AFlux.SinkFlux < 0) or
+      (AFlux.LeakFlux < 0) or (AFlux.HeuristicLeakFlux < 0) then
+  begin
+    AError := 'Argo flux values must be non-negative';
+    Exit(False);
+  end;
+  if AFlux.HeuristicLeakFlux > AFlux.LeakFlux then
+  begin
+    AError := 'Argo heuristic leak flux exceeds total leak flux';
+    Exit(False);
+  end;
+  if (AFlux.OutFlux > AFlux.InFlux) or
+      (AFlux.SinkFlux > AFlux.InFlux - AFlux.OutFlux) or
+      (AFlux.LeakFlux <> AFlux.InFlux - AFlux.OutFlux - AFlux.SinkFlux) then
+  begin
+    AError := 'Argo flux conservation failed (InFlux <> Out+Sink+Leak)';
+    Exit(False);
+  end;
+  Result := True;
+end;
+
+function ValidateNegativeSpaceMask(const AMask: TNegativeSpaceMask;
+  out AError: String): Boolean;
+var
+  LPop: Word;
+begin
+  AError := '';
+  if AMask.EofExposures > AMask.TotalExposures then
+  begin
+    AError := 'Argo negative-space EOF exposures exceed total exposures';
+    Exit(False);
+  end;
+  LPop := PopCount256(AMask.SeenFollowers);
+  if Cardinal(LPop) > AMask.TotalExposures - AMask.EofExposures then
+  begin
+    AError := 'Argo negative-space followers exceed non-EOF exposures';
+    Exit(False);
+  end;
+  if (LPop = 0) and (AMask.TotalExposures <> AMask.EofExposures) then
+  begin
+    AError := 'Argo negative-space empty followers disagree with exposures';
+    Exit(False);
+  end;
+  Result := True;
+end;
+
+function IslandHasV4Data(const AIsland: TMuseIsland): Boolean;
+begin
+  if AIsland.FluxLegacySynthesized then
+  begin
+    Exit(False);
+  end;
+  Result := (AIsland.Flux.InFlux <> 0) or (AIsland.Flux.OutFlux <> 0) or
+    (AIsland.Flux.SinkFlux <> 0) or (AIsland.Flux.LeakFlux <> 0) or
+    (AIsland.Flux.HeuristicLeakFlux <> 0) or
+    (AIsland.Glue.StartGlueFlux <> 0) or
+    (AIsland.Glue.MaxSingleLeakTail <> 0) or
+    (AIsland.NegSpace.TotalExposures <> 0) or
+    (AIsland.NegSpace.EofExposures <> 0) or
+    (AIsland.NegSpace.SeenFollowers[0] <> 0) or
+    (AIsland.NegSpace.SeenFollowers[1] <> 0) or
+    (AIsland.NegSpace.SeenFollowers[2] <> 0) or
+    (AIsland.NegSpace.SeenFollowers[3] <> 0);
+end;
+
+function ValidateIslandV4(const AIsland: TMuseIsland;
+  out AError: String): Boolean;
+var
+  LIndex: Integer;
+  LOutSum: Int64;
+begin
+  if not ValidateKirchhoffFlux(AIsland.Flux, AError) then
+  begin
+    Exit(False);
+  end;
+  if (AIsland.Glue.StartGlueFlux < 0) or
+      (AIsland.Glue.MaxSingleLeakTail < 0) then
+  begin
+    AError := 'Argo island glue flux values must be non-negative';
+    Exit(False);
+  end;
+  LOutSum := 0;
+  for LIndex := 0 to High(AIsland.Links) do
+  begin
+    if AIsland.Links[LIndex].Value <> '' then
+    begin
+      if AIsland.Links[LIndex].Support > AIsland.Flux.OutFlux - LOutSum then
+      begin
+        AError := 'Argo island link support sum exceeds OutFlux';
+        Exit(False);
+      end;
+      Inc(LOutSum, AIsland.Links[LIndex].Support);
+    end;
+  end;
+  if LOutSum <> AIsland.Flux.OutFlux then
+  begin
+    AError := 'Argo island retained link support sum disagrees with OutFlux';
+    Exit(False);
+  end;
+  if not ValidateNegativeSpaceMask(AIsland.NegSpace, AError) then
+  begin
+    Exit(False);
+  end;
+  Result := True;
+end;
+
+function ValidateCloudLinkLocal(const ACloud: TMuseCloud;
+  const ALink: TCloudLink; out AError: String): Boolean;
+begin
+  AError := '';
+  if (Ord(ALink.Scope) > Ord(High(TCloudLinkScope))) or
+      (Ord(ALink.TargetKind) > Ord(High(TCloudLinkTargetKind))) or
+      (ALink.Support < 0) or (ALink.Conflict < 0) or (ALink.Trials < 0) or
+      (ALink.MinDistance < 0) or (ALink.MaxDistance < ALink.MinDistance) or
+      (ALink.Weight < 0) or (ALink.Weight > CMaximumCloudWeight) or
+      (ALink.SinkFlux < 0) or (ALink.LeakFlux < 0) then
+  begin
+    AError := 'Invalid Argo cloud link values';
+    Exit(False);
+  end;
+  if ALink.TargetKind = tkVacuum then
+  begin
+    if (ALink.TargetCloud <> 0) or (ALink.TargetIsland <> 0) or
+        (ALink.TargetSpan <> '') then
+    begin
+      AError := 'Argo vacuum cloud link requires zero target node and empty span';
+      Exit(False);
+    end;
+    if (ALink.Support > ALink.Trials) or
+        (ALink.Conflict > ALink.Trials - ALink.Support) then
+    begin
+      AError := 'Argo vacuum cloud link support/conflict exceed trials';
+      Exit(False);
+    end;
+  end
+  else
+  begin
+    if (ALink.TargetCloud = 0) and (ALink.TargetIsland = 0) then
+    begin
+      AError := 'Invalid Argo cloud link target';
+      Exit(False);
+    end;
+    if (ALink.TargetIsland = 0) and (ALink.TargetSpan <> '') then
+    begin
+      AError := 'Argo cloud link target span requires an owning target island';
+      Exit(False);
+    end;
+  end;
+  if (Int64(ALink.Pid.JointStop) > ACloud.CloudStop) or
+      (Int64(ALink.Pid.JointCont) > ACloud.CloudCont) then
+  begin
+    AError := 'Argo cloud link PID joint counts exceed cloud totals';
+    Exit(False);
+  end;
+  Result := True;
+end;
+
+function ValidateCloudV4Local(const ACloud: TMuseCloud;
+  out AError: String): Boolean;
+var
+  LIndex: Integer;
+  LNeg: TCloudNegativeSpace;
+  LOblig: TCloudObligation;
+begin
+  if not ValidateKirchhoffFlux(ACloud.Flux, AError) then
+  begin
+    Exit(False);
+  end;
+  if (ACloud.CloudStop < 0) or (ACloud.CloudCont < 0) then
+  begin
+    AError := 'Argo cloud stop/continuation totals must be non-negative';
+    Exit(False);
+  end;
+  if (ACloud.AcceptSupport < 0) or (ACloud.EmptyAcceptSupport < 0) then
+  begin
+    AError := 'Argo cloud accept support must be non-negative';
+    Exit(False);
+  end;
+  for LIndex := 0 to High(ACloud.Links) do
+  begin
+    if not ValidateCloudLinkLocal(ACloud, ACloud.Links[LIndex], AError) then
+    begin
+      Exit(False);
+    end;
+  end;
+  if Length(ACloud.NegSpaces) > CMaximumIslandItems then
+  begin
+    AError := 'Argo cloud negative-space count exceeds limit';
+    Exit(False);
+  end;
+  for LIndex := 0 to High(ACloud.NegSpaces) do
+  begin
+    LNeg := ACloud.NegSpaces[LIndex];
+    if (LNeg.TargetIsland = 0) or (LNeg.TargetSpan = '') or
+        (Ord(LNeg.Scope) > Ord(High(TCloudLinkScope))) or
+        ((LNeg.Flags and Byte(not 7)) <> 0) then
+    begin
+      AError := 'Invalid Argo cloud negative-space header';
+      Exit(False);
+    end;
+    if not ValidateNegativeSpaceMask(LNeg.Mask, AError) then
+    begin
+      Exit(False);
+    end;
+  end;
+  if Length(ACloud.Obligations) > CMaximumCloudObligations then
+  begin
+    AError := 'Argo cloud obligation count exceeds bound';
+    Exit(False);
+  end;
+  for LIndex := 0 to High(ACloud.Obligations) do
+  begin
+    LOblig := ACloud.Obligations[LIndex];
+    if (LOblig.TargetCloudId = 0) or (LOblig.TargetCloudId = ACloud.Id) or
+        ((LIndex > 0) and
+        (LOblig.TargetCloudId <= ACloud.Obligations[LIndex - 1].TargetCloudId)) or
+        ((LOblig.Flags and Byte(not 15)) <> 0) or
+        (LOblig.MaxDepth < 1) or (LOblig.MaxDepth > 3) or
+        (LOblig.FulfillSupport < 0) or (LOblig.UnfulfilledConflict < 0) or
+        ((LOblig.FulfillSupport = 0) and (LOblig.UnfulfilledConflict = 0)) then
+    begin
+      AError := 'Invalid Argo cloud obligation values';
+      Exit(False);
+    end;
+  end;
+  Result := True;
 end;
 
 function EncodeCloud(const ACloud: TMuseCloud): TBytes;
 var
+  LError: String;
   LIndex: Integer;
   LLink: TCloudLink;
   LMember: TCloudMember;
+  LNeg: TCloudNegativeSpace;
+  LOblig: TCloudObligation;
   LStream: TMemoryStream;
+  LWordIndex: Integer;
 begin
   if (ACloud.Id = 0) or (ACloud.Level < 1) or
       (Ord(ACloud.Kind) > Ord(High(TCloudKind))) or
@@ -1039,10 +1319,14 @@ begin
   begin
     raise ERangeError.Create('Invalid Argo cloud header');
   end;
+  if not ValidateCloudV4Local(ACloud, LError) then
+  begin
+    raise ERangeError.Create(LError);
+  end;
   LStream := TMemoryStream.Create;
   try
     PutMagic(LStream, CCloudMagic);
-    PutU32(LStream, ArgoCloudFormatVersion);
+    PutU32(LStream, ArgoCloudV4FormatVersion);
     PutU32(LStream, ACloud.Id);
     PutU8(LStream, ACloud.Level);
     PutU8(LStream, Byte(Ord(ACloud.Kind)));
@@ -1084,20 +1368,11 @@ begin
     for LIndex := 0 to High(ACloud.Links) do
     begin
       LLink := ACloud.Links[LIndex];
-      if ((LLink.TargetCloud = 0) and (LLink.TargetIsland = 0)) or
-          ((LLink.TargetIsland = 0) and (LLink.TargetSpan <> '')) or
-          (Ord(LLink.Scope) > Ord(High(TCloudLinkScope))) or
-          (LLink.Support < 0) or (LLink.Conflict < 0) or
-          (LLink.Trials < 0) or (LLink.MinDistance < 0) or
-          (LLink.MaxDistance < LLink.MinDistance) or
-          (LLink.Weight < 0) or (LLink.Weight > CMaximumCloudWeight) then
-      begin
-        raise ERangeError.Create('Invalid Argo cloud link values');
-      end;
       PutU32(LStream, LLink.ConditionCloud);
       PutU32(LStream, LLink.TargetCloud);
       PutU32(LStream, LLink.TargetIsland);
       PutRaw(LStream, LLink.TargetSpan);
+      PutU8(LStream, Byte(Ord(LLink.TargetKind)));
       PutU8(LStream, Byte(Ord(LLink.Scope)));
       PutU64(LStream, QWord(LLink.Support));
       PutU64(LStream, QWord(LLink.Conflict));
@@ -1106,6 +1381,47 @@ begin
       PutU32(LStream, Cardinal(LLink.MaxDistance));
       PutU32(LStream, Cardinal(LLink.Weight));
       PutU8(LStream, Byte(Ord(LLink.Hard)));
+      PutU64(LStream, QWord(LLink.SinkFlux));
+      PutU64(LStream, QWord(LLink.LeakFlux));
+      PutU32(LStream, LLink.Pid.JointStop);
+      PutU32(LStream, LLink.Pid.JointCont);
+      PutU32(LStream, LLink.Pid.LocalOnlyStop);
+      PutU32(LStream, LLink.Pid.LocalOnlyCont);
+    end;
+    PutU64(LStream, QWord(ACloud.Flux.InFlux));
+    PutU64(LStream, QWord(ACloud.Flux.OutFlux));
+    PutU64(LStream, QWord(ACloud.Flux.SinkFlux));
+    PutU64(LStream, QWord(ACloud.Flux.LeakFlux));
+    PutU64(LStream, QWord(ACloud.Flux.HeuristicLeakFlux));
+    PutU64(LStream, QWord(ACloud.CloudStop));
+    PutU64(LStream, QWord(ACloud.CloudCont));
+    PutU64(LStream, QWord(ACloud.AcceptSupport));
+    PutU64(LStream, QWord(ACloud.EmptyAcceptSupport));
+    PutU32(LStream, Length(ACloud.NegSpaces));
+    for LIndex := 0 to High(ACloud.NegSpaces) do
+    begin
+      LNeg := ACloud.NegSpaces[LIndex];
+      PutU32(LStream, LNeg.TargetIsland);
+      PutRaw(LStream, LNeg.TargetSpan);
+      PutU8(LStream, Byte(Ord(LNeg.Scope)));
+      PutU8(LStream, LNeg.Flags);
+      for LWordIndex := 0 to 3 do
+      begin
+        PutU64(LStream, LNeg.Mask.SeenFollowers[LWordIndex]);
+      end;
+      PutU32(LStream, LNeg.Mask.TotalExposures);
+      PutU32(LStream, LNeg.Mask.EofExposures);
+    end;
+    PutU32(LStream, Length(ACloud.Obligations));
+    for LIndex := 0 to High(ACloud.Obligations) do
+    begin
+      LOblig := ACloud.Obligations[LIndex];
+      PutU32(LStream, LOblig.TargetCloudId);
+      PutU8(LStream, LOblig.Flags);
+      PutU8(LStream, LOblig.MaxDepth);
+      PutU16(LStream, LOblig.MaxDelayBytes);
+      PutU64(LStream, QWord(LOblig.FulfillSupport));
+      PutU64(LStream, QWord(LOblig.UnfulfilledConflict));
     end;
     Result := ToBytes(LStream);
   finally
@@ -1118,7 +1434,11 @@ function DecodeCloud(const ABytes: TBytes; out ACloud: TMuseCloud;
 var
   LFlag: Byte;
   LIndex: Integer;
+  LMinLinkBytes: Integer;
   LStream: TMemoryStream;
+  LValError: String;
+  LVersion: Cardinal;
+  LWordIndex: Integer;
 begin
   ACloud := Default(TMuseCloud);
   AError := '';
@@ -1126,7 +1446,9 @@ begin
   try
     try
       GetMagic(LStream, CCloudMagic);
-      if GetU32(LStream) <> ArgoCloudFormatVersion then
+      LVersion := GetU32(LStream);
+      if (LVersion <> ArgoCloudFormatVersion) and
+          (LVersion <> ArgoCloudV4FormatVersion) then
       begin
         raise EReadError.Create('Unsupported Argo cloud version');
       end;
@@ -1185,14 +1507,35 @@ begin
           raise EReadError.Create('Invalid Argo cloud member values');
         end;
       end;
+      if LVersion = ArgoCloudV4FormatVersion then
+      begin
+        LMinLinkBytes := 87;
+      end
+      else
+      begin
+        LMinLinkBytes := 54;
+      end;
       SetLength(ACloud.Links, GetBoundedCount(LStream,
-        CMaximumIslandItems, 54, 'Argo cloud link'));
+        CMaximumIslandItems, LMinLinkBytes, 'Argo cloud link'));
       for LIndex := 0 to High(ACloud.Links) do
       begin
         ACloud.Links[LIndex].ConditionCloud := GetU32(LStream);
         ACloud.Links[LIndex].TargetCloud := GetU32(LStream);
         ACloud.Links[LIndex].TargetIsland := GetU32(LStream);
         ACloud.Links[LIndex].TargetSpan := GetRaw(LStream);
+        if LVersion = ArgoCloudV4FormatVersion then
+        begin
+          LFlag := GetU8(LStream);
+          if LFlag > Ord(High(TCloudLinkTargetKind)) then
+          begin
+            raise EReadError.Create('Invalid Argo cloud link target kind');
+          end;
+          ACloud.Links[LIndex].TargetKind := TCloudLinkTargetKind(LFlag);
+        end
+        else
+        begin
+          ACloud.Links[LIndex].TargetKind := tkNode;
+        end;
         LFlag := GetU8(LStream);
         if LFlag > Ord(High(TCloudLinkScope)) then
         begin
@@ -1211,23 +1554,66 @@ begin
           raise EReadError.Create('Invalid Argo cloud link hard flag');
         end;
         ACloud.Links[LIndex].Hard := LFlag = 1;
-        if ((ACloud.Links[LIndex].TargetCloud = 0) and
-            (ACloud.Links[LIndex].TargetIsland = 0)) or
-            ((ACloud.Links[LIndex].TargetIsland = 0) and
-            (ACloud.Links[LIndex].TargetSpan <> '')) or
-            (ACloud.Links[LIndex].Support < 0) or
-            (ACloud.Links[LIndex].Conflict < 0) or
-            (ACloud.Links[LIndex].Trials < 0) or
-            (ACloud.Links[LIndex].MinDistance < 0) or
-            (ACloud.Links[LIndex].MaxDistance <
-            ACloud.Links[LIndex].MinDistance) or
-            (ACloud.Links[LIndex].Weight < 0) or
-            (ACloud.Links[LIndex].Weight > CMaximumCloudWeight) then
+        if LVersion = ArgoCloudV4FormatVersion then
         begin
-          raise EReadError.Create('Invalid Argo cloud link values');
+          ACloud.Links[LIndex].SinkFlux := Int64(GetU64(LStream));
+          ACloud.Links[LIndex].LeakFlux := Int64(GetU64(LStream));
+          ACloud.Links[LIndex].Pid.JointStop := GetU32(LStream);
+          ACloud.Links[LIndex].Pid.JointCont := GetU32(LStream);
+          ACloud.Links[LIndex].Pid.LocalOnlyStop := GetU32(LStream);
+          ACloud.Links[LIndex].Pid.LocalOnlyCont := GetU32(LStream);
+        end;
+      end;
+      if LVersion = ArgoCloudV4FormatVersion then
+      begin
+        ACloud.Flux.InFlux := Int64(GetU64(LStream));
+        ACloud.Flux.OutFlux := Int64(GetU64(LStream));
+        ACloud.Flux.SinkFlux := Int64(GetU64(LStream));
+        ACloud.Flux.LeakFlux := Int64(GetU64(LStream));
+        ACloud.Flux.HeuristicLeakFlux := Int64(GetU64(LStream));
+        ACloud.CloudStop := Int64(GetU64(LStream));
+        ACloud.CloudCont := Int64(GetU64(LStream));
+        ACloud.AcceptSupport := Int64(GetU64(LStream));
+        ACloud.EmptyAcceptSupport := Int64(GetU64(LStream));
+        SetLength(ACloud.NegSpaces, GetBoundedCount(LStream,
+          CMaximumIslandItems, 51, 'Argo cloud negative space'));
+        for LIndex := 0 to High(ACloud.NegSpaces) do
+        begin
+          ACloud.NegSpaces[LIndex].TargetIsland := GetU32(LStream);
+          ACloud.NegSpaces[LIndex].TargetSpan := GetRaw(LStream);
+          LFlag := GetU8(LStream);
+          if LFlag > Ord(High(TCloudLinkScope)) then
+          begin
+            raise EReadError.Create('Invalid Argo negative-space scope');
+          end;
+          ACloud.NegSpaces[LIndex].Scope := TCloudLinkScope(LFlag);
+          ACloud.NegSpaces[LIndex].Flags := GetU8(LStream);
+          for LWordIndex := 0 to 3 do
+          begin
+            ACloud.NegSpaces[LIndex].Mask.SeenFollowers[LWordIndex] :=
+              GetU64(LStream);
+          end;
+          ACloud.NegSpaces[LIndex].Mask.TotalExposures := GetU32(LStream);
+          ACloud.NegSpaces[LIndex].Mask.EofExposures := GetU32(LStream);
+        end;
+        SetLength(ACloud.Obligations, GetBoundedCount(LStream,
+          CMaximumCloudObligations, 24, 'Argo cloud obligation'));
+        for LIndex := 0 to High(ACloud.Obligations) do
+        begin
+          ACloud.Obligations[LIndex].TargetCloudId := GetU32(LStream);
+          ACloud.Obligations[LIndex].Flags := GetU8(LStream);
+          ACloud.Obligations[LIndex].MaxDepth := GetU8(LStream);
+          ACloud.Obligations[LIndex].MaxDelayBytes := GetU16(LStream);
+          ACloud.Obligations[LIndex].FulfillSupport := Int64(GetU64(LStream));
+          ACloud.Obligations[LIndex].UnfulfilledConflict :=
+            Int64(GetU64(LStream));
         end;
       end;
       AtEnd(LStream);
+      if not ValidateCloudV4Local(ACloud, LValError) then
+      begin
+        raise EReadError.Create(LValError);
+      end;
       Result := True;
     except
       on LException: Exception do
@@ -1243,13 +1629,28 @@ end;
 
 function EncodeIsland(const AIsland: TMuseIsland): TBytes;
 var
+  LError: String;
   LIndex: Integer;
+  LIsV4: Boolean;
   LStream: TMemoryStream;
+  LWordIndex: Integer;
 begin
+  LIsV4 := IslandHasV4Data(AIsland);
+  if LIsV4 and (not ValidateIslandV4(AIsland, LError)) then
+  begin
+    raise ERangeError.Create(LError);
+  end;
   LStream := TMemoryStream.Create;
   try
     PutMagic(LStream, CIslandMagic);
-    PutU32(LStream, ArgoFormatVersion);
+    if LIsV4 then
+    begin
+      PutU32(LStream, ArgoIslandV4FormatVersion);
+    end
+    else
+    begin
+      PutU32(LStream, ArgoFormatVersion);
+    end;
     PutU32(LStream, AIsland.Id);
     PutU32(LStream, Length(AIsland.Spans));
     for LIndex := 0 to High(AIsland.Spans) do
@@ -1269,7 +1670,36 @@ begin
       PutU32(LStream, Cardinal(AIsland.Links[LIndex].MaxDistance) or
         (Cardinal(AIsland.Links[LIndex].ExactDistance) shl 31));
     end;
-    if AIsland.Position.Placed then
+    if LIsV4 then
+    begin
+      PutU8(LStream, Byte(Ord(AIsland.Position.Placed)));
+      if AIsland.Position.Placed then
+      begin
+        if (Abs(Int64(AIsland.Position.X)) > CMaximumIslandCoordinate) or
+            (Abs(Int64(AIsland.Position.Y)) > CMaximumIslandCoordinate) or
+            (Abs(Int64(AIsland.Position.Z)) > CMaximumIslandCoordinate) then
+        begin
+          raise ERangeError.Create('Argo island position is outside its bound');
+        end;
+        PutU32(LStream, Cardinal(AIsland.Position.X));
+        PutU32(LStream, Cardinal(AIsland.Position.Y));
+        PutU32(LStream, Cardinal(AIsland.Position.Z));
+      end;
+      PutU64(LStream, QWord(AIsland.Flux.InFlux));
+      PutU64(LStream, QWord(AIsland.Flux.OutFlux));
+      PutU64(LStream, QWord(AIsland.Flux.SinkFlux));
+      PutU64(LStream, QWord(AIsland.Flux.LeakFlux));
+      PutU64(LStream, QWord(AIsland.Flux.HeuristicLeakFlux));
+      PutU64(LStream, QWord(AIsland.Glue.StartGlueFlux));
+      PutU64(LStream, QWord(AIsland.Glue.MaxSingleLeakTail));
+      for LWordIndex := 0 to 3 do
+      begin
+        PutU64(LStream, AIsland.NegSpace.SeenFollowers[LWordIndex]);
+      end;
+      PutU32(LStream, AIsland.NegSpace.TotalExposures);
+      PutU32(LStream, AIsland.NegSpace.EofExposures);
+    end
+    else if AIsland.Position.Placed then
     begin
       if (Abs(Int64(AIsland.Position.X)) > CMaximumIslandCoordinate) or
           (Abs(Int64(AIsland.Position.Y)) > CMaximumIslandCoordinate) or
@@ -1290,9 +1720,15 @@ end;
 function DecodeIsland(const ABytes: TBytes; out AIsland: TMuseIsland;
   out AError: String): Boolean;
 var
-  LIndex: Integer;
   LDistance: Cardinal;
+  LFlag: Byte;
+  LIndex: Integer;
+  LOutSum: Int64;
+  LSinkSum: Int64;
   LStream: TMemoryStream;
+  LValError: String;
+  LVersion: Cardinal;
+  LWordIndex: Integer;
 begin
   AIsland := Default(TMuseIsland);
   AError := '';
@@ -1300,7 +1736,9 @@ begin
   try
     try
       GetMagic(LStream, CIslandMagic);
-      if GetU32(LStream) <> ArgoFormatVersion then
+      LVersion := GetU32(LStream);
+      if (LVersion <> ArgoFormatVersion) and
+          (LVersion <> ArgoIslandV4FormatVersion) then
       begin
         raise EReadError.Create('Unsupported Argo island version');
       end;
@@ -1338,24 +1776,97 @@ begin
           raise EReadError.Create('Invalid Argo island link values');
         end;
       end;
-      if LStream.Size - LStream.Position = 12 then
+      if LVersion = ArgoIslandV4FormatVersion then
       begin
-        AIsland.Position.X := Integer(GetU32(LStream));
-        AIsland.Position.Y := Integer(GetU32(LStream));
-        AIsland.Position.Z := Integer(GetU32(LStream));
-        AIsland.Position.Placed := True;
-        if (Abs(Int64(AIsland.Position.X)) > CMaximumIslandCoordinate) or
-            (Abs(Int64(AIsland.Position.Y)) > CMaximumIslandCoordinate) or
-            (Abs(Int64(AIsland.Position.Z)) > CMaximumIslandCoordinate) then
+        LFlag := GetU8(LStream);
+        if LFlag > 1 then
         begin
-          raise EReadError.Create('Argo island position is outside its bound');
+          raise EReadError.Create('Invalid Argo island position flag');
+        end;
+        if LFlag = 1 then
+        begin
+          AIsland.Position.X := Integer(GetU32(LStream));
+          AIsland.Position.Y := Integer(GetU32(LStream));
+          AIsland.Position.Z := Integer(GetU32(LStream));
+          AIsland.Position.Placed := True;
+          if (Abs(Int64(AIsland.Position.X)) > CMaximumIslandCoordinate) or
+              (Abs(Int64(AIsland.Position.Y)) > CMaximumIslandCoordinate) or
+              (Abs(Int64(AIsland.Position.Z)) > CMaximumIslandCoordinate) then
+          begin
+            raise EReadError.Create('Argo island position is outside its bound');
+          end;
+        end;
+        AIsland.Flux.InFlux := Int64(GetU64(LStream));
+        AIsland.Flux.OutFlux := Int64(GetU64(LStream));
+        AIsland.Flux.SinkFlux := Int64(GetU64(LStream));
+        AIsland.Flux.LeakFlux := Int64(GetU64(LStream));
+        AIsland.Flux.HeuristicLeakFlux := Int64(GetU64(LStream));
+        AIsland.Glue.StartGlueFlux := Int64(GetU64(LStream));
+        AIsland.Glue.MaxSingleLeakTail := Int64(GetU64(LStream));
+        for LWordIndex := 0 to 3 do
+        begin
+          AIsland.NegSpace.SeenFollowers[LWordIndex] := GetU64(LStream);
+        end;
+        AIsland.NegSpace.TotalExposures := GetU32(LStream);
+        AIsland.NegSpace.EofExposures := GetU32(LStream);
+        AIsland.FluxLegacySynthesized := False;
+        AtEnd(LStream);
+        if not ValidateIslandV4(AIsland, LValError) then
+        begin
+          raise EReadError.Create(LValError);
         end;
       end
-      else if LStream.Position <> LStream.Size then
+      else
       begin
-        raise EReadError.Create('Invalid Argo island position suffix');
+        if LStream.Size - LStream.Position = 12 then
+        begin
+          AIsland.Position.X := Integer(GetU32(LStream));
+          AIsland.Position.Y := Integer(GetU32(LStream));
+          AIsland.Position.Z := Integer(GetU32(LStream));
+          AIsland.Position.Placed := True;
+          if (Abs(Int64(AIsland.Position.X)) > CMaximumIslandCoordinate) or
+              (Abs(Int64(AIsland.Position.Y)) > CMaximumIslandCoordinate) or
+              (Abs(Int64(AIsland.Position.Z)) > CMaximumIslandCoordinate) then
+          begin
+            raise EReadError.Create('Argo island position is outside its bound');
+          end;
+        end
+        else if LStream.Position <> LStream.Size then
+        begin
+          raise EReadError.Create('Invalid Argo island position suffix');
+        end;
+        AtEnd(LStream);
+        AIsland.FluxLegacySynthesized := True;
+        LOutSum := 0;
+        LSinkSum := 0;
+        for LIndex := 0 to High(AIsland.Links) do
+        begin
+          if AIsland.Links[LIndex].Value <> '' then
+          begin
+            if AIsland.Links[LIndex].Support <= High(Int64) - LOutSum then
+            begin
+              Inc(LOutSum, AIsland.Links[LIndex].Support);
+            end;
+          end
+          else
+          begin
+            if AIsland.Links[LIndex].Support <= High(Int64) - LSinkSum then
+            begin
+              Inc(LSinkSum, AIsland.Links[LIndex].Support);
+            end;
+          end;
+        end;
+        AIsland.Flux.OutFlux := LOutSum;
+        AIsland.Flux.SinkFlux := LSinkSum;
+        if LSinkSum <= High(Int64) - LOutSum then
+        begin
+          AIsland.Flux.InFlux := LOutSum + LSinkSum;
+        end
+        else
+        begin
+          AIsland.Flux.InFlux := High(Int64);
+        end;
       end;
-      AtEnd(LStream);
       if AIsland.Id = 0 then
       begin
         raise EReadError.Create('Argo island ID is zero');
@@ -1873,7 +2384,9 @@ end;
 
 function EncodeManifest(const AModel, ARevision: String;
   const AIslandCount: Cardinal; const ALinkCount: QWord;
-  const AMaxSpan: Cardinal; const AIdRoot, ASpanRoot: TObjectRef): TBytes;
+  const AMaxSpan: Cardinal; const AIdRoot, ASpanRoot: TObjectRef;
+  const ARevTotalStop: Int64 = 0;
+  const ARevTotalCont: Int64 = 0): TBytes;
 var
   LStream: TMemoryStream;
 begin
@@ -1888,6 +2401,11 @@ begin
     PutU32(LStream, AMaxSpan);
     PutRef(LStream, AIdRoot);
     PutRef(LStream, ASpanRoot);
+    if (ARevTotalStop > 0) or (ARevTotalCont > 0) then
+    begin
+      PutU64(LStream, QWord(ARevTotalStop));
+      PutU64(LStream, QWord(ARevTotalCont));
+    end;
     Result := ToBytes(LStream);
   finally
     LStream.Free;
@@ -1899,7 +2417,9 @@ function EncodeManifestV3(const AModel, ARevision: String;
   const AMaxSpan: Cardinal; const AIdRoot, ASpanRoot: TObjectRef;
   const ACloudCount: Cardinal; const ACloudLinkCount: QWord;
   const AMaxCloudBytes: Cardinal;
-  const ACloudIdRoot, ASpanCloudRoot: TObjectRef): TBytes;
+  const ACloudIdRoot, ASpanCloudRoot: TObjectRef;
+  const ARevTotalStop: Int64 = 0;
+  const ARevTotalCont: Int64 = 0): TBytes;
 var
   LStream: TMemoryStream;
 begin
@@ -1919,6 +2439,11 @@ begin
     PutU32(LStream, AMaxCloudBytes);
     PutOptionalRef(LStream, ACloudIdRoot);
     PutOptionalRef(LStream, ASpanCloudRoot);
+    if (ARevTotalStop > 0) or (ARevTotalCont > 0) then
+    begin
+      PutU64(LStream, QWord(ARevTotalStop));
+      PutU64(LStream, QWord(ARevTotalCont));
+    end;
     Result := ToBytes(LStream);
   finally
     LStream.Free;
@@ -2275,6 +2800,111 @@ begin
   Result := False;
 end;
 
+function ValidateCloudCross(const ACloud: TMuseCloud;
+  const AIslands: TMuseIslands; const ACloudCount: Cardinal;
+  const ARevStop, ARevCont: Int64; out AError: String): Boolean;
+var
+  LIndex: Integer;
+  LLink: TCloudLink;
+  LNeg: TCloudNegativeSpace;
+  LOblig: TCloudObligation;
+  LTargetIndex: Integer;
+  LWordIndex: Integer;
+begin
+  if not ValidateCloudV4Local(ACloud, AError) then
+  begin
+    Exit(False);
+  end;
+  if (ACloud.CloudStop > ARevStop) or (ACloud.CloudCont > ARevCont) then
+  begin
+    AError := 'Argo cloud stop/continuation totals exceed revision totals';
+    Exit(False);
+  end;
+  for LIndex := 0 to High(ACloud.Links) do
+  begin
+    LLink := ACloud.Links[LIndex];
+    if (LLink.ConditionCloud > ACloudCount) or
+        (LLink.TargetCloud > ACloudCount) then
+    begin
+      AError := 'Argo cloud link target is out of range';
+      Exit(False);
+    end;
+    if LLink.TargetKind = tkNode then
+    begin
+      if (LLink.TargetCloud = 0) and (LLink.TargetIsland = 0) then
+      begin
+        AError := 'Argo cloud link target is out of range';
+        Exit(False);
+      end;
+      if (LLink.TargetIsland = 0) and (LLink.TargetSpan <> '') then
+      begin
+        AError := 'Argo cloud link target span requires an owning island';
+        Exit(False);
+      end;
+      if LLink.TargetIsland > 0 then
+      begin
+        if not FindIslandIndex(AIslands, LLink.TargetIsland,
+            LTargetIndex) then
+        begin
+          AError := 'Argo cloud link target island is missing';
+          Exit(False);
+        end;
+        if (LLink.TargetSpan <> '') and
+            (not IslandHasSpan(AIslands[LTargetIndex], LLink.TargetSpan)) then
+        begin
+          AError := 'Argo cloud link target island does not own its span';
+          Exit(False);
+        end;
+      end;
+    end;
+    if (Int64(LLink.Pid.JointStop) > ARevStop) or
+        (Int64(LLink.Pid.LocalOnlyStop) >
+        ARevStop - Int64(LLink.Pid.JointStop)) or
+        (Int64(LLink.Pid.JointCont) > ARevCont) or
+        (Int64(LLink.Pid.LocalOnlyCont) >
+        ARevCont - Int64(LLink.Pid.JointCont)) or
+        (Int64(LLink.Pid.LocalOnlyStop) > ARevStop - ACloud.CloudStop) or
+        (Int64(LLink.Pid.LocalOnlyCont) > ARevCont - ACloud.CloudCont) then
+    begin
+      AError := 'Argo cloud link PID counts exceed revision totals';
+      Exit(False);
+    end;
+  end;
+  for LIndex := 0 to High(ACloud.NegSpaces) do
+  begin
+    LNeg := ACloud.NegSpaces[LIndex];
+    if not FindIslandIndex(AIslands, LNeg.TargetIsland, LTargetIndex) then
+    begin
+      AError := 'Argo cloud negative-space target island is missing';
+      Exit(False);
+    end;
+    if not IslandHasSpan(AIslands[LTargetIndex], LNeg.TargetSpan) then
+    begin
+      AError := 'Argo cloud negative-space target island does not own its span';
+      Exit(False);
+    end;
+    for LWordIndex := 0 to 3 do
+    begin
+      if (LNeg.Mask.SeenFollowers[LWordIndex] and
+          (not AIslands[LTargetIndex].NegSpace.SeenFollowers[LWordIndex])) <> 0 then
+      begin
+        AError := 'Argo cloud negative-space followers exceed owning island mask';
+        Exit(False);
+      end;
+    end;
+  end;
+  for LIndex := 0 to High(ACloud.Obligations) do
+  begin
+    LOblig := ACloud.Obligations[LIndex];
+    if LOblig.TargetCloudId > ACloudCount then
+    begin
+      AError := 'Argo cloud obligation target cloud is out of range';
+      Exit(False);
+    end;
+  end;
+  Result := True;
+end;
+
 function WriteObject(const ARoot: String; const ABytes: TBytes;
   out AReference: TObjectRef; out AError: String): Boolean;
 var
@@ -2381,6 +3011,7 @@ class function TArgoWriter.WriteModel(const ARoot, AModelID,
 var
   LModel: TMuseModel;
 begin
+  LModel := Default(TMuseModel);
   LModel.Islands := AIslands;
   LModel.Clouds := nil;
   Result := WriteModel(ARoot, AModelID, ARevisionID, LModel, AError);
@@ -2395,7 +3026,6 @@ var
   LCloudBytes: TByteArrays;
   LCloudIdEntries: TIdEntries;
   LCloudIdPages: TIdPages;
-  LCloudLink: TCloudLink;
   LCloudLinkCount: QWord;
   LCloudMember: TCloudMember;
   LCloudRoot: TObjectRef;
@@ -2429,6 +3059,7 @@ var
   LTarget: String;
   LTargetIndex: Integer;
   LTemporary: String;
+  LValError: String;
   LGuid: TGuid;
   LLease: TLifecycleLease;
 begin
@@ -2450,6 +3081,11 @@ begin
     if FileExists(LTarget) then
     begin
       raise EWriteError.Create('Argo revision already exists');
+    end;
+    if (AModel.RevTotalStop < 0) or (AModel.RevTotalCont < 0) then
+    begin
+      raise EArgumentException.Create(
+        'Argo revision stop/continuation totals must be non-negative');
     end;
     LIslands := Copy(AModel.Islands);
     SortIslands(LIslands);
@@ -2487,6 +3123,11 @@ begin
           raise EArgumentException.Create(
             'Argo island link target does not own its value');
         end;
+      end;
+      if IslandHasV4Data(LIsland) and
+          (not ValidateIslandV4(LIsland, LValError)) then
+      begin
+        raise EArgumentException.Create(LValError);
       end;
     end;
     SetLength(LSpanEntries, LSpanIndex);
@@ -2563,41 +3204,10 @@ begin
             'Argo cloud member span does not exist on its island');
         end;
       end;
-      for LCloudLink in LCloud.Links do
+      if not ValidateCloudCross(LCloud, LIslands, Cardinal(Length(LClouds)),
+          AModel.RevTotalStop, AModel.RevTotalCont, LValError) then
       begin
-        if ((LCloudLink.TargetCloud = 0) and (LCloudLink.TargetIsland = 0)) or
-            (LCloudLink.ConditionCloud > Cardinal(Length(LClouds))) or
-            (LCloudLink.TargetCloud > Cardinal(Length(LClouds))) or
-            (Ord(LCloudLink.Scope) > Ord(High(TCloudLinkScope))) or
-            (LCloudLink.Support < 0) or (LCloudLink.Conflict < 0) or
-            (LCloudLink.Trials < 0) or (LCloudLink.MinDistance < 0) or
-            (LCloudLink.MaxDistance < LCloudLink.MinDistance) or
-            (LCloudLink.Weight < 0) or
-            (LCloudLink.Weight > CMaximumCloudWeight) then
-        begin
-          raise EArgumentException.Create('Invalid Argo cloud link');
-        end;
-        if (LCloudLink.TargetIsland = 0) and (LCloudLink.TargetSpan <> '') then
-        begin
-          raise EArgumentException.Create(
-            'Argo cloud link target span requires an owning target island');
-        end;
-        if LCloudLink.TargetIsland > 0 then
-        begin
-          if not FindIslandIndex(LIslands, LCloudLink.TargetIsland,
-              LTargetIndex) then
-          begin
-            raise EArgumentException.Create(
-              'Argo cloud link target island is missing');
-          end;
-          if (LCloudLink.TargetSpan <> '') and
-              (not IslandHasSpan(LIslands[LTargetIndex],
-              LCloudLink.TargetSpan)) then
-          begin
-            raise EArgumentException.Create(
-              'Argo cloud link target island does not own its span');
-          end;
-        end;
+        raise EArgumentException.Create(LValError);
       end;
       Inc(LCloudLinkCount, Length(LCloud.Links));
       if Cardinal(Length(LCloud.Sequence)) > LMaxCloudBytes then
@@ -2723,7 +3333,8 @@ begin
     if Length(LClouds) = 0 then
     begin
       LManifest := EncodeManifest(AModelID, ARevisionID, Length(LIslands),
-        LLinkCount, LMaxSpan, LRoot, LSpanRoot);
+        LLinkCount, LMaxSpan, LRoot, LSpanRoot, AModel.RevTotalStop,
+        AModel.RevTotalCont);
     end
     else
     begin
@@ -2838,7 +3449,8 @@ begin
 
       LManifest := EncodeManifestV3(AModelID, ARevisionID, Length(LIslands),
         LLinkCount, LMaxSpan, LRoot, LSpanRoot, Length(LClouds),
-        LCloudLinkCount, LMaxCloudBytes, LCloudRoot, LSpanCloudRoot);
+        LCloudLinkCount, LMaxCloudBytes, LCloudRoot, LSpanCloudRoot,
+        AModel.RevTotalStop, AModel.RevTotalCont);
     end;
     ForceDirectories(ExtractFileDir(LTarget));
     CreateGUID(LGuid);
@@ -4004,6 +4616,21 @@ begin
         FSpanCloudRootID := '';
         FSpanCloudRootSize := 0;
       end;
+      if LStream.Size - LStream.Position = 16 then
+      begin
+        FRevTotalStop := Int64(GetU64(LStream));
+        FRevTotalCont := Int64(GetU64(LStream));
+        if (FRevTotalStop < 0) or (FRevTotalCont < 0) or
+            ((FRevTotalStop = 0) and (FRevTotalCont = 0)) then
+        begin
+          raise EReadError.Create('Invalid Argo manifest revision totals');
+        end;
+      end
+      else
+      begin
+        FRevTotalStop := 0;
+        FRevTotalCont := 0;
+      end;
       AtEnd(LStream);
       Result := rsReady;
     except
@@ -4330,6 +4957,16 @@ function TArgoStore.ListCloudIds(out AIds: TCloudIds;
   out AError: String): TReadStatus;
 begin
   Result := ListCloudIdsUnlocked(AIds, AError);
+end;
+
+function TArgoStore.RevisionStopCount: Int64;
+begin
+  Result := FRevTotalStop;
+end;
+
+function TArgoStore.RevisionContCount: Int64;
+begin
+  Result := FRevTotalCont;
 end;
 
 function TArgoStore.FullValidation(out AError: String): TReadStatus;
@@ -4929,7 +5566,6 @@ var
   LBytes: TBytes;
   LCloud: TMuseCloud;
   LCloudIdIndex: Integer;
-  LCloudLink: TCloudLink;
   LCloudLinkTotal: QWord;
   LCloudMember: TCloudMember;
   LCloudTotal: Cardinal;
@@ -5293,49 +5929,11 @@ begin
         begin
           Break;
         end;
-        for LCloudLink in LCloud.Links do
+        if not ValidateCloudCross(LCloud, LValidatedIslands, FCloudCount,
+            FRevTotalStop, FRevTotalCont, LError) then
         begin
-          if (LCloudLink.ConditionCloud > FCloudCount) or
-              (LCloudLink.TargetCloud > FCloudCount) or
-              ((LCloudLink.TargetCloud = 0) and
-              (LCloudLink.TargetIsland = 0)) then
-          begin
-            LError := 'Argo cloud link target is out of range';
-            SetError(LError);
-            Result := rsDamaged;
-            Break;
-          end;
-          if (LCloudLink.TargetIsland = 0) and
-              (LCloudLink.TargetSpan <> '') then
-          begin
-            LError := 'Argo cloud link target span requires an owning island';
-            SetError(LError);
-            Result := rsDamaged;
-            Break;
-          end;
-          if LCloudLink.TargetIsland > 0 then
-          begin
-            if not FindIslandIndex(LValidatedIslands, LCloudLink.TargetIsland,
-                LTargetIndex) then
-            begin
-              LError := 'Argo cloud link target island is missing';
-              SetError(LError);
-              Result := rsDamaged;
-              Break;
-            end;
-            if (LCloudLink.TargetSpan <> '') and
-                (not IslandHasSpan(LValidatedIslands[LTargetIndex],
-                LCloudLink.TargetSpan)) then
-            begin
-              LError := 'Argo cloud link target island does not own its span';
-              SetError(LError);
-              Result := rsDamaged;
-              Break;
-            end;
-          end;
-        end;
-        if Result <> rsReady then
-        begin
+          SetError(LError);
+          Result := rsDamaged;
           Break;
         end;
       end;

@@ -42,6 +42,7 @@ type
     SoftStopFloor: Double;
     PressureStopScale: Double;
     LimitedConfidence: Double;
+    UseKirchhoffObservability: Boolean;
   end;
 
 function BiaReading(const AVote: TStopVote): TBiaReading;
@@ -173,6 +174,7 @@ begin
   Result.SoftStopFloor := 0.02;
   Result.PressureStopScale := 0.35;
   Result.LimitedConfidence := 0.25;
+  Result.UseKirchhoffObservability := False;
 end;
 
 procedure CheckOptions(const AOptions: TBiaOptions);
@@ -324,6 +326,10 @@ begin
     Encoded(AOptions.PressureStopScale) + Encoded(AOptions.LimitedConfidence) +
     '/' + IntToStr(AOptions.MaximumItemsPerStep) +
     '/' + IntToStr(AOptions.MaximumTrackedItems);
+  if AOptions.UseKirchhoffObservability then
+  begin
+    Result := Result + '/ko1';
+  end;
 end;
 
 function TBiaProvider.ConfigurationKey: String;
@@ -475,6 +481,7 @@ var
   LItemLimit: Integer;
   LKnown: Boolean;
   LNewRawPower: Double;
+  LObservability: Double;
   LPressure: Double;
   LReading: TBiaReading;
 begin
@@ -571,6 +578,15 @@ begin
   else if AStep.Topology.Limited then
   begin
     AVote.Confidence := FOptions.LimitedConfidence;
+    if FOptions.UseKirchhoffObservability and
+      (AStep.SourceIslandFlux.OutFlux > 0) then
+    begin
+      LObservability := ClampUnit(Double(AStep.SourceLoadedSupportSum) /
+        Double(AStep.SourceIslandFlux.OutFlux));
+      AVote.Confidence := Max(FOptions.LimitedConfidence, LObservability);
+      AVote.Observability := LObservability;
+      AVote.HasObservability := True;
+    end;
   end
   else
   begin
