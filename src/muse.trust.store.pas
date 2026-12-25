@@ -16,7 +16,7 @@ uses
 
 const
   TrustStorePageEntries = 64;
-  TrustStoreCachePages = 4;
+  TrustStoreCachePages = 1024;
 
 type
   TTrustStoreStats = record
@@ -26,7 +26,9 @@ type
   end;
 
 procedure SaveTrustGraph(const APath: String; const AGraph: ITrustGraph);
-function OpenTrustGraph(const APath: String): ITrustGraph;
+function OpenTrustGraph(const APath: String): ITrustGraph; overload;
+function OpenTrustGraph(const APath: String;
+  const ACachePages: Integer): ITrustGraph; overload;
 function TrustStoreStats(const AGraph: ITrustGraph): TTrustStoreStats;
 
 implementation
@@ -83,6 +85,7 @@ type
     FRevision: String;
     FEdgeCount: Integer;
     FPages: TTrustPageDescriptors;
+    FPageSlot: array of Integer;
     FCache: array of TTrustCachedPage;
     FLock: SyncObjs.TCriticalSection;
     FTick: QWord;
@@ -92,7 +95,8 @@ type
     function LoadPage(const APage: Integer): TTrustEdges;
     function StoreStats: TTrustStoreStats;
   public
-    constructor Create(const APath: String);
+    constructor Create(const APath: String;
+      const ACachePages: Integer = TrustStoreCachePages);
     destructor Destroy; override;
     function ModelId: String;
     function Revision: String;
@@ -476,7 +480,8 @@ begin
   end;
 end;
 
-constructor TStoredTrustGraph.Create(const APath: String);
+constructor TStoredTrustGraph.Create(const APath: String;
+  const ACachePages: Integer);
 var
   LBytes: TBytes;
   LChecksum: String;
@@ -488,6 +493,11 @@ var
   LStream: TMemoryStream;
 begin
   inherited Create;
+  if ACachePages < 1 then
+  begin
+    raise EArgumentOutOfRangeException.Create(
+      'Trust store cache capacity must be at least 1');
+  end;
   FLock := SyncObjs.TCriticalSection.Create;
   if not FileExists(APath) then
   begin
@@ -583,7 +593,12 @@ begin
     finally
       LStream.Free;
     end;
-    SetLength(FCache, TrustStoreCachePages);
+    SetLength(FPageSlot, Length(FPages));
+    for LIndex := 0 to High(FPageSlot) do
+    begin
+      FPageSlot[LIndex] := -1;
+    end;
+    SetLength(FCache, ACachePages);
     for LIndex := 0 to High(FCache) do
     begin
       FCache[LIndex].PageIndex := -1;
@@ -667,14 +682,12 @@ begin
     raise ERangeError.Create('Trust page is out of range');
   end;
   Inc(FTick);
-  for LCache := 0 to High(FCache) do
+  LCache := FPageSlot[APage];
+  if LCache >= 0 then
   begin
-    if FCache[LCache].PageIndex = APage then
-    begin
-      FCache[LCache].Tick := FTick;
-      Inc(FStats.CacheHits);
-      Exit(FCache[LCache].Edges);
-    end;
+    FCache[LCache].Tick := FTick;
+    Inc(FStats.CacheHits);
+    Exit(FCache[LCache].Edges);
   end;
   SetLength(LBytes, FPages[APage].Size);
   FStream.Position := FPages[APage].Offset;
@@ -720,30 +733,30 @@ begin
   finally
     LStream.Free;
   end;
-  LOldest := 0;
-  for LCache := 0 to High(FCache) do
+  if FStats.CachedPages < Length(FCache) then
   begin
-    if FCache[LCache].PageIndex < 0 then
+    LOldest := FStats.CachedPages;
+    Inc(FStats.CachedPages);
+  end
+  else
+  begin
+    LOldest := 0;
+    for LCache := 1 to High(FCache) do
     begin
-      LOldest := LCache;
-      Break;
+      if FCache[LCache].Tick < FCache[LOldest].Tick then
+      begin
+        LOldest := LCache;
+      end;
     end;
-    if FCache[LCache].Tick < FCache[LOldest].Tick then
+    if FCache[LOldest].PageIndex >= 0 then
     begin
-      LOldest := LCache;
+      FPageSlot[FCache[LOldest].PageIndex] := -1;
     end;
   end;
   FCache[LOldest].PageIndex := APage;
   FCache[LOldest].Tick := FTick;
   FCache[LOldest].Edges := Result;
-  FStats.CachedPages := 0;
-  for LCache := 0 to High(FCache) do
-  begin
-    if FCache[LCache].PageIndex >= 0 then
-    begin
-      Inc(FStats.CachedPages);
-    end;
-  end;
+  FPageSlot[APage] := LOldest;
 end;
 
 function TStoredTrustGraph.EdgeAt(const AIndex: Integer): TTrustEdge;
@@ -827,7 +840,13 @@ end;
 
 function OpenTrustGraph(const APath: String): ITrustGraph;
 begin
-  Result := TStoredTrustGraph.Create(APath);
+  Result := TStoredTrustGraph.Create(APath, TrustStoreCachePages);
+end;
+
+function OpenTrustGraph(const APath: String;
+  const ACachePages: Integer): ITrustGraph;
+begin
+  Result := TStoredTrustGraph.Create(APath, ACachePages);
 end;
 
 function TrustStoreStats(const AGraph: ITrustGraph): TTrustStoreStats;

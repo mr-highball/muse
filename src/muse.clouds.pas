@@ -88,6 +88,9 @@ uses
 const
   CCloudBlockSize = 1048576;
   CCloudMemoryTape = 131072;
+  CScratchBufferBytes = 262144;
+  CBloomWords = 16384;
+  CBloomBitMask = (CBloomWords * 64) - 1;
   CWorkerCandidatePool = 16384;
   CGlobalCandidatePool = 32768;
   CMaxCandidatePool = 16384;
@@ -181,17 +184,26 @@ type
     function AddOrUpdateSlice(const ABuffer: TBytes;
       const AStart, ALength, ASource: Integer; const AOffset: Int64;
       const ALeftByte, ARightByte: Integer; const AWeight: Int64): Integer;
+    function AddOrUpdateSliceHashed(const ABuffer: TBytes;
+      const AStart, ALength, ASource: Integer; const AOffset: Int64;
+      const ALeftByte, ARightByte: Integer; const AWeight: Int64;
+      const AHash: Cardinal): Integer;
+  end;
+
+  TSeqTrieNode = record
+    Parent: Integer;
+    Next: Integer;
+    Cloud: Integer;
+    Symbol: Byte;
   end;
 
   TSeqMatcher = record
     Heads: array of Integer;
     Next: array of Integer;
     Sequences: array of RawByteString;
+    RootStep: array[0..255] of Integer;
     TrieHeads: array of Integer;
-    TrieNext: array of Integer;
-    TrieParent: array of Integer;
-    TrieByte: array of Byte;
-    TrieCloud: array of Integer;
+    Trie: array of TSeqTrieNode;
     TrieNodes: Integer;
     Count: Integer;
     MaxLen: Integer;
@@ -200,7 +212,7 @@ type
     function Find(const ABytes: RawByteString): Integer;
     function FindSlice(const ABuffer: TBytes;
       const AStart, ALength: Integer): Integer;
-    function Step(const ANode: Integer; const AByte: Byte): Integer;
+    function Step(const ANode: Integer; const AByte: Byte): Integer; inline;
     function LongestAt(const ABuffer: TBytes;
       const AStart, ALimit: Integer): Integer;
   end;
@@ -220,6 +232,8 @@ type
   TContextAggMap = record
     Heads: array of Integer;
     Items: array of TContextAggEntry;
+    Bloom: array of QWord;
+    BloomActive: Boolean;
     Count: Integer;
     procedure Init(const ACapacity: Integer);
     procedure AddHit(const ASrc, ACond: Integer; const ANextOutcome: Word;
@@ -240,6 +254,8 @@ type
   TTrialAggMap = record
     Heads: array of Integer;
     Items: array of TTrialAggEntry;
+    Bloom: array of QWord;
+    BloomActive: Boolean;
     Count: Integer;
     procedure Init(const ACapacity: Integer);
     procedure AddTrial(const ASrc, ACond: Integer;
@@ -803,17 +819,17 @@ begin
   Result := LSlot;
 end;
 
-function TCandidateMap.AddOrUpdateSlice(const ABuffer: TBytes;
+function TCandidateMap.AddOrUpdateSliceHashed(const ABuffer: TBytes;
   const AStart, ALength, ASource: Integer; const AOffset: Int64;
-  const ALeftByte, ARightByte: Integer; const AWeight: Int64): Integer;
+  const ALeftByte, ARightByte: Integer; const AWeight: Int64;
+  const AHash: Cardinal): Integer;
 var
   LSlot: Integer;
   LSpan: RawByteString;
 begin
   if Length(Heads) > 0 then
   begin
-    LSlot := Heads[Integer(HashSlice(ABuffer, AStart, ALength) and
-      Cardinal(High(Heads)))] - 1;
+    LSlot := Heads[Integer(AHash and Cardinal(High(Heads)))] - 1;
     while LSlot >= 0 do
     begin
       if SliceEquals(ABuffer, AStart, ALength, Items[LSlot].Bytes) then
@@ -855,11 +871,33 @@ begin
   Result := AddOrUpdate(LSpan, ASource, AOffset, ALeftByte, ARightByte, AWeight);
 end;
 
+function TCandidateMap.AddOrUpdateSlice(const ABuffer: TBytes;
+  const AStart, ALength, ASource: Integer; const AOffset: Int64;
+  const ALeftByte, ARightByte: Integer; const AWeight: Int64): Integer;
+begin
+  Result := AddOrUpdateSliceHashed(ABuffer, AStart, ALength, ASource, AOffset,
+    ALeftByte, ARightByte, AWeight, HashSlice(ABuffer, AStart, ALength));
+end;
+
 function TrieBucket(const AParent: Integer; const AByte: Byte;
   const AMask: Integer): Integer; inline;
 begin
   Result := Integer((QWord(AParent + 1) * 2654435761 +
     QWord(AByte) * 2246822519) and QWord(AMask));
+end;
+
+function TSeqMatcher.Step(const ANode: Integer; const AByte: Byte): Integer;
+begin
+  if ANode = 0 then
+  begin
+    Exit(RootStep[AByte]);
+  end;
+  Result := TrieHeads[TrieBucket(ANode, AByte, High(TrieHeads))] - 1;
+  while (Result >= 0) and ((Trie[Result].Parent <> ANode) or
+    (Trie[Result].Symbol <> AByte)) do
+  begin
+    Result := Trie[Result].Next;
+  end;
 end;
 
 procedure TSeqMatcher.Init(const ASequences: array of RawByteString);
@@ -903,16 +941,19 @@ begin
   begin
     MinLen := 0;
   end;
-  { Build compact open-chained byte trie for O(depth) scanning. }
+  { Build compact packed byte trie with O(1) root jump table for O(depth) scanning. }
+  for I := 0 to 255 do
+  begin
+    RootStep[I] := -1;
+  end;
   TrieNodes := 1;
-  SetLength(TrieParent, LTotalNodes);
-  SetLength(TrieByte, LTotalNodes);
-  SetLength(TrieNext, LTotalNodes);
-  SetLength(TrieCloud, LTotalNodes);
+  SetLength(Trie, LTotalNodes);
   SetLength(TrieHeads, NextPowerOfTwo(Max(128, LTotalNodes * 2)));
   FillChar(TrieHeads[0], Length(TrieHeads) * SizeOf(Integer), 0);
-  TrieParent[0] := -1;
-  TrieCloud[0] := -1;
+  Trie[0].Parent := -1;
+  Trie[0].Next := -1;
+  Trie[0].Cloud := -1;
+  Trie[0].Symbol := 0;
   LTrieMask := High(TrieHeads);
   for I := 0 to Count - 1 do
   begin
@@ -925,26 +966,20 @@ begin
       begin
         LChild := TrieNodes;
         Inc(TrieNodes);
-        TrieParent[LChild] := LNode;
-        TrieByte[LChild] := LByte;
-        TrieCloud[LChild] := -1;
+        Trie[LChild].Parent := LNode;
+        Trie[LChild].Symbol := LByte;
+        Trie[LChild].Cloud := -1;
         LBucket := TrieBucket(LNode, LByte, LTrieMask);
-        TrieNext[LChild] := TrieHeads[LBucket] - 1;
+        Trie[LChild].Next := TrieHeads[LBucket] - 1;
         TrieHeads[LBucket] := LChild + 1;
+        if LNode = 0 then
+        begin
+          RootStep[LByte] := LChild;
+        end;
       end;
       LNode := LChild;
     end;
-    TrieCloud[LNode] := I;
-  end;
-end;
-
-function TSeqMatcher.Step(const ANode: Integer; const AByte: Byte): Integer;
-begin
-  Result := TrieHeads[TrieBucket(ANode, AByte, High(TrieHeads))] - 1;
-  while (Result >= 0) and ((TrieParent[Result] <> ANode) or
-    (TrieByte[Result] <> AByte)) do
-  begin
-    Result := TrieNext[Result];
+    Trie[LNode].Cloud := I;
   end;
 end;
 
@@ -968,9 +1003,9 @@ begin
     begin
       Break;
     end;
-    if TrieCloud[LNode] >= 0 then
+    if Trie[LNode].Cloud >= 0 then
     begin
-      Result := TrieCloud[LNode];
+      Result := Trie[LNode].Cloud;
     end;
     Inc(LPos);
   end;
@@ -1041,9 +1076,17 @@ begin
   Result := Cardinal(LHash);
 end;
 
+function BloomSecondHash(const AHash: Cardinal): Cardinal; inline;
+begin
+  Result := Cardinal((QWord(AHash xor (AHash shr 16)) * 2246822519) and
+    $FFFFFFFF);
+end;
+
 procedure TContextAggMap.Init(const ACapacity: Integer);
 begin
   Count := 0;
+  Bloom := nil;
+  BloomActive := False;
   SetLength(Heads, NextPowerOfTwo(Max(64, ACapacity * 2)));
   FillChar(Heads[0], Length(Heads) * SizeOf(Integer), 0);
   SetLength(Items, Max(64, ACapacity));
@@ -1060,13 +1103,29 @@ var
   I: Integer;
   LMask: Cardinal;
   LMatchTarget: Boolean;
+  LH1: Cardinal;
+  LBit1: Cardinal;
+  LBit2: Cardinal;
 begin
   if Length(Heads) = 0 then
   begin
     Init(64);
   end;
-  LBucket := Integer(HashContextKey(ASrc, ACond, ANextOutcome, ATargetCloud,
-    AScope) and Cardinal(High(Heads)));
+  LH1 := HashContextKey(ASrc, ACond, ANextOutcome, ATargetCloud, AScope);
+  if BloomActive then
+  begin
+    LBit1 := LH1 and CBloomBitMask;
+    if (Bloom[LBit1 shr 6] and (QWord(1) shl (LBit1 and 63))) = 0 then
+    begin
+      Exit;
+    end;
+    LBit2 := BloomSecondHash(LH1) and CBloomBitMask;
+    if (Bloom[LBit2 shr 6] and (QWord(1) shl (LBit2 and 63))) = 0 then
+    begin
+      Exit;
+    end;
+  end;
+  LBucket := Integer(LH1 and Cardinal(High(Heads)));
   LSlot := Heads[LBucket] - 1;
   while LSlot >= 0 do
   begin
@@ -1120,8 +1179,7 @@ begin
       LNewHeads[LBucket] := I + 1;
     end;
     Heads := LNewHeads;
-    LBucket := Integer(HashContextKey(ASrc, ACond, ANextOutcome, ATargetCloud,
-      AScope) and LMask);
+    LBucket := Integer(LH1 and LMask);
   end;
   LSlot := Count;
   Inc(Count);
@@ -1135,6 +1193,21 @@ begin
   Items[LSlot].MaxDistance := ADistance;
   Items[LSlot].Next := Heads[LBucket] - 1;
   Heads[LBucket] := LSlot + 1;
+  if Count >= CMaxCandidatePool * 8 then
+  begin
+    SetLength(Bloom, CBloomWords);
+    FillChar(Bloom[0], CBloomWords * SizeOf(QWord), 0);
+    for I := 0 to Count - 1 do
+    begin
+      LH1 := HashContextKey(Items[I].SrcCloud, Items[I].CondCloud,
+        Items[I].NextOutcome, Items[I].TargetCloud, Items[I].Scope);
+      LBit1 := LH1 and CBloomBitMask;
+      Bloom[LBit1 shr 6] := Bloom[LBit1 shr 6] or (QWord(1) shl (LBit1 and 63));
+      LBit2 := BloomSecondHash(LH1) and CBloomBitMask;
+      Bloom[LBit2 shr 6] := Bloom[LBit2 shr 6] or (QWord(1) shl (LBit2 and 63));
+    end;
+    BloomActive := True;
+  end;
 end;
 
 function TContextAggMap.GetSupport(const ASrc, ACond: Integer;
@@ -1176,6 +1249,8 @@ end;
 procedure TTrialAggMap.Init(const ACapacity: Integer);
 begin
   Count := 0;
+  Bloom := nil;
+  BloomActive := False;
   SetLength(Heads, NextPowerOfTwo(Max(64, ACapacity * 2)));
   FillChar(Heads[0], Length(Heads) * SizeOf(Integer), 0);
   SetLength(Items, Max(64, ACapacity));
@@ -1189,13 +1264,29 @@ var
   LNewHeads: array of Integer;
   I: Integer;
   LMask: Cardinal;
+  LH1: Cardinal;
+  LBit1: Cardinal;
+  LBit2: Cardinal;
 begin
   if Length(Heads) = 0 then
   begin
     Init(64);
   end;
-  LBucket := Integer(HashTrialKey(ASrc, ACond, AScope) and
-    Cardinal(High(Heads)));
+  LH1 := HashTrialKey(ASrc, ACond, AScope);
+  if BloomActive then
+  begin
+    LBit1 := LH1 and CBloomBitMask;
+    if (Bloom[LBit1 shr 6] and (QWord(1) shl (LBit1 and 63))) = 0 then
+    begin
+      Exit;
+    end;
+    LBit2 := BloomSecondHash(LH1) and CBloomBitMask;
+    if (Bloom[LBit2 shr 6] and (QWord(1) shl (LBit2 and 63))) = 0 then
+    begin
+      Exit;
+    end;
+  end;
+  LBucket := Integer(LH1 and Cardinal(High(Heads)));
   LSlot := Heads[LBucket] - 1;
   while LSlot >= 0 do
   begin
@@ -1228,7 +1319,7 @@ begin
       LNewHeads[LBucket] := I + 1;
     end;
     Heads := LNewHeads;
-    LBucket := Integer(HashTrialKey(ASrc, ACond, AScope) and LMask);
+    LBucket := Integer(LH1 and LMask);
   end;
   LSlot := Count;
   Inc(Count);
@@ -1238,6 +1329,21 @@ begin
   Items[LSlot].Trials := ADelta;
   Items[LSlot].Next := Heads[LBucket] - 1;
   Heads[LBucket] := LSlot + 1;
+  if Count >= CMaxCandidatePool * 8 then
+  begin
+    SetLength(Bloom, CBloomWords);
+    FillChar(Bloom[0], CBloomWords * SizeOf(QWord), 0);
+    for I := 0 to Count - 1 do
+    begin
+      LH1 := HashTrialKey(Items[I].SrcCloud, Items[I].CondCloud,
+        Items[I].Scope);
+      LBit1 := LH1 and CBloomBitMask;
+      Bloom[LBit1 shr 6] := Bloom[LBit1 shr 6] or (QWord(1) shl (LBit1 and 63));
+      LBit2 := BloomSecondHash(LH1) and CBloomBitMask;
+      Bloom[LBit2 shr 6] := Bloom[LBit2 shr 6] or (QWord(1) shl (LBit2 and 63));
+    end;
+    BloomActive := True;
+  end;
 end;
 
 function TTrialAggMap.GetTrials(const ASrc, ACond: Integer;
@@ -1281,6 +1387,7 @@ var
   LTotalBytes: Integer;
   LStepToggle: Integer;
   LLocalStride: Integer;
+  LRollHash: QWord;
 begin
   FMap.Init(512, CWorkerCandidatePool);
   FSampledBytes := 0;
@@ -1346,6 +1453,8 @@ begin
           begin
             LLeftByte := -1;
           end;
+          LRollHash := ((QWord(2166136261) xor QWord(FBuffer[I])) * 16777619) and
+            $FFFFFFFF;
           for LLen := 2 to LMaxLen do
           begin
             if LUsePairFilter and (LLen > 2) and
@@ -1354,6 +1463,8 @@ begin
             begin
               Break;
             end;
+            LRollHash := ((LRollHash xor QWord(FBuffer[I + LLen - 1])) *
+              16777619) and $FFFFFFFF;
             if I + LLen < LRight then
             begin
               LRightByte := Integer(FBuffer[I + LLen]);
@@ -1362,8 +1473,9 @@ begin
             begin
               LRightByte := -1;
             end;
-            FMap.AddOrUpdateSlice(FBuffer, I, LLen, LPart.SourceSlot,
-              LPart.SourceOffset + (I - LStart), LLeftByte, LRightByte, 1);
+            FMap.AddOrUpdateSliceHashed(FBuffer, I, LLen, LPart.SourceSlot,
+              LPart.SourceOffset + (I - LStart), LLeftByte, LRightByte, 1,
+              Cardinal(LRollHash));
           end;
         end;
       end;
@@ -1414,6 +1526,7 @@ var
   LCondEnd: Integer;
   LDist: Integer;
   LSeenSource: array of Boolean;
+  LRecentSlot: array of Integer;
   LReplaceIdx: Integer;
   LOldestEnd: Integer;
 
@@ -1421,22 +1534,20 @@ var
   var
     LI: Integer;
   begin
-    for LI := 0 to LRecentCount - 1 do
+    LI := LRecentSlot[ACloudIdx];
+    if LI >= 0 then
     begin
-      if LRecent[LI].CloudIdx = ACloudIdx then
+      if AEndPos > LRecent[LI].EndPos then
       begin
-        if AEndPos > LRecent[LI].EndPos then
-        begin
-          LRecent[LI].PrevEndPos := LRecent[LI].EndPos;
-          LRecent[LI].StartPos := AStartPos;
-          LRecent[LI].EndPos := AEndPos;
-        end
-        else if AEndPos = LRecent[LI].EndPos then
-        begin
-          LRecent[LI].StartPos := AStartPos;
-        end;
-        Exit;
+        LRecent[LI].PrevEndPos := LRecent[LI].EndPos;
+        LRecent[LI].StartPos := AStartPos;
+        LRecent[LI].EndPos := AEndPos;
+      end
+      else if AEndPos = LRecent[LI].EndPos then
+      begin
+        LRecent[LI].StartPos := AStartPos;
       end;
+      Exit;
     end;
     if LRecentCount < CRecentCap then
     begin
@@ -1444,6 +1555,7 @@ var
       LRecent[LRecentCount].StartPos := AStartPos;
       LRecent[LRecentCount].EndPos := AEndPos;
       LRecent[LRecentCount].PrevEndPos := -1;
+      LRecentSlot[ACloudIdx] := LRecentCount;
       Inc(LRecentCount);
       Exit;
     end;
@@ -1457,10 +1569,12 @@ var
         LReplaceIdx := LI;
       end;
     end;
+    LRecentSlot[LRecent[LReplaceIdx].CloudIdx] := -1;
     LRecent[LReplaceIdx].CloudIdx := ACloudIdx;
     LRecent[LReplaceIdx].StartPos := AStartPos;
     LRecent[LReplaceIdx].EndPos := AEndPos;
     LRecent[LReplaceIdx].PrevEndPos := -1;
+    LRecentSlot[ACloudIdx] := LReplaceIdx;
   end;
 
 begin
@@ -1471,6 +1585,14 @@ begin
     SetLength(FNextTotals, FMatcher^.Count);
     SetLength(FNextBytes, FMatcher^.Count);
     SetLength(FSourceClouds, Length(FParts));
+  end
+  else
+  begin
+    SetLength(LRecentSlot, FMatcher^.Count);
+    for I := 0 to High(LRecentSlot) do
+    begin
+      LRecentSlot[I] := -1;
+    end;
   end;
   FLinks.Init(128);
   FTrials.Init(128);
@@ -1500,7 +1622,7 @@ begin
           begin
             Break;
           end;
-          LId := FMatcher^.TrieCloud[LNode];
+          LId := FMatcher^.Trie[LNode].Cloud;
           if LId >= 0 then
           begin
             Inc(FSupport[LId]);
@@ -1562,7 +1684,7 @@ begin
           begin
             Break;
           end;
-          LId := FMatcher^.TrieCloud[LNode];
+          LId := FMatcher^.Trie[LNode].Cloud;
           if LId >= 0 then
           begin
             if (I >= LStart) and (FAmbiguous <> nil) and FAmbiguous^[LId] then
@@ -1619,6 +1741,10 @@ begin
           end;
           Inc(LPos);
         end;
+      end;
+      for LScanIdx := 0 to LRecentCount - 1 do
+      begin
+        LRecentSlot[LRecent[LScanIdx].CloudIdx] := -1;
       end;
     end;
     Inc(LAt, LPart.LeftGuard + LPart.Count + LPart.RightGuard);
@@ -3369,6 +3495,79 @@ var
     LRecSup: Int64;
     LRecSrc: Integer;
     LRecOff: Int64;
+    LScratchBuf: TBytes;
+    LScratchBufUsed: Integer;
+    LScratchBufPos: Integer;
+    LScratchWritten: Int64;
+
+    procedure FlushScratchWrite;
+    begin
+      if LScratchBufUsed > 0 then
+      begin
+        LRunScratch.WriteBuffer(LScratchBuf[0], LScratchBufUsed);
+        LScratchBufUsed := 0;
+      end;
+    end;
+
+    procedure WriteScratchBytes(const AData; const ASize: Integer);
+    begin
+      if ASize <= 0 then
+      begin
+        Exit;
+      end;
+      if LScratchBufUsed + ASize > Length(LScratchBuf) then
+      begin
+        FlushScratchWrite;
+      end;
+      if ASize > Length(LScratchBuf) then
+      begin
+        LRunScratch.WriteBuffer(AData, ASize);
+      end
+      else
+      begin
+        Move(AData, LScratchBuf[LScratchBufUsed], ASize);
+        Inc(LScratchBufUsed, ASize);
+      end;
+      Inc(LScratchWritten, ASize);
+    end;
+
+    procedure ReadScratchBytes(out AData; const ASize: Integer);
+    var
+      LDest: PByte;
+      LNeed: Integer;
+      LTake: Integer;
+    begin
+      if ASize <= 0 then
+      begin
+        Exit;
+      end;
+      if LScratchBufPos + ASize <= LScratchBufUsed then
+      begin
+        Move(LScratchBuf[LScratchBufPos], AData, ASize);
+        Inc(LScratchBufPos, ASize);
+        Exit;
+      end;
+      LDest := @AData;
+      LNeed := ASize;
+      while LNeed > 0 do
+      begin
+        if LScratchBufPos >= LScratchBufUsed then
+        begin
+          LScratchBufUsed := LRunScratch.Read(LScratchBuf[0],
+            Length(LScratchBuf));
+          LScratchBufPos := 0;
+          if LScratchBufUsed <= 0 then
+          begin
+            raise EReadError.Create('Unexpected EOF reading cloud scratch');
+          end;
+        end;
+        LTake := Min(LNeed, LScratchBufUsed - LScratchBufPos);
+        Move(LScratchBuf[LScratchBufPos], LDest^, LTake);
+        Inc(LScratchBufPos, LTake);
+        Inc(LDest, LTake);
+        Dec(LNeed, LTake);
+      end;
+    end;
 
     procedure FoldCandidate(const ABytes: RawByteString; const ASrc: Integer;
       const AOff: Int64; const ALeftB, ARightB, ALeftD, ARightD: Integer;
@@ -3398,9 +3597,14 @@ var
       Min(Int64(128), (LTotalBytes + 65535) div 65536)));
     LRunScratch := nil;
     LSpoolCount := 0;
+    LScratchBuf := nil;
+    LScratchBufUsed := 0;
+    LScratchBufPos := 0;
+    LScratchWritten := 0;
     if LTotalBytes > CCloudMemoryTape then
     begin
       LRunScratch := CreateCloudScratchFile;
+      SetLength(LScratchBuf, CScratchBufferBytes);
     end;
     try
       LBlock := 0;
@@ -3437,7 +3641,7 @@ var
             begin
               LItem := LWorkers[LW].FMap.Items[LIdx];
               if (LRunScratch <> nil) and
-                (LRunScratch.Size + Int64(Length(LItem.Bytes)) + 32 <=
+                (LScratchWritten + Int64(Length(LItem.Bytes)) + 32 <=
                 LOptions.MaxScratchBytes) then
               begin
                 LRecLen := Word(Length(LItem.Bytes));
@@ -3445,20 +3649,20 @@ var
                 LRightD := Byte(Min(2, LItem.RightDistinct));
                 LLeftB := SmallInt(LItem.LastLeftByte);
                 LRightB := SmallInt(LItem.LastRightByte);
-                LRunScratch.WriteBuffer(LRecLen, SizeOf(LRecLen));
+                WriteScratchBytes(LRecLen, SizeOf(LRecLen));
                 if LRecLen > 0 then
                 begin
-                  LRunScratch.WriteBuffer(LItem.Bytes[1], LRecLen);
+                  WriteScratchBytes(LItem.Bytes[1], LRecLen);
                 end;
-                LRunScratch.WriteBuffer(LItem.Support, SizeOf(LItem.Support));
-                LRunScratch.WriteBuffer(LItem.FirstSource,
+                WriteScratchBytes(LItem.Support, SizeOf(LItem.Support));
+                WriteScratchBytes(LItem.FirstSource,
                   SizeOf(LItem.FirstSource));
-                LRunScratch.WriteBuffer(LItem.FirstOffset,
+                WriteScratchBytes(LItem.FirstOffset,
                   SizeOf(LItem.FirstOffset));
-                LRunScratch.WriteBuffer(LLeftD, SizeOf(LLeftD));
-                LRunScratch.WriteBuffer(LRightD, SizeOf(LRightD));
-                LRunScratch.WriteBuffer(LLeftB, SizeOf(LLeftB));
-                LRunScratch.WriteBuffer(LRightB, SizeOf(LRightB));
+                WriteScratchBytes(LLeftD, SizeOf(LLeftD));
+                WriteScratchBytes(LRightD, SizeOf(LRightD));
+                WriteScratchBytes(LLeftB, SizeOf(LLeftB));
+                WriteScratchBytes(LRightB, SizeOf(LRightB));
                 Inc(LSpoolCount);
               end
               else
@@ -3479,27 +3683,30 @@ var
       end;
       if LRunScratch <> nil then
       begin
-        if LRunScratch.Size > AStats.ScratchBytes then
+        FlushScratchWrite;
+        if LScratchWritten > AStats.ScratchBytes then
         begin
-          AStats.ScratchBytes := LRunScratch.Size;
+          AStats.ScratchBytes := LScratchWritten;
         end;
         LRunScratch.Position := 0;
+        LScratchBufUsed := 0;
+        LScratchBufPos := 0;
         LSpoolIdx := 0;
         while LSpoolIdx < LSpoolCount do
         begin
-          LRunScratch.ReadBuffer(LRecLen, SizeOf(LRecLen));
+          ReadScratchBytes(LRecLen, SizeOf(LRecLen));
           SetLength(LRecBytes, LRecLen);
           if LRecLen > 0 then
           begin
-            LRunScratch.ReadBuffer(LRecBytes[1], LRecLen);
+            ReadScratchBytes(LRecBytes[1], LRecLen);
           end;
-          LRunScratch.ReadBuffer(LRecSup, SizeOf(LRecSup));
-          LRunScratch.ReadBuffer(LRecSrc, SizeOf(LRecSrc));
-          LRunScratch.ReadBuffer(LRecOff, SizeOf(LRecOff));
-          LRunScratch.ReadBuffer(LLeftD, SizeOf(LLeftD));
-          LRunScratch.ReadBuffer(LRightD, SizeOf(LRightD));
-          LRunScratch.ReadBuffer(LLeftB, SizeOf(LLeftB));
-          LRunScratch.ReadBuffer(LRightB, SizeOf(LRightB));
+          ReadScratchBytes(LRecSup, SizeOf(LRecSup));
+          ReadScratchBytes(LRecSrc, SizeOf(LRecSrc));
+          ReadScratchBytes(LRecOff, SizeOf(LRecOff));
+          ReadScratchBytes(LLeftD, SizeOf(LLeftD));
+          ReadScratchBytes(LRightD, SizeOf(LRightD));
+          ReadScratchBytes(LLeftB, SizeOf(LLeftB));
+          ReadScratchBytes(LRightB, SizeOf(LRightB));
           FoldCandidate(LRecBytes, LRecSrc, LRecOff, LLeftB, LRightB,
             LLeftD, LRightD, LRecSup);
           Inc(LSpoolIdx);
@@ -3693,7 +3900,7 @@ var
             begin
               Break;
             end;
-            LId := LSeqMatcher.TrieCloud[LNode];
+            LId := LSeqMatcher.Trie[LNode].Cloud;
             if (LId >= 0) and LIsAmbiguous[LId] and
               (not LHasSingleZeroConflict[LId]) then
             begin
@@ -4348,7 +4555,7 @@ var
           LScan := LPos;
           while True do
           begin
-            LId := LSeqMatcher.TrieCloud[LNode];
+            LId := LSeqMatcher.Trie[LNode].Cloud;
             if LId >= 0 then
             begin
               LHitStart := LOffset + LPos;
@@ -5006,7 +5213,7 @@ var
             begin
               Break;
             end;
-            LId := LSeqMatcher.TrieCloud[LNode];
+            LId := LSeqMatcher.Trie[LNode].Cloud;
             if (LId >= 0) and LTriggerActive[LId] and
               (LPerTriggerOcc[LId] < 128) and
               (LScan + 1 < LLeftG + LChunk + LRightG) and
@@ -5544,7 +5751,7 @@ begin
       end;
       LHasSingleZeroConflict[I] := False;
     end;
-    if LHasAmbiguous then
+    if LHasAmbiguous and (LLinksAgg.Count < CMaxCandidatePool * 8) then
     begin
       RunRecountPass(False);
     end;

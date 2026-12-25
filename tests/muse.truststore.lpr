@@ -182,6 +182,7 @@ end;
 procedure TestStore(const ARoot: String);
 var
   LBad: ITrustGraph;
+  LBounded: ITrustGraph;
   LBytes: TBytes;
   LCopy: TBytes;
   LEdge: TTrustEdge;
@@ -222,6 +223,14 @@ var
   procedure SaveBadGraph;
   begin
     SaveTrustGraph(LPath2, LBad);
+  end;
+
+  procedure OpenZeroCache;
+  var
+    LInvalid: ITrustGraph;
+  begin
+    LInvalid := OpenTrustGraph(LPath, 0);
+    GSink := LInvalid.EdgeCount;
   end;
 
 begin
@@ -286,6 +295,44 @@ begin
   end;
   LStats := TrustStoreStats(LOpened);
   Check(LStats.CachedPages <= TrustStoreCachePages, 'cache exceeded page bound');
+
+  LBounded := OpenTrustGraph(LPath, 2);
+  LStats := TrustStoreStats(LBounded);
+  Check((LStats.PageReads = 0) and (LStats.CachedPages = 0),
+    'bounded cache eagerly read trust pages');
+  LEdge := LBounded.EdgeAt(0);
+  Check(CompareTrustEdges(LEdge, LGraph.EdgeAt(0)) = 0,
+    'bounded cache page 0 mismatch');
+  LEdge := LBounded.EdgeAt(TrustStorePageEntries);
+  Check(CompareTrustEdges(LEdge, LGraph.EdgeAt(TrustStorePageEntries)) = 0,
+    'bounded cache page 1 mismatch');
+  LStats := TrustStoreStats(LBounded);
+  Check((LStats.PageReads = 2) and (LStats.CachedPages = 2),
+    'bounded cache did not populate 2 pages');
+  LEdge := LBounded.EdgeAt(1);
+  LStats := TrustStoreStats(LBounded);
+  Check((LStats.PageReads = 2) and (LStats.CacheHits = 1),
+    'bounded cache did not hit page 0');
+  LEdge := LBounded.EdgeAt(TrustStorePageEntries * 2);
+  Check(CompareTrustEdges(LEdge,
+    LGraph.EdgeAt(TrustStorePageEntries * 2)) = 0,
+    'bounded cache page 2 mismatch');
+  LStats := TrustStoreStats(LBounded);
+  Check((LStats.PageReads = 3) and (LStats.CachedPages = 2),
+    'bounded cache exceeded 2-page eviction bound');
+  LEdge := LBounded.EdgeAt(2);
+  LStats := TrustStoreStats(LBounded);
+  Check((LStats.PageReads = 3) and (LStats.CacheHits = 2),
+    'bounded cache evicted MRU page 0 instead of LRU page 1');
+  LEdge := LBounded.EdgeAt(TrustStorePageEntries + 1);
+  Check(CompareTrustEdges(LEdge,
+    LGraph.EdgeAt(TrustStorePageEntries + 1)) = 0,
+    'bounded cache reloaded page 1 mismatch');
+  LStats := TrustStoreStats(LBounded);
+  Check((LStats.PageReads = 4) and (LStats.CachedPages = 2),
+    'bounded cache did not evict LRU page 1');
+  LBounded := nil;
+  ExpectFailure(@OpenZeroCache, 'zero-page trust cache');
 
   ExpectFailure(@SaveOverExisting, 'existing trust path overwrite');
   LCopy := ReadFileBytes(LPath);

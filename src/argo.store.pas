@@ -326,6 +326,9 @@ const
   CMaximumCloudObligations = 8;
   CMaximumRootPages = 1024 * 1024;
   CMaximumPinRecordBytes = 512;
+  CWriteBatchWorkers = 8;
+  CWriteBatchMaxObjects = 256;
+  CWriteBatchMaxBytes = 4 * 1024 * 1024;
   CPinOpenRetryCount = 8;
   CPinOpenRetryDelayMs = 2;
   {$IFDEF MSWINDOWS}
@@ -351,6 +354,47 @@ type
   end;
   TSpanCloudPairs = array of TSpanCloudPair;
   TByteArrays = array of TBytes;
+  TArgoPendingObject = record
+    ObjectID: String;
+    Data: TBytes;
+  end;
+  TArgoPendingObjects = array of TArgoPendingObject;
+  PArgoPendingObjects = ^TArgoPendingObjects;
+
+  TArgoObjectWriteWorker = class(TThread)
+  private
+    FRoot: String;
+    FItems: PArgoPendingObjects;
+    FCount: Integer;
+    FNextIndex: PLongInt;
+    FAbortFlag: PLongInt;
+    FFailed: Boolean;
+    FError: String;
+  protected
+    procedure Execute; override;
+  public
+    constructor Create(const ARoot: String;
+      const AItems: PArgoPendingObjects; const ACount: Integer;
+      const ANextIndex, AAbortFlag: PLongInt);
+    property Failed: Boolean read FFailed;
+    property Error: String read FError;
+  end;
+
+  TArgoObjectBatch = class
+  private
+    FRoot: String;
+    FObjectsDir: String;
+    FDirReady: Boolean;
+    FItems: TArgoPendingObjects;
+    FCount: Integer;
+    FBytes: Int64;
+    function HasPending(const AObjectID: String): Boolean;
+  public
+    constructor Create(const ARoot: String);
+    function Add(const ABytes: TBytes; out AReference: TObjectRef;
+      out AError: String): Boolean;
+    function Flush(out AError: String): Boolean;
+  end;
 
   TLocalTransport = class(TInterfacedObject, IArgoArtifactTransport,
     IArgoRevisionPinTransport)
@@ -2923,8 +2967,8 @@ begin
   Result := True;
 end;
 
-function WriteObject(const ARoot: String; const ABytes: TBytes;
-  out AReference: TObjectRef; out AError: String): Boolean;
+function WriteObjectPrepared(const ARoot, AObjectID: String;
+  const ABytes: TBytes; out AError: String): Boolean;
 var
   LExisting: TBytes;
   LFile: TFileStream;
@@ -2934,16 +2978,9 @@ var
 begin
   Result := False;
   AError := '';
-  if Length(ABytes) > CMaximumObjectBytes then
-  begin
-    AError := 'Argo object exceeds its size limit';
-    Exit;
-  end;
-  AReference.ObjectID := ArgoSha256(ABytes);
-  AReference.Size := Length(ABytes);
-  LPath := ObjectFile(ARoot, AReference.ObjectID);
+  LTemporary := '';
+  LPath := ObjectFile(ARoot, AObjectID);
   try
-    ForceDirectories(ExtractFileDir(LPath));
     if FileExists(LPath) then
     begin
       LFile := TFileStream.Create(LPath, fmOpenRead or fmShareDenyWrite);
@@ -2960,7 +2997,7 @@ begin
       finally
         LFile.Free;
       end;
-      if ArgoSha256(LExisting) <> AReference.ObjectID then
+      if ArgoSha256(LExisting) <> AObjectID then
       begin
         raise EWriteError.Create('Existing Argo object is damaged');
       end;
@@ -3000,7 +3037,7 @@ begin
         finally
           LFile.Free;
         end;
-        if ArgoSha256(LExisting) <> AReference.ObjectID then
+        if ArgoSha256(LExisting) <> AObjectID then
         begin
           raise EWriteError.Create('Concurrent Argo object is damaged');
         end;
@@ -3023,6 +3060,187 @@ begin
   end;
 end;
 
+constructor TArgoObjectWriteWorker.Create(const ARoot: String;
+  const AItems: PArgoPendingObjects; const ACount: Integer;
+  const ANextIndex, AAbortFlag: PLongInt);
+begin
+  inherited Create(True);
+  FreeOnTerminate := False;
+  FRoot := ARoot;
+  FItems := AItems;
+  FCount := ACount;
+  FNextIndex := ANextIndex;
+  FAbortFlag := AAbortFlag;
+  FFailed := False;
+  FError := '';
+end;
+
+procedure TArgoObjectWriteWorker.Execute;
+var
+  LIndex: LongInt;
+  LError: String;
+begin
+  try
+    while InterlockedCompareExchange(FAbortFlag^, 0, 0) = 0 do
+    begin
+      LIndex := InterlockedIncrement(FNextIndex^) - 1;
+      if LIndex >= FCount then
+      begin
+        Break;
+      end;
+      if not WriteObjectPrepared(FRoot, FItems^[LIndex].ObjectID,
+          FItems^[LIndex].Data, LError) then
+      begin
+        FFailed := True;
+        FError := LError;
+        InterlockedExchange(FAbortFlag^, 1);
+        Break;
+      end;
+    end;
+  except
+    on LException: Exception do
+    begin
+      FFailed := True;
+      FError := LException.Message;
+      InterlockedExchange(FAbortFlag^, 1);
+    end;
+  end;
+end;
+
+constructor TArgoObjectBatch.Create(const ARoot: String);
+begin
+  inherited Create;
+  FRoot := ARoot;
+  FObjectsDir := Combine(ARoot, 'objects');
+  FDirReady := False;
+  FItems := nil;
+  FCount := 0;
+  FBytes := 0;
+end;
+
+function TArgoObjectBatch.HasPending(const AObjectID: String): Boolean;
+var
+  LIndex: Integer;
+begin
+  for LIndex := 0 to FCount - 1 do
+  begin
+    if FItems[LIndex].ObjectID = AObjectID then
+    begin
+      Exit(True);
+    end;
+  end;
+  Result := False;
+end;
+
+function TArgoObjectBatch.Add(const ABytes: TBytes; out AReference: TObjectRef;
+  out AError: String): Boolean;
+begin
+  AReference := Default(TObjectRef);
+  AError := '';
+  if Length(ABytes) > CMaximumObjectBytes then
+  begin
+    AError := 'Argo object exceeds its size limit';
+    Exit(False);
+  end;
+  AReference.ObjectID := ArgoSha256(ABytes);
+  AReference.Size := Length(ABytes);
+  if HasPending(AReference.ObjectID) then
+  begin
+    Exit(True);
+  end;
+  if FCount = Length(FItems) then
+  begin
+    SetLength(FItems, FCount + 64);
+  end;
+  FItems[FCount].ObjectID := AReference.ObjectID;
+  FItems[FCount].Data := ABytes;
+  Inc(FCount);
+  Inc(FBytes, Length(ABytes));
+  if (FCount >= CWriteBatchMaxObjects) or (FBytes >= CWriteBatchMaxBytes) then
+  begin
+    Exit(Flush(AError));
+  end;
+  Result := True;
+end;
+
+function TArgoObjectBatch.Flush(out AError: String): Boolean;
+var
+  LAbortFlag: LongInt;
+  LIndex: Integer;
+  LNextIndex: LongInt;
+  LStarted: Integer;
+  LWorkerCount: Integer;
+  LWorkers: array of TArgoObjectWriteWorker;
+begin
+  AError := '';
+  if FCount = 0 then
+  begin
+    Exit(True);
+  end;
+  try
+    if not FDirReady then
+    begin
+      ForceDirectories(FObjectsDir);
+      FDirReady := True;
+    end;
+    if FCount = 1 then
+    begin
+      Exit(WriteObjectPrepared(FRoot, FItems[0].ObjectID, FItems[0].Data,
+        AError));
+    end;
+    LWorkerCount := CWriteBatchWorkers;
+    if FCount < LWorkerCount then
+    begin
+      LWorkerCount := FCount;
+    end;
+    LNextIndex := 0;
+    LAbortFlag := 0;
+    LStarted := 0;
+    SetLength(LWorkers, LWorkerCount);
+    for LIndex := 0 to LWorkerCount - 1 do
+    begin
+      LWorkers[LIndex] := nil;
+    end;
+    Result := True;
+    try
+      try
+        for LIndex := 0 to LWorkerCount - 1 do
+        begin
+          LWorkers[LIndex] := TArgoObjectWriteWorker.Create(FRoot, @FItems,
+            FCount, @LNextIndex, @LAbortFlag);
+          LWorkers[LIndex].Start;
+          Inc(LStarted);
+        end;
+      except
+        on LException: Exception do
+        begin
+          InterlockedExchange(LAbortFlag, 1);
+          Result := False;
+          AError := LException.Message;
+        end;
+      end;
+      for LIndex := 0 to LStarted - 1 do
+      begin
+        LWorkers[LIndex].WaitFor;
+        if Result and LWorkers[LIndex].Failed then
+        begin
+          Result := False;
+          AError := LWorkers[LIndex].Error;
+        end;
+      end;
+    finally
+      for LIndex := 0 to LWorkerCount - 1 do
+      begin
+        LWorkers[LIndex].Free;
+      end;
+    end;
+  finally
+    FItems := nil;
+    FCount := 0;
+    FBytes := 0;
+  end;
+end;
+
 class function TArgoWriter.WriteModel(const ARoot, AModelID,
   ARevisionID: String; const AIslands: TMuseIslands;
   out AError: String): Boolean;
@@ -3039,6 +3257,7 @@ class function TArgoWriter.WriteModel(const ARoot, AModelID,
   ARevisionID: String; const AModel: TMuseModel;
   out AError: String): Boolean;
 var
+  LBatch: TArgoObjectBatch;
   LBytes: TBytes;
   LCloud: TMuseCloud;
   LCloudBytes: TByteArrays;
@@ -3088,6 +3307,7 @@ begin
     Exit;
   end;
   LTemporary := '';
+  LBatch := TArgoObjectBatch.Create(ARoot);
   try
   try
     if (not IsArgoIdentifier(AModelID)) or
@@ -3283,7 +3503,7 @@ begin
               CMaximumObjectBytes - LPack.Size) then
           begin
             LBytes := ToBytes(LPack);
-            if not WriteObject(ARoot, LBytes, LPackReference, AError) then
+            if not LBatch.Add(LBytes, LPackReference, AError) then
             begin
               Exit;
             end;
@@ -3303,7 +3523,7 @@ begin
           end;
         end;
         LBytes := ToBytes(LPack);
-        if not WriteObject(ARoot, LBytes, LPackReference, AError) then
+        if not LBatch.Add(LBytes, LPackReference, AError) then
         begin
           Exit;
         end;
@@ -3316,7 +3536,7 @@ begin
         LPack.Free;
       end;
       LBytes := EncodeIdLeaf(LIdEntries, LIndex, LCount);
-      if not WriteObject(ARoot, LBytes, LIdPages[LPage].Reference, AError) then
+      if not LBatch.Add(LBytes, LIdPages[LPage].Reference, AError) then
       begin
         Exit;
       end;
@@ -3324,7 +3544,7 @@ begin
       LIdPages[LPage].LastID := LIdEntries[LIndex + LCount - 1].Id;
     end;
     LBytes := EncodeIdRoot(LIdPages);
-    if not WriteObject(ARoot, LBytes, LRoot, AError) then
+    if not LBatch.Add(LBytes, LRoot, AError) then
     begin
       Exit;
     end;
@@ -3340,7 +3560,7 @@ begin
         LCount := ArgoIndexPageEntries;
       end;
       LBytes := EncodeSpanLeaf(LSpanEntries, LIndex, LCount);
-      if not WriteObject(ARoot, LBytes, LSpanPages[LPage].Reference, AError) then
+      if not LBatch.Add(LBytes, LSpanPages[LPage].Reference, AError) then
       begin
         Exit;
       end;
@@ -3348,7 +3568,7 @@ begin
       LSpanPages[LPage].LastSpan := LSpanEntries[LIndex + LCount - 1].Span;
     end;
     LBytes := EncodeSpanRoot(LSpanPages);
-    if not WriteObject(ARoot, LBytes, LSpanRoot, AError) then
+    if not LBatch.Add(LBytes, LSpanRoot, AError) then
     begin
       Exit;
     end;
@@ -3394,7 +3614,7 @@ begin
                 CMaximumObjectBytes - LPack.Size) then
             begin
               LBytes := ToBytes(LPack);
-              if not WriteObject(ARoot, LBytes, LPackReference, AError) then
+              if not LBatch.Add(LBytes, LPackReference, AError) then
               begin
                 Exit;
               end;
@@ -3415,7 +3635,7 @@ begin
             end;
           end;
           LBytes := ToBytes(LPack);
-          if not WriteObject(ARoot, LBytes, LPackReference, AError) then
+          if not LBatch.Add(LBytes, LPackReference, AError) then
           begin
             Exit;
           end;
@@ -3428,7 +3648,7 @@ begin
           LPack.Free;
         end;
         LBytes := EncodeCloudIdLeaf(LCloudIdEntries, LIndex, LCount);
-        if not WriteObject(ARoot, LBytes, LCloudIdPages[LPage].Reference,
+        if not LBatch.Add(LBytes, LCloudIdPages[LPage].Reference,
             AError) then
         begin
           Exit;
@@ -3437,7 +3657,7 @@ begin
         LCloudIdPages[LPage].LastID := LCloudIdEntries[LIndex + LCount - 1].Id;
       end;
       LBytes := EncodeCloudIdRoot(LCloudIdPages);
-      if not WriteObject(ARoot, LBytes, LCloudRoot, AError) then
+      if not LBatch.Add(LBytes, LCloudRoot, AError) then
       begin
         Exit;
       end;
@@ -3455,7 +3675,7 @@ begin
           LCount := ArgoIndexPageEntries;
         end;
         LBytes := EncodeSpanCloudLeaf(LSpanCloudEntries, LIndex, LCount);
-        if not WriteObject(ARoot, LBytes, LSpanCloudPages[LPage].Reference,
+        if not LBatch.Add(LBytes, LSpanCloudPages[LPage].Reference,
             AError) then
         begin
           Exit;
@@ -3465,7 +3685,7 @@ begin
           LSpanCloudEntries[LIndex + LCount - 1].Span;
       end;
       LBytes := EncodeSpanCloudRoot(LSpanCloudPages);
-      if not WriteObject(ARoot, LBytes, LSpanCloudRoot, AError) then
+      if not LBatch.Add(LBytes, LSpanCloudRoot, AError) then
       begin
         Exit;
       end;
@@ -3474,6 +3694,10 @@ begin
         LLinkCount, LMaxSpan, LRoot, LSpanRoot, Length(LClouds),
         LCloudLinkCount, LMaxCloudBytes, LCloudRoot, LSpanCloudRoot,
         AModel.RevTotalStop, AModel.RevTotalCont);
+    end;
+    if not LBatch.Flush(AError) then
+    begin
+      Exit;
     end;
     ForceDirectories(ExtractFileDir(LTarget));
     CreateGUID(LGuid);
@@ -3507,6 +3731,7 @@ begin
     DeleteFile(LTemporary);
   end;
   finally
+    LBatch.Free;
     LLease.Free;
   end;
 end;

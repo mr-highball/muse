@@ -632,24 +632,50 @@ begin
 end;
 
 procedure TLearner.ReadSource(const ASource: TLearningSource);
+const
+  CReadBufferBytes = 262144;
 var
-  LBuffer: array[0..16383] of Byte;
+  LBuffer: TBytes;
   LHash: TSHA256;
   LDigest: AnsiString;
   LRead: Integer;
   LIndex: Integer;
   LLast: Byte;
+  LSeekable: Boolean;
+  LStartPos: Int64;
+  LStreamSize: Int64;
 begin
   if ASource.Stream = nil then
   begin
     raise EArgumentException.Create('Missing learning stream');
   end;
+  LSeekable := False;
+  LStartPos := 0;
+  if ASource.Selected then
+  begin
+    try
+      LStartPos := ASource.Stream.Position;
+      LStreamSize := ASource.Stream.Size;
+      if (LStartPos >= 0) and (LStreamSize >= LStartPos) and
+        (ASource.Stream.Seek(LStartPos, soBeginning) = LStartPos) then
+      begin
+        LSeekable := True;
+      end;
+    except
+      on EStreamError do
+      begin
+        LSeekable := False;
+      end;
+    end;
+    FCorpus.BeginSource(FSource, LSeekable, LStartPos);
+  end;
+  SetLength(LBuffer, CReadBufferBytes);
   LHash.Init;
   FPosition := 0;
   LLast := 0;
   repeat
-    LRead := ASource.Stream.Read(LBuffer, SizeOf(LBuffer));
-    if (LRead < 0) or (LRead > SizeOf(LBuffer)) then
+    LRead := ASource.Stream.Read(LBuffer[0], Length(LBuffer));
+    if (LRead < 0) or (LRead > Length(LBuffer)) then
     begin
       raise EReadError.Create('Invalid stream read length');
     end;
@@ -660,7 +686,10 @@ begin
     LHash.Update(@LBuffer[0], LRead);
     if ASource.Selected then
     begin
-      FCorpus.Append(LBuffer, LRead);
+      if not LSeekable then
+      begin
+        FCorpus.Append(LBuffer[0], LRead);
+      end;
       for LIndex := 0 to LRead - 1 do
       begin
         if FRecount then

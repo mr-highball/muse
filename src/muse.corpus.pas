@@ -16,14 +16,24 @@ uses
   muse.learning;
 
 type
+  TCorpusSlice = record
+    Registered: Boolean;
+    UseTape: Boolean;
+    StreamStart: Int64;
+    TapeOffset: Int64;
+  end;
+
   { Replay borrowed streams exactly once under adaptive admission. Short
     selections never touch disk. Excluded bytes never enter this tape. }
   TCorpus = class
   private
     FInput: TStream;
+    FSlices: array of TCorpusSlice;
   public
     constructor Create;
     destructor Destroy; override;
+    procedure BeginSource(const ASourceIndex: Integer;
+      const ASeekable: Boolean; const AStreamStart: Int64);
     procedure Append(const ABuffer; const ACount: Integer);
     procedure Recount(var AData: TLearningResult; const ASources: array of TLearningSource);
   end;
@@ -45,6 +55,8 @@ const
   CBlockSize = 1048576;
   CReplayMemory = 131072;
   CRunPage = 64;
+  CMaxRunPage = 2048;
+  CMergeBudgetBytes = Int64(32) * 1024 * 1024;
   CChannels = 65536;
   CSkipBuckets = 8192;
   CSkipMask = CSkipBuckets - 1;
@@ -90,7 +102,7 @@ type
     Left: Integer;
     Cursor: Integer;
     Available: Integer;
-    Cache: array[0..CRunPage - 1] of TWordKey;
+    Cache: TWordList;
   end;
   TRuns = array of TRun;
   TPart = record
@@ -250,6 +262,30 @@ destructor TCorpus.Destroy;
 begin
   FInput.Free;
   inherited Destroy;
+end;
+
+procedure TCorpus.BeginSource(const ASourceIndex: Integer;
+  const ASeekable: Boolean; const AStreamStart: Int64);
+begin
+  if ASourceIndex < 0 then
+  begin
+    Exit;
+  end;
+  if ASourceIndex >= Length(FSlices) then
+  begin
+    SetLength(FSlices, ASourceIndex + 1);
+  end;
+  FSlices[ASourceIndex].Registered := True;
+  FSlices[ASourceIndex].UseTape := not ASeekable;
+  FSlices[ASourceIndex].StreamStart := AStreamStart;
+  if ASeekable then
+  begin
+    FSlices[ASourceIndex].TapeOffset := 0;
+  end
+  else
+  begin
+    FSlices[ASourceIndex].TapeOffset := FInput.Size;
+  end;
 end;
 
 procedure TCorpus.Append(const ABuffer; const ACount: Integer);
@@ -543,11 +579,13 @@ var
   LIndex: Integer;
   LCommon: Integer;
   LNext: Integer;
+  LPageCap: Integer;
+  LBudgetKeys: Int64;
   I: Integer;
 
   procedure ReadPage(var ARun: TRun);
   begin
-    ARun.Available := Min(CRunPage, ARun.Left);
+    ARun.Available := Min(Length(ARun.Cache), ARun.Left);
     AFile.Position := ARun.Position;
     AFile.ReadBuffer(ARun.Cache[0], SizeOf(TWordKey) * ARun.Available);
     ARun.Position := AFile.Position;
@@ -605,10 +643,28 @@ var
 
 begin
   LCount := Length(ARuns);
+  if LCount = 0 then
+  begin
+    Exit;
+  end;
+  LBudgetKeys := CMergeBudgetBytes div (Int64(LCount) * SizeOf(TWordKey));
+  if LBudgetKeys < CRunPage then
+  begin
+    LPageCap := CRunPage;
+  end
+  else if LBudgetKeys > CMaxRunPage then
+  begin
+    LPageCap := CMaxRunPage;
+  end
+  else
+  begin
+    LPageCap := Integer(LBudgetKeys);
+  end;
   SetLength(LIds, LCount);
   for I := 0 to LCount - 1 do
   begin
     LIds[I] := I;
+    SetLength(ARuns[I].Cache, Max(1, Min(LPageCap, ARuns[I].Left)));
     ReadPage(ARuns[I]);
   end;
   for I := LCount div 2 - 1 downto 0 do
@@ -642,6 +698,7 @@ begin
       end
       else
       begin
+        ARuns[LIndex].Cache := nil;
         Dec(LCount);
         LIds[0] := LIds[LCount];
       end;
@@ -2539,8 +2596,27 @@ var
       LPart.Last := LPart.Count = LRemain;
       LRight := Min(LRemain - LPart.Count, Int64(DefaultMaximumSpan + 1));
       LPart.Right := LRight;
-      FInput.Position := LBase + LOffset - LLeft;
-      FInput.ReadBuffer(AWorker.FBytes[LAt], LLeft + LPart.Count + LRight);
+      if (LSource < Length(FSlices)) and FSlices[LSource].Registered then
+      begin
+        if not FSlices[LSource].UseTape then
+        begin
+          ASources[LSource].Stream.Position :=
+            FSlices[LSource].StreamStart + LOffset - LLeft;
+          ASources[LSource].Stream.ReadBuffer(AWorker.FBytes[LAt],
+            LLeft + LPart.Count + LRight);
+        end
+        else
+        begin
+          FInput.Position := FSlices[LSource].TapeOffset + LOffset - LLeft;
+          FInput.ReadBuffer(AWorker.FBytes[LAt],
+            LLeft + LPart.Count + LRight);
+        end;
+      end
+      else
+      begin
+        FInput.Position := LBase + LOffset - LLeft;
+        FInput.ReadBuffer(AWorker.FBytes[LAt], LLeft + LPart.Count + LRight);
+      end;
       if LParts = Length(AWorker.FParts) then
       begin
         SetLength(AWorker.FParts, Max(8, LParts * 2));
@@ -2745,24 +2821,37 @@ begin
   LMultiTrialCount := 0;
   LReserveEnd := 0;
   LReserveMulti := 0;
-  LDisk := ScratchFile;
   try
-    RunPass(wpDiscover);
-    AData.EvidenceBytes := LDisk.Size;
-    BuildDictionary(AData, LDict, LBytesSeen, LPairs, LEndCounts,
-      LEndSpans, LSkips, LStride, LDisk, LRuns, LReserveEnd, LReserveMulti);
+    LDisk := ScratchFile;
+    try
+      RunPass(wpDiscover);
+      AData.EvidenceBytes := LDisk.Size;
+      BuildDictionary(AData, LDict, LBytesSeen, LPairs, LEndCounts,
+        LEndSpans, LSkips, LStride, LDisk, LRuns, LReserveEnd, LReserveMulti);
+    finally
+      LDisk.Free;
+    end;
+    LRuns := nil;
+    if LReserveMulti > 0 then
+    begin
+      RunPass(wpMultiCond);
+      AdmitMultiConds;
+    end;
+    FinishEndLinks(AData, LDict, LEndCounts, LEndSpans);
+    SetLength(LTrials, LDict.Conditions);
+    RunPass(wpCount);
   finally
-    LDisk.Free;
+    for LIndex := 0 to High(ASources) do
+    begin
+      if ASources[LIndex].Selected and (ASources[LIndex].Stream <> nil) and
+        (LIndex < Length(FSlices)) and FSlices[LIndex].Registered and
+        (not FSlices[LIndex].UseTape) then
+      begin
+        ASources[LIndex].Stream.Position :=
+          FSlices[LIndex].StreamStart + AData.SourceLengths[LIndex];
+      end;
+    end;
   end;
-  LRuns := nil;
-  if LReserveMulti > 0 then
-  begin
-    RunPass(wpMultiCond);
-    AdmitMultiConds;
-  end;
-  FinishEndLinks(AData, LDict, LEndCounts, LEndSpans);
-  SetLength(LTrials, LDict.Conditions);
-  RunPass(wpCount);
   AData.PrunedEvidence := AData.SpanObservations;
   for LIndex := 0 to High(AData.Evidence) do
   begin
