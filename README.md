@@ -1,10 +1,13 @@
 # Muse
 
-Muse is a native Free Pascal experiment in learning structure from raw bytes
-and resolving linked graphs with Wave Function Collapse. This is the native
-draft through M13 (core learning, Argo local/remote storage, bounded graph-edit
-evidence and the native account-scoped HTTP service). The Nyx browser UI
-(M14–M19) is future work.
+Muse is a Free Pascal experiment in learning structure from raw bytes and
+resolving linked graphs with Wave Function Collapse. The repository includes
+the native draft through M19 (core learning, Argo local/remote storage,
+bounded graph-edit evidence, the native account-scoped HTTP service and
+workspace/collection/job/release APIs), an isolated `pas2js` + Nyx browser
+harness ([docs/browser.md](docs/browser.md), built via `./build-browser.ps1`
+and hosted same-origin by `muse.serviced --web-root`), and the
+[draft integrated experiment report](docs/experiment-report.md) (M20).
 
 ## Where to start a review
 
@@ -19,19 +22,24 @@ process has no training input.
 | M01–02 | [Path and byte boundary](src/muse.core.pas) | `boundary,smoke` |
 | M03 | [Held-out local WFC comparison](docs/replay.md) | `replay,benchmark` |
 | P01 | [Paired next-byte prediction and loss traces](docs/prediction.md) | `nextbyte` |
-| M04–06 | [Source evidence, discovery, clouds and learned scores](docs/learning.md) | `evidence,adaptive,cloud,ranking` |
-| P02 | [Continuations, stopping and paired prompts](docs/continuation.md) | `stopping` (optional) |
+| M04–06 | [Learning, clouds and scores](docs/learning.md) | `evidence,adaptive,cloud,ranking` |
+| P02 | [Continuations and paired stopping](docs/continuation.md) | `stopping` (opt.) |
+| P02 | [Learned history stopping and run controls](docs/generation.md) | `historystop` (opt.) |
 | M07 | [Versioned Argo v2/v3 manifests and cache](docs/argo.md) | `argo` |
 | M08 | [Adaptive graph retrieval](docs/lookup.md) | `routing` |
 | M09 | [Iterative collapse and partial replies](docs/generation.md) | `collapse` |
 | G01 | [Joint constraints on fixed paths](docs/propagation.md) | `propagation,learnedpaths` |
-| G02 | [Withheld combinations and byte analogies](docs/composition.md) | `composition` (optional) |
-| G02 | [Learned transformations and WFC controls](docs/transformations.md) | `transforms` (optional) |
-| G02 | [Bounded disk-backed graph-edit evidence and 3-decoder comparison](docs/edits.md) | `edit,editcompare` |
+| G02 | [Withheld combinations and analogies](docs/composition.md) | `composition` (opt.) |
+| G02 | [Learned transformations and WFC](docs/transformations.md) | `transforms` (opt.) |
+| G02 | [Bounded graph edits and 3-decoder comparison](docs/edits.md) | `edit,editcompare` |
+| G02 | [Blind graph-edit discovery comparison](docs/edits.md) | `editdiscover` (opt.) |
 | M10 | [Explicit snapshots and sessions](docs/context.md) | `sessions,pipeline` |
-| M11 | [Incremental learning, publication and retention](docs/revisions.md) | `lifecycle` |
+| M11 | [Incremental learning, publication, retention](docs/revisions.md) | `lifecycle` |
 | M12 | [Authenticated peer transport](docs/remote.md) | `remote` |
-| M13 | [Native loopback service, built-in accounts and atomic branch updates](docs/service.md) | `accounts` |
+| M13 | [Native service, accounts and HTTP wire API](docs/service.md) | `accounts` |
+| M14–19 | [Harness API, workspaces, jobs and releases](docs/service.md) | `harness` |
+| M14–19 | [Nyx browser harness (pas2js)](docs/browser.md) | `./build-browser.ps1` |
+| M20 | [Draft integrated experiment report](docs/experiment-report.md) | — |
 
 The learner streams independent byte sources with bounded evidence tables.
 Explicit learning (`muse.learn.v6.1` plus `muse.clouds.v2`) can consolidate or
@@ -57,40 +65,68 @@ git submodule update --init --recursive -- vendor/wfc
 ./build.ps1
 ```
 
-The script resolves `fpc` from PATH. Set `FPC` or supply `-Compiler` to select
+The script stays strictly native-only (no `pas2js` or browser dependencies)
+and resolves `fpc` from PATH. Set `FPC` or supply `-Compiler` to select
 another executable. The explicit parameter takes precedence. In a Git checkout
 the build checks the WFC revision against the repository's gitlink.
 
-The default build runs twenty-one native test programs with assertions, range,
-overflow and I/O checks, and compiles `muse.atlas` and the `muse.serviced`
-loopback daemon. Use `-Rebuild` to recompile every program and its
-units from source. `-Win64` requires an installed Windows x64 FPC target.
-Add `-CompileScaleProbes` to compile the four optional measurement tools.
-Run a subset during iteration from PowerShell.
+The default build runs twenty-two native test programs (including `accounts`
+and `harness`) with assertions, range, overflow and I/O checks, and compiles
+`muse.atlas`, `muse.serviced` (including `--web-root` static hosting), and
+the peer tools (`argo.peer`, `argo.export-peer`). Use `-Rebuild` to recompile
+every program and its units from source. `-Win64` requires an installed
+Windows x64 FPC target. Add `-CompileScaleProbes` to compile the four
+optional measurement tools (`muse.scale`, `muse.stage-scale`, `argo.scale`,
+`muse.predict`) for eight native tools in total. Run a subset or optional
+experiment suite during iteration from PowerShell.
 
 ```powershell
-./build.ps1 -Rebuild -Win64
+./build.ps1 -Rebuild -Win64 -CompileScaleProbes
 ./build.ps1 -Tests boundary,smoke,replay,benchmark
 ./build.ps1 -Tests nextbyte,propagation,learnedpaths -CompileScaleProbes
 ./build.ps1 -Tests edit,editcompare
-./build.ps1 -Tests stopping,composition
-./build.ps1 -Tests transforms
+./build.ps1 -Tests editdiscover,historystop
+./build.ps1 -Tests stopping,composition,transforms
 ./build.ps1 -Tests sessions,pipeline
 ./build.ps1 -Tests remote
-./build.ps1 -Tests accounts
+./build.ps1 -Tests accounts,harness
 ```
 
-The `remote` check starts and stops a loopback Argo peer on this machine, and
-`accounts` compiles and exercises `muse.serviced` over `127.0.0.1`.
+The `remote` check starts and stops a loopback Argo peer on this machine, while
+`accounts` and `harness` compile and exercise `muse.serviced` over `127.0.0.1`
+(`harness` also verifies same-origin `--web-root` static hosting and M15–M19
+workspace, collection, job and release workflows).
 The native build needs the FPC units for hashing, file access and HTTP.
 A failed compile or test stops the command. Generated units, executables
 and replay receipts go under `build/native/<compiler-version>/<cpu>-<os>/`.
 Each run has its own `checks/<id>/` subdirectory. No external corpus is needed.
 
+## Build and serve the browser harness (M14–M19)
+
+The Nyx browser frontend under `browser/` compiles separately through
+`./build-browser.ps1` using `pas2js 3.3.1` and the pinned `vendor/nyx`
+submodule (`7b84cbf6fa1e9299a325fe5aae305ced842a800e`). Outputs stay strictly
+under `build/browser/` (`index.html`, `style.css`, `muse.harness.js`),
+isolated from `build/native/`. The browser talks only to same-origin `/v1/*`
+endpoints and never opens Argo storage directly.
+
+```powershell
+git submodule update --init --recursive -- vendor/nyx
+./build-browser.ps1 -Clean
+./build/native/3.3.1/x86_64-win64/bin/muse.serviced.exe `
+  --root E:\muse-service-data --port 45101 --web-root build/browser
+```
+
+See [docs/browser.md](docs/browser.md) for the Nyx vs harness module layout,
+strict CSP (`script-src 'self'`, zero inline scripts or `innerHTML`), the
+temporary build-time `pas2js 3.3.1` compatibility note for pinned
+`vendor/nyx`, and the live browser verification checklist.
+
 ## Native interface
 
-The native M13 service ([docs/service.md](docs/service.md)) wraps `muse.model`,
-`muse.clouds`, `muse.generation` and `muse.context` over Argo v2/v3 revisions.
+The native service ([docs/service.md](docs/service.md), M13–M19) wraps
+`muse.model`, `muse.clouds`, `muse.generation`, `muse.context` and
+`muse.revisions` over Argo v2/v3 revisions.
 For prediction, pass a revision-pinned [reader](src/muse.model.pas) to
 [Generate](src/muse.generation.pas), [StartContext](src/muse.context.pas) or
 [ContinueContext](src/muse.context.pas). `TMuseModel` carries islands and
@@ -98,13 +134,18 @@ optional clouds (`src/muse.clouds.pas` for sequence/context discovery and
 matching), and Argo v3 indexes clouds independently of island packs while
 keeping v2 revisions readable. [muse.edits](src/muse.edits.pas)
 ([docs/edits.md](docs/edits.md)) adds a public, WFC-independent, bounded
-disk-backed graph-edit evidence index (`edits.index`) per revision without
-retaining raw training records. The service layer exposes `muse.service`,
-`muse.service.crypto` and `muse.service.store` (WFC-free and HTTP-free core
-accounts, Argon2id hashing, owner-before-resolution authorization and ACID
-`MUSESVC1` storage), paired with the loopback HTTP/JSON+Base64 adapter in
+disk-backed graph-edit evidence index (`edits.index`, `muse.edits.v2`,
+manifest-bound with per-4 KiB-page SHA-256 verification and opt-in blind
+`DiscoverCandidates`) per revision without retaining raw training records.
+The service layer exposes `muse.service`, `muse.service.crypto` and
+`muse.service.store` (WFC-free and HTTP-free accounts, Argon2id hashing,
+owner-before-resolution authorization, M15–M19 workspaces/collections/jobs/
+releases and ACID `MUSESVC1` Format 3 storage), paired with the loopback
+HTTP/JSON+Base64 + `--web-root` static adapter in
 [muse.service.http](src/muse.service.http.pas) and the standalone
-[muse.serviced](tools/muse.serviced.lpr) daemon binary. Use
+[muse.serviced](tools/muse.serviced.lpr) daemon binary. See the
+[draft integrated experiment report](docs/experiment-report.md) for current
+positive, negative and inconclusive evidence plus open release gates. Use
 `DefaultGenerationOptions` to set the initial work limits. The byte strings in
 those APIs are length-delimited `RawByteString` values. Check both
 `HasCandidate` and `Reason`. A limited reply can still have useful bytes. Only
@@ -180,11 +221,15 @@ to this path operation only.
 
 ## Dependencies and license
 
-| Submodule | Role | Revision used for the initial scaffold |
+| Submodule | Role | Pinned revision |
 | --- | --- | --- |
-| [WFC](https://github.com/mr-highball/wfc) | Native solver | `f82b07dba385444e3be1ef062323795584bed3fa` |
-| [Athena](https://github.com/mr-highball/athena) | Pascal style and implementation guidance | `b8cdb5b3c36d0b3670a4b722d98d905a2cb78de3` |
-| [Nyx](https://github.com/mr-highball/nyx) | Future browser UI | `7b84cbf6fa1e9299a325fe5aae305ced842a800e` |
+| [WFC][wfc] | Native solver | `f82b07dba385444e3be1ef062323795584bed3fa` |
+| [Athena][athena] | Pascal style and guidance | `b8cdb5b3c36d0b3670a4b722d98d905a2cb78de3` |
+| [Nyx][nyx] | Browser UI harness (`pas2js`) | `7b84cbf6fa1e9299a325fe5aae305ced842a800e` |
+
+[wfc]: https://github.com/mr-highball/wfc
+[athena]: https://github.com/mr-highball/athena
+[nyx]: https://github.com/mr-highball/nyx
 
 Muse by mr-highball — https://github.com/mr-highball/muse
 
