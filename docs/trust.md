@@ -44,16 +44,20 @@ existing defaults.
   splits one unit of Bia weight between the two variants. This keeps the
   family's starting influence comparable to a single Bia. Specify weights
   explicitly for matched runs. The defaults are `1,1,1` for training and
-  `1,1,0` for prompt and evaluation.
+  `1,1,0` for prompt and evaluation. With `--equal-ensemble` the default is
+  `0,1,0` plus all five boundary providers, six providers in total.
 - Each `--bia-variant` supplies initial energy, byte cost, recharge decay
-  and a positive weight. Repeat up to 16 times. `--fixed-power` disables
+  and a positive weight. Two optional trailing fields override island and
+  cloud power together. Repeat up to 16 times. `--fixed-power` disables
   adaptive population scaling for all Bia instances.
 - Match the lookup budget and cloud mode. `--island-budget` defaults to 64
   in all three commands. Changing it can change which evidence is visible
   and which ending wins. The graph checks the model ID and revision. It
   does not enforce experiment settings.
 - `eval ROOT REV PREPARED_5M_SLICE OUTPUT_TSV` runs four policies and five
-  cloud modes. Only `blend` uses the trust graph and extra variants. Compare
+  cloud modes by default. Use `--policy` or `--cloud-mode` for a subset and
+  `--midpoints` for 31 alternate prompts on the same prepared slice.
+  Only `blend` uses the trust graph and extra variants. Compare
   the same rows with and without `--trust`. Read `provider_order` for the
   column order within each selected step of `vote_stop_chance`,
   `vote_confidence`, `applied_trust` and `trust_trials`. The TSV also records
@@ -115,14 +119,16 @@ throughout a batch. Inference can only read the published graph.
 
 ## How a vote earns influence
 
-At each matching span of the selected path (starting at step 0, `LDepth >= 0`,
-including root empty/vacuum replies where `LSpan = ''`), a known following byte
-means continue (0) and a true end (`AIsEnd = True` at
-`LOffset = Length(AExpected)`) means stop (1). Credit ends at the first
-divergence or an unknown boundary.
+At each matching boundary, a known following byte means continue (0) and
+a true end means stop (1). Credit ends at the first divergence or unknown
+boundary. During training, `TStopTrace.Boundaries` captures the root and the
+prefixes reached by the selected path. A terminal branch may use the probe
+of its live twin at the same prefix. A configuration earns at most one
+score per offset. Boundary voters use the prefix evaluation when available.
+A synthetic empty probe cannot supply a label to the transition providers.
 Providers abstain without penalty when `Confidence <= 0` or when emitting an
 epistemic/budget void (`sdVoidNoEvidence`, `sdVoidBudget`). Steps flagged
-`BudgetVoid` (and empty-trace `grBudget`/`gbLookup` replies) increment
+`BudgetVoid` (and empty-trace `grBudget` replies for lookup or extent) increment
 `TTrustLearner.BudgetSkipped` instead of penalizing providers for lookup caps.
 In `smSupported` mode, forced decisions at `Learned in {0, 1}` earn no credit
 *unless* a provider actively overrode the step (`Effective <> Learned` or a
@@ -200,33 +206,17 @@ byte came from the configuration choice. A stronger test needs unseen,
 independently framed replies with both stop and continue decisions, plus
 controls for incidental history matches.
 
-### Equal-weight (`1.0 × 6`) cross-regime specialization
+### Learning from the six-provider ensemble
 
-Starting all five stopping winners and Bia at strictly equal `1.0` initial
-weight (`AddEqualStoppingEnsemble` in `muse.stop.ensemble.pas`) confirms that
-`MTRUST01` specializes organically to the dataset regime without hardcoded
-prior bias:
+See [the current review](stop-review.md) for the full comparisons and
+reproduction commands. On the cloud-enabled paired-history fixture, all
+six configurations now receive feedback. The learned multiplier for
+Vacuum reached 2.1170 on framed data and Kirchhoff reached 2.6234 on
+the continuous-text control. These are weights derived from errors on
+the eligible decisions in each training sample. Their size alone cannot
+establish an improvement.
 
-- **Controlled cross-regime suite (`tests/muse.stopstack.lpr`, budgets 64 &
-  128):** On framed brief/detail records, `MTRUST01` elevated Vacuum
-  (`framed_vac_mult = 1.8221`) while keeping Bia neutral (`framed_bia_mult =
-  1.0000`, `8/8` on both hard and soft trust); on unframed prose records,
-  `MTRUST01` elevated Bia (`prose_bia_mult = 1.1161`) while keeping Kirchhoff
-  neutral (`prose_kir_mult = 1.0000`).
-- **90 MB `enwik8` Argo v4 calibration (`enwik9_100m_plus_1m.bin`, `cloud-wfc`,
-  256 windows):**
-  - `eq6-hard` (`1.0 × 6`): `decisions=40, gaps=0, skipped=216,
-    budget_skipped=62, edges=1,245` (`bia=2.2128` `[2.2335..2.3993]`,
-    `petri=2.3010` `[2.3440..2.5132]`; the other four providers cleanly
-    abstained or quarantined under `CL=1` cloud truncation).
-  - `eq6-soft` (`1.0 × 6 --soft-winners`): `decisions=132, gaps=5, skipped=151,
-    budget_skipped=0, edges=2,189` (`bia=2.1168` `[1.3955..2.3492]`,
-    `petri=1.8572` `[1.9375..2.1865]`).
-  - `bia-tandem` baseline: `decisions=160, gaps=0, skipped=149,
-    budget_skipped=0, edges=4,288` (`learned=2.3270`, `bia_long=2.4994`,
-    `bia_short=1.9114`), matching `49` prefix bytes on `enwik8_val_5m.bin`
-    (`brier_cont 0.028370 -> 0.028218`).
-
-See [stopping.md](stopping.md#five-winner-suite-and-90-mb-argo-v4-receipts) for
-the full `islands-only` (`matched=54, premature=5`) vs `cloud-wfc` (`CL=1`
-`sdVoidBudget` `31/32`) validation breakdown.
+The original Round 010 run credited mainly Bia and Petri. It missed
+pre-emission votes and used an atlas with inflated obligation counts.
+Rebuild that atlas with cloud learner v3.1 and train a fresh trust graph
+before comparing it with the updated results.

@@ -6,6 +6,14 @@ verified objects. `TArgoStore` opens one exact revision and implements
 reads the relevant index root, one bounded leaf page and, for an island, one
 bounded island-pack artifact.
 
+Argo v4 stores stopping evidence inline, including island flow, fragment
+counts, follower masks, cloud acceptance, obligations and conditional
+terminal links. Acceptance cannot exceed the cloud's stop count and
+empty acceptance cannot exceed all acceptance. The writer rejects v4-only
+island evidence on a legacy record that would omit it. Older v2 and v3
+revisions remain readable. A [provider trust graph](trust.md) is a separate
+artifact pinned to the model and revision.
+
 ## Layout and identity
 
 The local layout is private to Argo.

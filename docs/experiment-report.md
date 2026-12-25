@@ -398,10 +398,18 @@ On the prose validation set, two Bia configurations together with learned
 stopping matched 49 prefix bytes with cloud WFC, both before and after
 calibration. There was no measured output gain from trust on that set.
 
+### Round 011 six-provider review
+
+The [matched comparisons and replay instructions](stop-review.md) cover
+both framed records and two sets of prose prompts. Fixing obligation
+counts restored Cloud WFC completions on the 90 MB model. Training improved
+the seven-instance soft blend on structured notes, with more variable
+results on prose. The experimental providers remain opt-in.
+
 ## 5. Reproduction Commands
 
 ```powershell
-# 1. Clean native builds with 31 default tests and nine tools
+# 1. Clean native builds with 35 default tests and nine tools
 ./build.ps1 -Rebuild -Win64 -CompileScaleProbes
 ./build.ps1 -Rebuild -CompileScaleProbes
 

@@ -1,5 +1,8 @@
 # Stop providers and Bia
 
+See [the six-provider review](stop-review.md) for the current calibration
+results, limits and commands to reproduce the note and prose experiments.
+
 Each proposed span has two possible outcomes. The reply can end after that
 span, or the next lookup can use the original prompt plus the growing reply.
 A [stop policy](../src/muse.termination.pas) assigns weight to those outcomes
@@ -49,7 +52,7 @@ $promptHex = '6D6574726963206F75746572206D656173'
 - Five-winner and ensemble flags work across `prompt`, `eval` and `learn`:
   `--vacuum`, `--kirchhoff`, `--pid`, `--negspace`, `--petri`, `--all-winners`,
   `--equal-ensemble` (registers all five winners plus Bia at equal `1.0`
-  starting weight alongside optional learned stopping), `--winner-weights`
+  starting weight, six in total by default), `--winner-weights`
   (comma-separated weights in `vacuum,kirchhoff,pid,negspace,petri` order),
   `--soft-winners` (sets `TStopPolicy.AllowSoftDirectives := True`), and
   `--bia-kirchhoff` (enables `TBiaOptions.UseKirchhoffObservability`).
@@ -90,6 +93,10 @@ An empty policy bypasses provider evaluation and topology collection.
   provider reusable. Put branch-local data in a new immutable `IStopState`.
   The root receives a nil parent. Treat input arrays and model evidence as
   read-only. Use `TStopVote.Details` for immutable provider-specific diagnostics.
+- Implement `IStopBoundaryProvider` to request evaluation at the prefix
+  before emission. Implement `IStopPrefixFluxProvider` to retain prefix
+  flux during transition evaluation. A family name or topology request
+  alone confers neither capability.
 - `TStopStep` exposes the original prompt, generated prefix, frame history,
   zero-based depth, proposal, cloud signal, atlas counts and optional topology.
   No provider needs a model reader. `TStopTrace.Proposals` counts all offers.
@@ -332,8 +339,12 @@ holdout data or new training was used for this comparison.
 
 ### Five-winner suite and 90 MB Argo v4 receipts
 
+These are historical Round 010 results on the original v4 atlas at
+`8992fe0`. The [Round 011 review](stop-review.md) corrects the cause of
+the budget failures and reports a fresh fit.
+
 Clean Win64 (`784.9 s`) and Win32 (`877.7 s`) rebuilds with
-`-CompareStopping -CompileScaleProbes` passed all **36** checks (including
+`-CompareStopping -CompileScaleProbes` passed the native checks (including
 [`tests/muse.stopstack.lpr`](../tests/muse.stopstack.lpr), bit-identical
 `PARITY_HASH=434144487E5F4720`) plus all **5** opt-in suites (preserving
 `muse.transforms` 1,400-row SHA-256
@@ -369,12 +380,7 @@ budget 64, `0` `grContradiction` across every arm, `0/64` Win64/Win32 diffs):
 | `cloud-wfc` `1.0×6` hard (fixed/+trust) | — | 5 | 0 | 1 | `1 / 31` |
 | `cloud-wfc` `1.0×6` soft (fixed/+trust) | `19 / 8` | 44 | 16 | 1 | `32 / 0` |
 
-Two distinct empirical findings stand out: on `islands-only` (free of cloud
-cap truncation), the equal-weight hard ensemble lifts matched prefix bytes
-`45 -> 54` (`+9`) while cutting premature stops `14 -> 5` (`-9`) with zero
-extra overruns; on `cloud-wfc`, `CloudLimited = 1` (`32/32` hubs hitting the
-32-cloud cap) causes Kirchhoff's hard observability gate to fail closed cleanly
-into `sdVoidBudget` (`grBudget`) on `31/32` prompts instead of guessing early
-stops (`premature=0`, matching `budget_skipped=62` during calibration). Scaling
-cloud-scope observability cleanly under `CloudLimited = 1` without reintroducing
-premature stops is the key open follow-up before default activation.
+The islands-only result held up on the refit. The cloud cap was a poor
+diagnostic on its own. The original run included Petri slot exhaustion
+from incorrectly learned obligations. Raising the cap to 128 left the
+old atlas at five matched bytes.

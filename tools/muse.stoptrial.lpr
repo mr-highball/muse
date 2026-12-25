@@ -251,6 +251,7 @@ begin
       end;
       Inc(LIndex);
       if (LArg = '--fixed-power') or (LLearn and (LArg = '--source')) or
+          (LEval and (LArg = '--midpoints')) or
           ((LEval or LPrompt) and (LArg = '--explore')) or
           (LPrompt and (LArg = '--validate')) or
           (LArg = '--vacuum') or (LArg = '--kirchhoff') or
@@ -1272,7 +1273,11 @@ var
   LLastMode: TEvalMode;
   LFirstPolicy: TTrialPolicy;
   LLastPolicy: TTrialPolicy;
+  LMidpoints: Boolean;
+  LSamples: Integer;
 begin
+  LMidpoints := HasArgument('--midpoints');
+  LSamples := SampleCount - Ord(LMidpoints);
   LFirstMode := Low(TEvalMode);
   LLastMode := High(TEvalMode);
   if HasArgument('--cloud-mode') then
@@ -1304,12 +1309,14 @@ begin
         begin
           LOptions := ModeOptions(LMode);
           AReader.ClearCache;
-          for LIndex := 0 to SampleCount + Length(FreePrompts) - 1 do
+          for LIndex := 0 to LSamples + Length(FreePrompts) - 1 do
           begin
-            if LIndex < SampleCount then
+            if LIndex < LSamples then
             begin
-              LOffset := Int64(LIndex) * (SliceSize - PromptBytes - 1) div
-                (SampleCount - 1);
+              { The alternate grid is strictly between the usual prompts.
+                Both grids are confined to the same preverified slice. }
+              LOffset := Int64(2 * LIndex + Ord(LMidpoints)) *
+                (SliceSize - PromptBytes - 1) div (2 * (SampleCount - 1));
               LInput.Position := LOffset;
               LPrompt := ReadBytes(LInput, PromptBytes);
               if SliceSize - LInput.Position < ReferenceBytes then
@@ -1325,7 +1332,7 @@ begin
             else
             begin
               LOffset := -1;
-              LPrompt := FreePrompts[LIndex - SampleCount];
+              LPrompt := FreePrompts[LIndex - LSamples];
               LReference := '';
             end;
             AReader.ResetStats;
@@ -1374,7 +1381,8 @@ begin
       WriteLn('summary policy=', PolicyName(LPolicy),
         ' stop-mode=', StopModeName(AExplore),
         ' cloud-mode=', ModeName(LMode),
-        ' referenced=', SampleCount,
+        ' referenced=', LSamples,
+        ' midpoints=', Ord(LMidpoints),
         ' free-prompts=', Length(FreePrompts),
         ' first=', LFirstHits[LPolicy, LMode],
         ' two=', LTwoHits[LPolicy, LMode],
@@ -1577,6 +1585,13 @@ begin
         LInput.Free;
       end;
     end;
+    if not LSourceMode then
+    begin
+      { A framed TSV supplies a real end for every expected reply, even
+        when no matching candidate ultimately earned credit. }
+      LFeedStats.Examples := LLearner.Frames;
+      LFeedStats.EndLabels := LLearner.Frames;
+    end;
     if LLearner.Frames = 0 then
     begin
       raise EReadError.Create('No trust-learning frames were supplied');
@@ -1646,7 +1661,7 @@ begin
   WriteLn('    [--bia-variant INITIAL_ENERGY,BYTE_COST,DECAY,WEIGHT]...');
   WriteLn('    [--fixed-power] [--trust TRUST_GRAPH]');
   WriteLn('  muse.stoptrial eval ARGO_ROOT REVISION PREPARED_5M_SLICE OUTPUT_TSV');
-  WriteLn('    [--policy POLICY] [--cloud-mode MODE]');
+  WriteLn('    [--policy POLICY] [--cloud-mode MODE] [--midpoints]');
   WriteLn('    [--explore] [--fixed-power] [--weights LEARNED,BIA,CLOUD]');
   WriteLn('    [--initial-energy N] [--byte-cost N] [--decay N]');
   WriteLn('    [--bia-variant INITIAL_ENERGY,BYTE_COST,DECAY,WEIGHT]...');

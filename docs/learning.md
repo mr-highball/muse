@@ -13,7 +13,7 @@ against withheld continuations. Reserve a third split for evaluation.
 Use `DefaultLearningLimits` and set `MaxDistance := 0` for a local-only control.
 A completely zero-initialized limits record keeps the original defaults.
 The learner version is `muse.learn.v6.1`, paired with optional Muse Clouds
-(`muse.clouds.v2` in `src/muse.clouds.pas`). Version 6.1 builds on the bounded
+(`muse.clouds.v3.1` in `src/muse.clouds.pas`). Version 6.1 builds on the bounded
 adaptive recount and deterministic fixed-point integer boundary estimation
 introduced in v5.2/v6.0, adding cohesion-scored unified admission with
 multi-byte EOF and variable-gap conditional retention, cue-conditioned internal
@@ -23,6 +23,14 @@ multi-byte island consolidation, and full-corpus streaming Muse Clouds (`v2`).
 Older immutable `muse.learn.v5.1`, `muse.learn.v5.2` and `muse.learn.v6.0` /
 `muse.clouds.v1` revisions remain readable while stage retries require a
 matching learner and cloud fingerprint.
+
+Cloud learner v3.1 corrects obligation counts. The Space-Saving table
+retains an estimate for admission and a separate count of actual hits
+since the target last entered its slot. Only the latter counts toward
+the obligation's support. An eviction may undercount a real relationship
+but cannot turn the evicted target's hits into evidence for its replacement.
+Atlases fitted with `muse.clouds.v3` need a new fit for this correction. Recalibrating
+trust alone leaves those obligations intact. See the [comparison](stop-review.md).
 
 | Limit | Default | Meaning |
 | --- | ---: | --- |
