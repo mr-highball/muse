@@ -25,6 +25,7 @@ process has no training input.
 | M04–06 | [Learning, clouds and scores](docs/learning.md) | `evidence,adaptive,cloud,ranking` |
 | P02 | [Continuations and paired stopping](docs/continuation.md) | `stopping` (opt.) |
 | P02 | [Learned history stopping and run controls](docs/generation.md) | `historystop` (opt.) |
+| P02 / M09 | [Bia energy and pluggable stop providers](docs/stopping.md) | `grounding,biapower,stopproviders,stopcontext` |
 | M07 | [Versioned Argo v2/v3 manifests and cache](docs/argo.md) | `argo` |
 | M08 | [Adaptive graph retrieval](docs/lookup.md) | `routing` |
 | M09 | [Iterative collapse and partial replies](docs/generation.md) | `collapse` |
@@ -70,14 +71,14 @@ and resolves `fpc` from PATH. Set `FPC` or supply `-Compiler` to select
 another executable. The explicit parameter takes precedence. In a Git checkout
 the build checks the WFC revision against the repository's gitlink.
 
-The default build runs twenty-two native test programs (including `accounts`
+The default build runs twenty-six native test programs (including `accounts`
 and `harness`) with assertions, range, overflow and I/O checks, and compiles
-`muse.atlas`, `muse.serviced` (including `--web-root` static hosting), and
+`muse.atlas`, `muse.stoptrial`, `muse.serviced` (including `--web-root` static hosting), and
 the peer tools (`argo.peer`, `argo.export-peer`). Use `-Rebuild` to recompile
 every program and its units from source. `-Win64` requires an installed
 Windows x64 FPC target. Add `-CompileScaleProbes` to compile the four
 optional measurement tools (`muse.scale`, `muse.stage-scale`, `argo.scale`,
-`muse.predict`) for eight native tools in total. Run a subset or optional
+`muse.predict`) for nine native tools in total. Run a subset or optional
 experiment suite during iteration from PowerShell.
 
 ```powershell
@@ -86,6 +87,7 @@ experiment suite during iteration from PowerShell.
 ./build.ps1 -Tests nextbyte,propagation,learnedpaths -CompileScaleProbes
 ./build.ps1 -Tests edit,editcompare
 ./build.ps1 -Tests editdiscover,historystop
+./build.ps1 -Tests grounding,biapower,stopproviders,stopcontext -CompareStopping
 ./build.ps1 -Tests stopping,composition,transforms
 ./build.ps1 -Tests sessions,pipeline
 ./build.ps1 -Tests remote

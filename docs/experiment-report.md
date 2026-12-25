@@ -379,10 +379,19 @@ on both Win64 and Win32 alongside a clean isolated `pas2js 3.3.1` browser build:
   rev1 and collected unreferenced objects. The driver accepted only the
   expected fixture confirmations. No production model was published.
 
+### Round 008 stop-provider experiment
+
+The [Bia comparison](stopping.md#evidence-and-limits) separates a learned
+terminal probability, adaptive graph energy and unfinished cloud sequences.
+On 32 validation windows, islands-only Bia matched 50 prefix bytes against
+45 for the baseline. Adaptive Bia with cloud WFC matched 43 and its equal
+blend with learned stopping matched 48. The paired histories requiring
+different endings still score 1/2 in supported mode. P02 remains open.
+
 ## 5. Reproduction Commands
 
 ```powershell
-# 1. Clean native builds + all 22 default tests + 8 native tools (Win64 & Win32)
+# 1. Clean native builds with 26 default tests and nine tools
 ./build.ps1 -Rebuild -Win64 -CompileScaleProbes
 ./build.ps1 -Rebuild -CompileScaleProbes
 
@@ -390,6 +399,7 @@ on both Win64 and Win32 alongside a clean isolated `pas2js 3.3.1` browser build:
 #    blind edit discovery, and learned clsHistory stopping)
 ./build.ps1 -Rebuild -Win64 -Tests transforms,composition,stopping,editdiscover,historystop
 ./build.ps1 -Rebuild -Tests transforms,composition,stopping,editdiscover,historystop
+./build.ps1 -Tests grounding,biapower,stopproviders,stopcontext -CompareStopping
 
 # 3. Isolated Nyx browser harness build + same-origin loopback hosting
 ./build-browser.ps1 -Clean -TestState

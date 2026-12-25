@@ -127,6 +127,9 @@ var
   LComponent: array of Integer;
   LHeapCount: Integer;
   LHashBucketCount: Integer;
+  LItemCount: Integer;
+  LEdgeCount: Integer;
+  LNeighborCount: Integer;
   LEdgeAttempts: Integer;
   LStopEdges: Boolean;
   LIndex: Integer;
@@ -217,20 +220,18 @@ var
     begin
       Exit;
     end;
-    if Length(LTopology.Items) >= MaximumTopologyItems then
+    if LItemCount >= Length(LTopology.Items) then
     begin
       LTopology.Limited := True;
       Exit;
     end;
-    K := Length(LTopology.Items);
-    SetLength(LTopology.Items, K + 1);
-    SetLength(LItemNext, K + 1);
+    K := LItemCount;
+    Inc(LItemCount);
     LTopology.Items[K].Kind := AKind;
     LTopology.Items[K].Id := AId;
     LBucket := Integer(MixHash(Ord(AKind) + 1, AId));
     LItemNext[K] := LItemBuckets[LBucket];
     LItemBuckets[LBucket] := K;
-    SetLength(LPositions, K + 1);
     LPositions[K] := APosition;
   end;
 
@@ -276,15 +277,22 @@ var
       end;
       K := LEdges[K].NextHash;
     end;
-    if Length(LEdges) >= MaximumTopologyEdges then
+    if LEdgeCount >= MaximumTopologyEdges then
     begin
       LTopology.Limited := True;
       LStopEdges := True;
       Exit;
     end;
-    LEdge := Length(LEdges);
-    SetLength(LEdges, LEdge + 1);
-    SetLength(LKeys, LEdge + 1);
+    { Grow together. Each new distinct neighbor pair requires a new edge,
+      but several directed links can share a single pair. }
+    LEdge := LEdgeCount;
+    if LEdge = Length(LEdges) then
+    begin
+      SetLength(LEdges, Min(MaximumTopologyEdges, Max(16, 2 * LEdge)));
+      SetLength(LKeys, Length(LEdges));
+      SetLength(LNeighbors, Length(LEdges));
+    end;
+    Inc(LEdgeCount);
     LKeys[LEdge] := AKey;
     LEdges[LEdge].Source := LSource;
     LEdges[LEdge].Target := LTarget;
@@ -310,8 +318,8 @@ var
       end;
       LNeighbor := LNeighbors[LNeighbor].NextHash;
     end;
-    LNeighbor := Length(LNeighbors);
-    SetLength(LNeighbors, LNeighbor + 1);
+    LNeighbor := LNeighborCount;
+    Inc(LNeighborCount);
     LNeighbors[LNeighbor].Left := LLeft;
     LNeighbors[LNeighbor].Right := LRight;
     LNeighbors[LNeighbor].NextHash := LNeighborBuckets[LBucket];
@@ -479,9 +487,15 @@ begin
   LEdges := nil;
   LKeys := nil;
   LNeighbors := nil;
-  LPositions := nil;
+  LItemCount := 0;
+  LEdgeCount := 0;
+  LNeighborCount := 0;
   LEdgeAttempts := 0;
   LStopEdges := False;
+  SetLength(LTopology.Items, Integer(Min(Int64(MaximumTopologyItems),
+    Int64(Length(AActive.Islands)) + Length(AActive.Clouds.Clouds))));
+  SetLength(LPositions, Length(LTopology.Items));
+  SetLength(LItemNext, Length(LTopology.Items));
   LHashBucketCount := Integer(Min(Int64(CMaximumTopologyHashBuckets),
     Max(Int64(17), Int64(Length(AActive.Islands)) * 32 +
     Int64(Length(AActive.Clouds.Clouds)) * 32 + 1)));
@@ -502,6 +516,7 @@ begin
   begin
     AddItem(tkCloud, LCloud.Id, LCloud.Position);
   end;
+  SetLength(LTopology.Items, LItemCount);
   for LIndex := 0 to High(LTopology.Items) do
   begin
     if LTopology.Items[LIndex].Kind = tkIsland then
@@ -610,7 +625,7 @@ begin
     end;
   end;
 
-  for LEdgeIndex := 0 to High(LEdges) do
+  for LEdgeIndex := 0 to LEdgeCount - 1 do
   begin
     LSource := LEdges[LEdgeIndex].Source;
     LTarget := LEdges[LEdgeIndex].Target;
@@ -685,7 +700,7 @@ begin
   { A maximum-product traversal lets newly activated output nodes inherit
     attenuated input grounding without rewarding cycles or repeated edges. }
   SetLength(LHeapItems, Max(1, Min(CMaximumHeapEntries,
-    Length(LEdges) + Length(LTopology.Items))));
+    LEdgeCount + Length(LTopology.Items))));
   SetLength(LHeapValues, Length(LHeapItems));
   LHeapCount := 0;
   for LIndex := 0 to High(LTopology.Items) do

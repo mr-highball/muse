@@ -228,6 +228,31 @@ begin
     'fully masked sequence retained membership grounding');
 end;
 
+procedure TestEdgeCapacity;
+var
+  LActive: TActivation;
+  LIndex: Integer;
+  LTopology: TActiveTopology;
+begin
+  LActive := Default(TActivation);
+  SetLength(LActive.Islands, 3);
+  LActive.Islands[0].Id := 1;
+  LActive.Islands[1].Id := 2;
+  LActive.Islands[2].Id := 2;
+  SetLength(LActive.Islands[0].Links, MaximumTopologyEdges + 1);
+  for LIndex := 0 to MaximumTopologyEdges do
+  begin
+    LActive.Islands[0].Links[LIndex] := Link(2, IntToStr(LIndex), 'x', 4, 0);
+  end;
+  LTopology := ActiveTopology(LActive, 0, Default(TBridgeMask), Default(TCloudMask));
+  Check(LTopology.Limited, 'edge cap must report a partial topology');
+  Check(LTopology.IslandLinks = MaximumTopologyEdges, 'edge cap counted spare storage');
+  Check((Length(LTopology.Items) = 2) and (LTopology.IslandCount = 2),
+    'duplicate island occupied an output slot');
+  Check((LTopology.Items[0].Density = 1) and (LTopology.Items[1].Density = 1),
+    'parallel links changed neighbor density');
+end;
+
 procedure TestDirectCloudAndBounds;
 var
   LActive: TActivation;
@@ -275,5 +300,6 @@ begin
   TestIslandGrounding;
   TestCloudGrounding;
   TestDirectCloudAndBounds;
+  TestEdgeCapacity;
   WriteLn('PASS Muse active topology evidence');
 end.

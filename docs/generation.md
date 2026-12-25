@@ -11,6 +11,11 @@ LOptions.Seed := 42;
 LReply := Generate(LReader, LPrompt, LPriorFrames, LOptions);
 ```
 
+Use [stop providers](stopping.md) to compare local stopping, Bia's adaptive
+energy, unfinished cloud sequences or a weighted blend. `GenerateWithStopping`
+and `ContinueGraphWithStopping` adjust the stop and continuation probabilities
+before path selection. Ordinary calls keep the learned behavior below.
+
 ## Free generation
 
 Each round extends live prefixes by one learned span. The next lookup uses
