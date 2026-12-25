@@ -26,6 +26,7 @@ process has no training input.
 | P02 | [Continuations and paired stopping](docs/continuation.md) | `stopping` (opt.) |
 | P02 | [Learned history stopping and run controls](docs/generation.md) | `historystop` (opt.) |
 | P02 / M09 | [Bia energy and pluggable stop providers](docs/stopping.md) | `grounding,biapower,stopproviders,stopcontext` |
+| P02 / M09 | [Blind training and trust for provider configurations](docs/trust.md) | `feedback,trustfeed,trustcollapse,trusthistory,truststore` |
 | M07 | [Versioned Argo v2/v3 manifests and cache](docs/argo.md) | `argo` |
 | M08 | [Adaptive graph retrieval](docs/lookup.md) | `routing` |
 | M09 | [Iterative collapse and partial replies](docs/generation.md) | `collapse` |
@@ -71,7 +72,7 @@ and resolves `fpc` from PATH. Set `FPC` or supply `-Compiler` to select
 another executable. The explicit parameter takes precedence. In a Git checkout
 the build checks the WFC revision against the repository's gitlink.
 
-The default build runs twenty-six native test programs (including `accounts`
+The default build runs thirty-one native test programs (including `accounts`
 and `harness`) with assertions, range, overflow and I/O checks, and compiles
 `muse.atlas`, `muse.stoptrial`, `muse.serviced` (including `--web-root` static hosting), and
 the peer tools (`argo.peer`, `argo.export-peer`). Use `-Rebuild` to recompile
@@ -88,6 +89,7 @@ experiment suite during iteration from PowerShell.
 ./build.ps1 -Tests edit,editcompare
 ./build.ps1 -Tests editdiscover,historystop
 ./build.ps1 -Tests grounding,biapower,stopproviders,stopcontext -CompareStopping
+./build.ps1 -Tests feedback,trustfeed,trustcollapse,trusthistory,truststore
 ./build.ps1 -Tests stopping,composition,transforms
 ./build.ps1 -Tests sessions,pipeline
 ./build.ps1 -Tests remote

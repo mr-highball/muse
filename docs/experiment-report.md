@@ -388,10 +388,20 @@ On 32 validation windows, islands-only Bia matched 50 prefix bytes against
 blend with learned stopping matched 48. The paired histories requiring
 different endings still score 1/2 in supported mode. P02 remains open.
 
+### Round 009 provider trust
+
+The [feedback experiment](trust.md#results-and-limits) trained independent
+weights for multiple configurations of the same provider. In a controlled
+history test, learned stopping plus Bia improved from 3/8 to 8/8 correct
+endings after calibration. Reversing the labels reversed all eight choices.
+On the prose validation set, two Bia configurations together with learned
+stopping matched 49 prefix bytes with cloud WFC, both before and after
+calibration. There was no measured output gain from trust on that set.
+
 ## 5. Reproduction Commands
 
 ```powershell
-# 1. Clean native builds with 26 default tests and nine tools
+# 1. Clean native builds with 31 default tests and nine tools
 ./build.ps1 -Rebuild -Win64 -CompileScaleProbes
 ./build.ps1 -Rebuild -CompileScaleProbes
 

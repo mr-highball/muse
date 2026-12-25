@@ -12,6 +12,10 @@ It estimates how much support remains for continuing a particular path.
 It is an experimental, configurable heuristic. The learned model still
 supplies the bytes and ordinary `Generate` still uses learned stopping.
 
+[Provider trust](trust.md) adds experimental training from withheld answers.
+Use repeated `--bia-variant` arguments to run differently configured Bia
+providers together. Each has its own energy state and feedback history.
+
 ## Try it on a pinned Argo revision
 
 Build with `./build.ps1 -Win64 -Tests grounding,biapower,stopproviders,stopcontext -CompareStopping`.
@@ -84,7 +88,8 @@ An empty policy bypasses provider evaluation and topology collection.
   `Steps` contains the selected path. Enable `CaptureTopology` only when
   inspecting individual island and cloud IDs because it retains extra data.
 - Positive finite weights combine votes as the mean stop probability weighted
-  by `weight × confidence`. Both vote fields must lie in [0, 1]. Zero confidence
+  by `weight × confidence × trust`. Without a graph or matching evidence,
+  trust is 1. Stop probability and confidence lie in [0, 1]. Zero confidence
   abstains. If every provider abstains, the learned stop chance survives.
   Confidence affects relative weight, so a lone nonzero vote has full influence.
   For a span of probability `p` and effective stop chance `s`, the two

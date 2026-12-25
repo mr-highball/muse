@@ -5,6 +5,11 @@ It borrows them through EOF. Selection, caller labels, offsets, digests and
 authors never enter the byte stream. Unselected sources are hashed and framed
 without producing observations. SHA-256 uses FPC's streaming implementation.
 
+For [provider trust training](trust.md), `LearnModelWithTrust` filters excluded
+sources before fitting and uses a separate calibration split. The resulting
+model predicts from visible bytes before the trainer scores those votes
+against withheld continuations. Reserve a third split for evaluation.
+
 Use `DefaultLearningLimits` and set `MaxDistance := 0` for a local-only control.
 A completely zero-initialized limits record keeps the original defaults.
 The learner version is `muse.learn.v6.1`, paired with optional Muse Clouds

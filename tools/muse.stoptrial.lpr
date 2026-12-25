@@ -36,7 +36,7 @@ const
   GlobalBase = 90000000;
   PromptBytes = 16;
   ReferenceBytes = 24;
-  IslandBudget = 64;
+  DefaultIslandBudget = 64;
   MaximumFrameLineBytes = 1024 * 1024;
   FrameReadBufferBytes = 65536;
   MaximumHistoryFrames = 4096;
@@ -68,6 +68,7 @@ type
   end;
   TBiaVariants = array of TBiaVariant;
   TTrialConfig = record
+    IslandBudget: Integer;
     LearnedWeight: Double;
     BiaWeight: Double;
     CloudWeight: Double;
@@ -253,7 +254,7 @@ begin
       else if (LArg <> '--weights') and (LArg <> '--bia-variant') and
         (LArg <> '--initial-energy') and
         (LArg <> '--byte-cost') and (LArg <> '--decay') and
-        (LArg <> '--trust') and
+        (LArg <> '--trust') and (LArg <> '--island-budget') and
         ((LEval) or (LLearn and (LArg <> '--cloud-mode') and
         (LArg <> '--prompt-bytes') and (LArg <> '--lookahead') and
         (LArg <> '--stride') and (LArg <> '--examples')) or
@@ -341,6 +342,12 @@ var
   LVariant: TBiaVariant;
 begin
   GConfig := Default(TTrialConfig);
+  GConfig.IslandBudget := DefaultIslandBudget;
+  if HasArgument('--island-budget') then
+  begin
+    GConfig.IslandBudget := ParseBoundedInteger(
+      ArgumentValue('--island-budget'), '--island-budget', 1, High(Integer));
+  end;
   GConfig.LearnedWeight := 1;
   GConfig.BiaWeight := 1;
   if (ParamStr(1) = 'learn') and not HasArgument('--weights') then
@@ -617,7 +624,7 @@ end;
 function ModeOptions(const AMode: TEvalMode): TGenerationOptions;
 begin
   Result := DefaultGenerationOptions;
-  Result.Lookup.Islands := IslandBudget;
+  Result.Lookup.Islands := GConfig.IslandBudget;
   case AMode of
     emIslandsOnly:
       Result.CloudLookup := Default(TCloudLookupLimits);
@@ -896,7 +903,8 @@ begin
     'effective_path'#9'terminal_path'#9'exhausted_path'#9'exploratory_path'#9 +
     'energy_before'#9'cost'#9'recharge'#9'energy_after'#9'decay'#9 +
     'new_islands'#9'new_clouds'#9'vote_confidence'#9'vote_stop_chance'#9 +
-    'island_scale'#9'cloud_scale'#9'applied_trust'#9'trust_trials');
+    'island_scale'#9'cloud_scale'#9'applied_trust'#9'trust_trials'#9 +
+    'island_budget');
 end;
 
 function DecisionValues(const ATrace: TStopTrace;
@@ -992,7 +1000,7 @@ begin
     TraceNewCount(ATrace, True), #9, VoteValues(ATrace, 5), #9,
     VoteValues(ATrace, 6), #9, VoteValues(ATrace, 7), #9,
     VoteValues(ATrace, 8), #9, VoteValues(ATrace, 9), #9,
-    VoteTrustTrials(ATrace));
+    VoteTrustTrials(ATrace), #9, GConfig.IslandBudget);
 end;
 
 procedure RunOne(const AReader: TArgoStore; const APrompt: RawByteString;
@@ -1352,6 +1360,7 @@ begin
       ' lookahead=', LFeedOptions.LookaheadBytes,
       ' stride=', LFeedOptions.Stride,
       ' max-examples=', LFeedOptions.MaxExamples,
+      ' island-budget=', GConfig.IslandBudget,
       ' mode=', ModeName(AMode),
       ' learned-weight=', GConfig.LearnedWeight:0:6,
       ' bia-weight=', GConfig.BiaWeight:0:6,
@@ -1397,6 +1406,7 @@ begin
   WriteLn('    [--bia-variant INITIAL_ENERGY,BYTE_COST,DECAY,WEIGHT]...');
   WriteLn('    [--source [--prompt-bytes N] [--lookahead N] [--stride N]');
   WriteLn('      [--examples N]]');
+  WriteLn('  All commands accept [--island-budget N] (default 64).');
 end;
 
 procedure Main;
