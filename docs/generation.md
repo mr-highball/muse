@@ -33,15 +33,20 @@ within 4.0 nats of the current best complete log score so premature 1-byte
 stops do not discard coherent sequence completions before WFC evaluates them).
 Ungrounded multi-step repetition loops (cycles of 1–24 bytes repeating without
 matching cue coverage, conditional support, an active sequence cloud spanning
-the repeat, or active learned run evidence — an observed span, supported
-`Cue + Value` transition, or sequence cloud containing the repeated run, with
-zero hardcoded byte exceptions) are damped and terminated with `grRepeated`
-before emitting duplicate cycle copies, while genuine corpus-grounded
-repetitions (whitespace indentation, non-space rules, binary padding, nested
-markup and repeated motifs) pass the fixture checks. Run evidence can
-come from any active island or sequence. Whether an unrelated active
-example can sustain a loop still needs a controlled test. Search is
-breadth first. `MaxBytes` caps the output, `MaxRounds` caps path depth and
+the repeat, or cursor-anchored active run evidence — an observed span,
+supported `Cue + Value` transition, or active `ckSequence`/`ckHybrid` cloud
+matching the actual tail of the current prompt-plus-output stream covering the
+repeated run, with zero hardcoded byte exceptions) are damped and terminated
+with `grRepeated` before emitting duplicate cycle copies. Anchoring run
+evidence to the current cursor tail prevents unrelated active spans, links or
+sequence clouds in earlier prompt prefixes or prior history frames from
+extending an ungrounded loop (before tightening, unrelated `ref:|loop:===`,
+`[ref:] + loop:===`, `doc:|S` and `[doc:] + S` controls leaked +4 bytes from
+1 to 5 and 3 to 7 bytes; after cursor-anchoring, all five unrelated controls
+damp identically to their 1-byte and 3-byte baselines while genuine
+corpus-grounded repetitions — whitespace indentation, non-space rules, binary
+padding, nested markup, repeated motifs and enwik8 Prompt #3 — complete
+intact). Search is breadth first. `MaxBytes` caps the output, `MaxRounds` caps path depth and
 `MaxBacktracks` limits extra prefix expansions at each depth in aggregate. The
 solver uses the same backtrack bound per solve. One round can complete a
 one-node path. The native draft retains at most 512 proposal states across the
@@ -148,6 +153,36 @@ The 24-source learner check counts 14 `clsHistory` links. The five-mode
 stopping comparison uses a separate hand-built sequence model. It gets
 6/6 complete answers with WFC and 0/6 with scoring alone. This isolates
 the sequence constraint. Learned history still needs an end-to-end test.
+
+The opt-in `historystop` suite (`tests/muse.historystop.lpr`) measures
+end-to-end learned history stopping by training actual framed Argo v3 models
+through `LearnModel` (`muse.learn.v6.1` + `muse.clouds.v2`), reopening them
+cold from disk and evaluating held-out Turn-1 framings across all five modes
+under fixed read limits, proposals and seeds:
+
+- **Balanced regime (5 brief vs 4 detail, 12 held-out turns):** `islands-only`
+  and `cloud-hints` complete 6/12 (6/6 brief, 0/6 detail, 6 early stops),
+  while `cloud-scoring`, `cloud-wfc` and `cloud-wfc-spatial` all reach 12/12
+  (42/42 matched bytes). Masking or disabling only the learned `BR`
+  `clsHistory` links causes brief turns to overrun (6/6 overruns) under the
+  unconditioned `ckSequence` cloud, and restoring recovers 6/6 exact stops.
+- **Skewed regime (9 brief vs 3 detail, 12 held-out turns):** `islands-only`,
+  `cloud-hints` and `cloud-scoring` all stay at 6/12 (6 early stops on detail
+  turns because soft scoring cannot invert the 75/25 local stop prior), while
+  `cloud-wfc` and `cloud-wfc-spatial` reach 11/12 (6/6 brief, 5/6 detail, 1
+  early stop, 0 overruns, 36/42 matched bytes). Both query-local `CloudMask`
+  and structural `DisableCloudLink` on only the learned `DT` `clsHistory`
+  links flip detail turns back to 6/6 early stops (0/6 detail), and restoring
+  recovers 5/6 detail replies. On the single remaining detail miss (`Q5:`),
+  `LearnModel` also learned an unconditioned soft `ckSequence` cloud (`Q5:_`)
+  whose initial state enters `LInitialSet` alongside the hard `clsHistory`
+  constraint, letting the 75% local stop prior win in WFC.
+- **Same-prefix EOF-stop boundary (`S1>ok` vs `S1>ok+more!`):** Because
+  `DiscoverHistoryLinks` currently records only non-EOF next bytes
+  (`LScan + 1 < Len`), `LearnModel` learns zero `clsHistory` links at the `'ok'`
+  EOF boundary and all five modes emit `'ok'` on both brief and detail turns.
+  That identifies history-conditioned EOF/stop outcomes as the next P02
+  learner gap for P03 and G03.
 
 The default `editcompare` suite uses Argo v3 links with fixture-supplied
 edit positions, widths, factor identities, anchors and evidence counts.

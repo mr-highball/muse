@@ -18,8 +18,9 @@ uses
   muse.model;
 
 const
-  GraphEditIndexVersion = 'muse.edits.v1';
-  GraphEditFormatVersion = 1;
+  GraphEditIndexVersion = 'muse.edits.v2';
+  GraphEditFormatVersionV1 = 1;
+  GraphEditFormatVersion = 2;
   DefaultMaxEditAnchors = 64;
   DefaultMaxEditTemplates = 256;
   DefaultMaxEditRules = 16384;
@@ -50,12 +51,15 @@ type
     MaxRecordBytes: Integer;
     MaxScratchBytes: Int64;
     MinSupport: Integer;
+    MinDistinctCollections: Integer;
+    RetainCompetingRules: Boolean;
     CachePages: Integer;
   end;
 
   TGraphEditLearnStats = record
     SourceRecords: Int64;
     DistinctRecords: Int64;
+    DistinctCollections: Int64;
     AnchorCount: Integer;
     TemplateCount: Integer;
     RuleCount: Integer;
@@ -65,6 +69,11 @@ type
     PrunedAnchors: Int64;
     PrunedRules: Int64;
     PrunedPrompts: Int64;
+    AnchorLiteralBytes: Int64;
+    RuleSpanBytes: Int64;
+    UniqueRuleSpanBytes: Int64;
+    PromptHashBytes: Int64;
+    PageHashBytes: Int64;
     IndexBytes: Int64;
   end;
 
@@ -74,7 +83,15 @@ type
     IndexPageReads: Integer;
     RuleReads: Integer;
     CacheHits: Integer;
+    PagesVerified: Integer;
     ActiveIslands: Integer;
+  end;
+
+  TGraphEditValidationStats = record
+    BytesRead: Int64;
+    WallMs: QWord;
+    VerifiedPages: Integer;
+    Passed: Boolean;
   end;
 
   TGraphEditSlotSpec = record
@@ -107,6 +124,7 @@ type
     Trials: Int64;
     Conflict: Int64;
     DistinctSources: Int64;
+    DistinctCollections: Int64;
     SourceMask: QWord;
     CondOwnerIslandId: Cardinal;
     BaseOwnerIslandId: Cardinal;
@@ -143,6 +161,7 @@ type
     Support: Int64;
     Conflict: Int64;
     DistinctSources: Int64;
+    DistinctCollections: Int64;
     CondOwnerIslandId: Cardinal;
     BaseOwnerIslandId: Cardinal;
     TargetOwnerIslandId: Cardinal;
@@ -162,6 +181,48 @@ type
     ReadStats: TGraphEditReadStats;
   end;
 
+  TGraphEditAlternative = record
+    DstSlot: SmallInt;
+    SrcSlot: SmallInt;
+    ConditionSpan: RawByteString;
+    BaseSpan: RawByteString;
+    TargetSpan: RawByteString;
+    LearnedExtent: Word;
+    Support: Int64;
+    Trials: Int64;
+    Conflict: Int64;
+    DistinctSources: Int64;
+    DistinctCollections: Int64;
+    CondOwnerIslandId: Cardinal;
+    BaseOwnerIslandId: Cardinal;
+    TargetOwnerIslandId: Cardinal;
+    UsedSetRule: Boolean;
+  end;
+  TGraphEditAlternatives = array of TGraphEditAlternative;
+
+  TGraphEditSiteDiscovery = record
+    DstSlot: SmallInt;
+    SrcSlot: SmallInt;
+    LeftLiteral: RawByteString;
+    RightLiteral: RawByteString;
+    JoinedNext: Boolean;
+    ConditionSpan: RawByteString;
+    CondOwnerIslandId: Cardinal;
+    Alternatives: TGraphEditAlternatives;
+  end;
+  TGraphEditSiteDiscoveries = array of TGraphEditSiteDiscovery;
+
+  TGraphEditDiscovery = record
+    Status: TGraphEditStatus;
+    ModelId: String;
+    Revision: String;
+    AnchorId: Cardinal;
+    PrefixLiteral: RawByteString;
+    SuffixLiteral: RawByteString;
+    Sites: TGraphEditSiteDiscoveries;
+    ReadStats: TGraphEditReadStats;
+  end;
+
   TGraphEditFieldCandidate = record
     AnchorId: Cardinal;
     SrcSlot: SmallInt;
@@ -174,6 +235,7 @@ type
     Support: Int64;
     Conflict: Int64;
     DistinctSources: Int64;
+    DistinctCollections: Int64;
     CondOwnerIslandId: Cardinal;
     TargetOwnerIslandId: Cardinal;
   end;
@@ -219,15 +281,22 @@ type
         DataOffset: Int64;
         DataBytes: Cardinal;
       end;
+      TPageDigest128 = record
+        Lo: QWord;
+        Hi: QWord;
+      end;
     var
       FPath: String;
       FStream: TFileStream;
       FOpenStatus: TGraphEditStatus;
       FLastError: String;
+      FVersion: Cardinal;
       FModelId: String;
       FRevision: String;
       FManifestDigest: String;
+      FExpectedManifestDigest: String;
       FMinSupport: Integer;
+      FMinDistinctCollections: Integer;
       FStats: TGraphEditLearnStats;
       FAnchors: TGraphEditAnchors;
       FPromptDirOffset: Int64;
@@ -236,6 +305,9 @@ type
       FRuleDirCount: Cardinal;
       FRuleDataOffset: Int64;
       FRuleDataBytes: Int64;
+      FPageHashOffset: Int64;
+      FPageHashCount: Cardinal;
+      FPageHashes: array of TPageDigest128;
       FCacheCapacity: Integer;
       FUseTick: QWord;
       FPageCache: array of TPageCacheEntry;
@@ -243,44 +315,57 @@ type
       FSeenPages: array of Int64;
       FSeenBuckets: array of QWord;
       FCumulative: TGraphEditReadStats;
+      FLastValidationStats: TGraphEditValidationStats;
+    function VerifyPageBytes(const APageOffset: Int64;
+      const AData: TBytes): Boolean;
     function ReadPageCached(const APageOffset: Int64;
-      var AStats: TGraphEditReadStats): TBytes;
+      var AStats: TGraphEditReadStats; out AOk: Boolean): TBytes;
     function ReadRangePaged(const AOffset: Int64; const ACount: Integer;
-      var AStats: TGraphEditReadStats): TBytes;
+      var AStats: TGraphEditReadStats; out AOk: Boolean): TBytes;
     function HasSeenPage(const APageOffset: Int64): Boolean;
     procedure MarkSeenPage(const APageOffset: Int64);
     function HasSeenBucket(const AKeyHash: QWord): Boolean;
     procedure MarkSeenBucket(const AKeyHash: QWord);
     function PromptExistsOnDisk(const AHash: TGraphEditPromptHash;
-      var AStats: TGraphEditReadStats): Boolean;
+      var AStats: TGraphEditReadStats; out AOk: Boolean): Boolean;
     function LoadRuleBucket(const AAnchorId: Cardinal; const ASrcSlot: SmallInt;
-      const ACondition: RawByteString;
-      var AStats: TGraphEditReadStats): TGraphEditRules;
+      const ACondition: RawByteString; var AStats: TGraphEditReadStats;
+      out AOk: Boolean): TGraphEditRules;
     function ReadDirEntryAt(const AIndex: Cardinal;
-      var AStats: TGraphEditReadStats): TRuleDirEntry;
+      var AStats: TGraphEditReadStats; out AOk: Boolean): TRuleDirEntry;
     function ReadPromptEntryAt(const AIndex: Cardinal;
-      var AStats: TGraphEditReadStats): TGraphEditPromptHash;
+      var AStats: TGraphEditReadStats; out AOk: Boolean): TGraphEditPromptHash;
     procedure AccumulateStats(const ADelta: TGraphEditReadStats);
   public
     constructor Create(const AIndexPath: String;
-      const ACachePages: Integer = DefaultEditCachePages);
+      const ACachePages: Integer = DefaultEditCachePages); overload;
+    constructor Create(const AIndexPath, AExpectedManifestDigest: String;
+      const ACachePages: Integer = DefaultEditCachePages); overload;
     destructor Destroy; override;
     function FullValidation(out AError: String): Boolean;
     procedure ClearCache;
     function Propose(const AReader: TMuseReader; const APrompt: RawByteString;
       const AMask: TGraphEditMask;
       out AProposal: TGraphEditProposal): TGraphEditStatus;
+    function DiscoverCandidates(const AReader: TMuseReader;
+      const APrompt: RawByteString; const AMask: TGraphEditMask;
+      out ADiscovery: TGraphEditDiscovery): TGraphEditStatus;
     function RetrieveCandidatesAfterPrefix(const AReader: TMuseReader;
       const APrompt, AForcedPrefix: RawByteString; const AMask: TGraphEditMask;
       out ACandidates: TGraphEditFieldCandidates;
       out AReadStats: TGraphEditReadStats): TGraphEditStatus;
     property OpenStatus: TGraphEditStatus read FOpenStatus;
     property LastError: String read FLastError;
+    property FormatVersion: Cardinal read FVersion;
     property ModelId: String read FModelId;
     property Revision: String read FRevision;
     property ManifestDigest: String read FManifestDigest;
+    property ExpectedManifestDigest: String read FExpectedManifestDigest;
+    property MinDistinctCollections: Integer read FMinDistinctCollections;
     property Stats: TGraphEditLearnStats read FStats;
     property CumulativeReadStats: TGraphEditReadStats read FCumulative;
+    property LastValidationStats: TGraphEditValidationStats
+      read FLastValidationStats;
   end;
 
 function DefaultGraphEditOptions: TGraphEditOptions;
@@ -293,7 +378,16 @@ function LearnGraphEditIndex(const AModelId, ARevision, AManifestDigest: String;
   const AOptions: TGraphEditOptions; out AIndex: TGraphEditIndex): Boolean;
   overload;
 function LearnGraphEditIndex(const AModelId, ARevision, AManifestDigest: String;
+  const ARecords: TMuseSpans; const ACollectionIds: array of String;
+  const AIslands: TMuseIslands; const AOptions: TGraphEditOptions;
+  out AIndex: TGraphEditIndex): Boolean; overload;
+function LearnGraphEditIndex(const AModelId, ARevision, AManifestDigest: String;
   const ASources: array of TLearningSource; const AIslands: TMuseIslands;
+  const AOptions: TGraphEditOptions; out AIndex: TGraphEditIndex): Boolean;
+  overload;
+function LearnGraphEditIndex(const AModelId, ARevision, AManifestDigest: String;
+  const ASources: array of TLearningSource;
+  const ACollectionIds: array of String; const AIslands: TMuseIslands;
   const AOptions: TGraphEditOptions; out AIndex: TGraphEditIndex): Boolean;
   overload;
 
@@ -313,12 +407,27 @@ const
   CPageSize = 4096;
   CDirEntrySize = 28;
   CPromptEntrySize = 22;
+  CPageHashEntrySize = 16;
   CMaxLiteralsPerAnchor = 16;
   CMaxSlotsPerAnchor = 16;
   CMaxSubSplitWidth = 4;
   CMaxLiteralExtractLen = 24;
 
 type
+  TCollectionEntry = record
+    Name: String;
+    Ordinal: Integer;
+    Next: Integer;
+  end;
+
+  TCollectionMap = record
+    Heads: array of Integer;
+    Items: array of TCollectionEntry;
+    Count: Integer;
+    procedure Init(const ABuckets: Integer);
+    function ResolveOrdinal(const AName: String): Integer;
+  end;
+
   TSpanOwnerEntry = record
     Span: RawByteString;
     IslandId: Cardinal;
@@ -396,6 +505,7 @@ type
     TargetSpan: RawByteString;
     Support: Int64;
     SourceMask: QWord;
+    ColIds: array of Integer;
     CondOwner: Cardinal;
     TargetOwner: Cardinal;
     Next: Integer;
@@ -408,11 +518,13 @@ type
     MaxEntries: Integer;
     Pruned: Int64;
     procedure Init(const AMaxEntries: Integer);
-    procedure Compact(const ATrials: TTrialAggMap);
+    procedure Compact(const ATrials: TTrialAggMap;
+      const ARetainCompeting: Boolean; const AMinSupport: Integer);
     procedure AddHit(const AAnchorId: Cardinal;
       const ASrcSlot, ADstSlot: SmallInt;
-      const ACond, ATarget: RawByteString; const ASourceBit: QWord;
-      const ACondOwner, ATargetOwner: Cardinal; const ATrials: TTrialAggMap);
+      const ACond, ATarget: RawByteString; const AColOrdinal: Integer;
+      const ACondOwner, ATargetOwner: Cardinal; const ATrials: TTrialAggMap;
+      const ARetainCompeting: Boolean; const AMinSupport: Integer);
     function FindHit(const AAnchorId: Cardinal;
       const ASrcSlot, ADstSlot: SmallInt;
       const ACond, ATarget: RawByteString): Integer;
@@ -906,6 +1018,84 @@ begin
   Result := HashRaw64(ATarget, LH);
 end;
 
+procedure TCollectionMap.Init(const ABuckets: Integer);
+begin
+  Count := 0;
+  SetLength(Heads, NextPow2(Max(32, ABuckets)));
+  FillChar(Heads[0], Length(Heads) * SizeOf(Integer), 0);
+  Items := nil;
+end;
+
+function TCollectionMap.ResolveOrdinal(const AName: String): Integer;
+var
+  LRaw: RawByteString;
+  LBucket: Integer;
+  LSlot: Integer;
+begin
+  LRaw := RawByteString(AName);
+  LBucket := Integer(HashRaw64(LRaw, QWord($9E3779B97F4A7C15)) and
+    QWord(High(Heads)));
+  LSlot := Heads[LBucket] - 1;
+  while LSlot >= 0 do
+  begin
+    if Items[LSlot].Name = AName then
+    begin
+      Exit(Items[LSlot].Ordinal);
+    end;
+    LSlot := Items[LSlot].Next;
+  end;
+  if Count = Length(Items) then
+  begin
+    SetLength(Items, Max(32, Length(Items) * 2));
+  end;
+  LSlot := Count;
+  Inc(Count);
+  Items[LSlot].Name := AName;
+  Items[LSlot].Ordinal := Count;
+  Items[LSlot].Next := Heads[LBucket] - 1;
+  Heads[LBucket] := LSlot + 1;
+  Result := Items[LSlot].Ordinal;
+end;
+
+procedure AddRuleColId(var AEntry: TRuleAggEntry; const AColOrdinal: Integer);
+var
+  LLo: Integer;
+  LHi: Integer;
+  LMid: Integer;
+  LLen: Integer;
+begin
+  if AColOrdinal <= 0 then
+  begin
+    Exit;
+  end;
+  LLen := Length(AEntry.ColIds);
+  LLo := 0;
+  LHi := LLen;
+  while LLo < LHi do
+  begin
+    LMid := LLo + (LHi - LLo) div 2;
+    if AEntry.ColIds[LMid] < AColOrdinal then
+    begin
+      LLo := LMid + 1;
+    end
+    else
+    begin
+      LHi := LMid;
+    end;
+  end;
+  if (LLo < LLen) and (AEntry.ColIds[LLo] = AColOrdinal) then
+  begin
+    Exit;
+  end;
+  SetLength(AEntry.ColIds, LLen + 1);
+  if LLo < LLen then
+  begin
+    Move(AEntry.ColIds[LLo], AEntry.ColIds[LLo + 1],
+      (LLen - LLo) * SizeOf(Integer));
+  end;
+  AEntry.ColIds[LLo] := AColOrdinal;
+end;
+
 procedure TRuleAggMap.Init(const AMaxEntries: Integer);
 begin
   Count := 0;
@@ -916,7 +1106,8 @@ begin
   Items := nil;
 end;
 
-procedure TRuleAggMap.Compact(const ATrials: TTrialAggMap);
+procedure TRuleAggMap.Compact(const ATrials: TTrialAggMap;
+  const ARetainCompeting: Boolean; const AMinSupport: Integer);
 var
   LMinSup: Int64;
   LTrials: Int64;
@@ -929,15 +1120,15 @@ begin
     Exit;
   end;
   { Pass 1: evict entries already proven conflicting (Trials > Support + 1),
-    which cannot satisfy conflict-free admission and never drops in-flight
-    rules from the current record. }
+    preserving supported competing rules when ARetainCompeting is active. }
   FillChar(Heads[0], Length(Heads) * SizeOf(Integer), 0);
   LKeep := 0;
   for I := 0 to Count - 1 do
   begin
     LTrials := ATrials.GetTrials(Items[I].AnchorId, Items[I].SrcSlot,
       Items[I].DstSlot, Items[I].ConditionSpan);
-    if LTrials > Items[I].Support + 1 then
+    if (LTrials > Items[I].Support + 1) and
+      ((not ARetainCompeting) or (Items[I].Support < AMinSupport)) then
     begin
       Inc(Pruned);
       Continue;
@@ -999,12 +1190,15 @@ end;
 
 procedure TRuleAggMap.AddHit(const AAnchorId: Cardinal;
   const ASrcSlot, ADstSlot: SmallInt; const ACond, ATarget: RawByteString;
-  const ASourceBit: QWord; const ACondOwner, ATargetOwner: Cardinal;
-  const ATrials: TTrialAggMap);
+  const AColOrdinal: Integer; const ACondOwner, ATargetOwner: Cardinal;
+  const ATrials: TTrialAggMap; const ARetainCompeting: Boolean;
+  const AMinSupport: Integer);
 var
   LBucket: Integer;
   LSlot: Integer;
+  LBit: QWord;
 begin
+  LBit := QWord(1) shl ((AColOrdinal - 1) and 63);
   LBucket := Integer(RuleAggKeyHash(AAnchorId, ASrcSlot, ADstSlot, ACond,
     ATarget) and QWord(High(Heads)));
   LSlot := Heads[LBucket] - 1;
@@ -1017,14 +1211,15 @@ begin
       (Items[LSlot].TargetSpan = ATarget) then
     begin
       Inc(Items[LSlot].Support);
-      Items[LSlot].SourceMask := Items[LSlot].SourceMask or ASourceBit;
+      Items[LSlot].SourceMask := Items[LSlot].SourceMask or LBit;
+      AddRuleColId(Items[LSlot], AColOrdinal);
       Exit;
     end;
     LSlot := Items[LSlot].Next;
   end;
   if Count >= MaxEntries then
   begin
-    Compact(ATrials);
+    Compact(ATrials, ARetainCompeting, AMinSupport);
     if Count >= MaxEntries then
     begin
       Inc(Pruned);
@@ -1045,7 +1240,9 @@ begin
   Items[LSlot].ConditionSpan := ACond;
   Items[LSlot].TargetSpan := ATarget;
   Items[LSlot].Support := 1;
-  Items[LSlot].SourceMask := ASourceBit;
+  Items[LSlot].SourceMask := LBit;
+  Items[LSlot].ColIds := nil;
+  AddRuleColId(Items[LSlot], AColOrdinal);
   Items[LSlot].CondOwner := ACondOwner;
   Items[LSlot].TargetOwner := ATargetOwner;
   Items[LSlot].Next := Heads[LBucket] - 1;
@@ -1219,7 +1416,9 @@ begin
     begin
       if (Items[I].Count > LBestCount) or
         ((Items[I].Count = LBestCount) and
-        (Length(Items[I].TargetSpan) < Length(ABaseSpan))) then
+        ((Length(Items[I].TargetSpan) < Length(ABaseSpan)) or
+        ((Length(Items[I].TargetSpan) = Length(ABaseSpan)) and
+        (CompareRaw(Items[I].TargetSpan, ABaseSpan) < 0)))) then
       begin
         LBestCount := Items[I].Count;
         ABaseSpan := Items[I].TargetSpan;
@@ -1238,6 +1437,8 @@ begin
   Result.MaxRecordBytes := DefaultMaxEditRecordBytes;
   Result.MaxScratchBytes := DefaultMaxEditScratchBytes;
   Result.MinSupport := DefaultMinEditSupport;
+  Result.MinDistinctCollections := 0;
+  Result.RetainCompetingRules := False;
   Result.CachePages := DefaultEditCachePages;
 end;
 
@@ -1272,6 +1473,10 @@ begin
   if Result.MinSupport < 2 then
   begin
     Result.MinSupport := DefaultMinEditSupport;
+  end;
+  if Result.MinDistinctCollections < 0 then
+  begin
+    Result.MinDistinctCollections := 0;
   end;
   if Result.CachePages <= 0 then
   begin
@@ -2145,10 +2350,15 @@ end;
 function LearnGraphEditIndexCore(const AModelId, ARevision,
   AManifestDigest: String; const ARecords: TMuseSpans;
   const ASources: array of TLearningSource; const AUseSources: Boolean;
-  const AIslands: TMuseIslands; const AOptions: TGraphEditOptions;
-  out AIndex: TGraphEditIndex): Boolean;
+  const ACollectionIds: array of String; const AIslands: TMuseIslands;
+  const AOptions: TGraphEditOptions; out AIndex: TGraphEditIndex): Boolean;
 const
   CMaxSkeletonSample = 64;
+type
+  TFamRank = record
+    Signature: RawByteString;
+    RecordCount: Integer;
+  end;
 var
   LOpts: TGraphEditOptions;
   LOwners: TSpanOwnerTable;
@@ -2159,6 +2369,9 @@ var
   LPre2: TSubCountMap;
   LPre3: TSubCountMap;
   LPre4: TSubCountMap;
+  LFamRanks: array of TFamRank;
+  LSwapRank: TFamRank;
+  LMaxRankCands: Integer;
   LFamilies: array of TFamilyBuilder;
   LFamSamples: array of TMuseSpans;
   LFamSampleKeys: array of array of QWord;
@@ -2187,10 +2400,12 @@ var
   LRuleAgg: TRuleAggMap;
   LTrialAgg: TTrialAggMap;
   LBaseMap: TDstBaseMap;
+  LColMap: TCollectionMap;
+  LColName: String;
+  LColOrdinal: Integer;
   LSlotVals: TMuseSpans;
   LSrcIdx: Integer;
   LDstIdx: Integer;
-  LSourceBit: QWord;
   LCondOwner: Cardinal;
   LTgtOwner: Cardinal;
   LPromptHashes: TGraphEditPromptHashes;
@@ -2205,6 +2420,8 @@ var
   LRuleCount: Integer;
   LTrials: Int64;
   LConflict: Int64;
+  LRuleCols: Int64;
+  LMinCols: Int64;
   LBaseSpan: RawByteString;
   LBaseOwner: Cardinal;
   LSeenTargets: array of RawByteString;
@@ -2215,14 +2432,45 @@ var
   LSetSlot: Integer;
   LSetTrials: Int64;
   LOldToNewId: array of Cardinal;
-  LBitIdx: Integer;
   LRecOrdinal: Integer;
   LMaxSlots: Integer;
   LPairClean: array of Integer;
+  LPairSupported: array of Integer;
   LPairIdx: Integer;
   LSetCleanIdx: Integer;
   LRecordCount: Integer;
   LSampleBytes: Int64;
+  LAdmitRule: Boolean;
+  LUniqueSpans: TDigestSet;
+  LJM: Int64;
+  LKM: Int64;
+
+  function ResolveCollectionName(const AIdx, AOrdinal: Integer): String;
+  begin
+    if (Length(ACollectionIds) > 0) and (AIdx >= 0) and
+      (AIdx <= High(ACollectionIds)) and (ACollectionIds[AIdx] <> '') then
+    begin
+      Exit(ACollectionIds[AIdx]);
+    end;
+    if AUseSources and (AIdx >= 0) and (AIdx <= High(ASources)) and
+      (ASources[AIdx].ContentId <> '') then
+    begin
+      Exit(ASources[AIdx].ContentId);
+    end;
+    Result := 'rec-' + IntToStr(AOrdinal);
+  end;
+
+  procedure CountUniqueRuleSpan(const ASpan: RawByteString);
+  begin
+    if ASpan = '' then
+    begin
+      Exit;
+    end;
+    if LUniqueSpans.InsertIfNew(RecordDigest128(ASpan)) then
+    begin
+      Inc(AIndex.Stats.UniqueRuleSpanBytes, Length(ASpan));
+    end;
+  end;
 
   function ReadRecord(const AIndex: Integer;
     out ARecord: RawByteString): Boolean;
@@ -2387,15 +2635,12 @@ begin
     Exit;
   end;
 
-  { Pass 1b: group distinct records into bounded structural families and keep
-    only a bounded deterministic bottom-k min-hash sample (<= 64) per family
-    during build so sorted large corpora stay representative and order-invariant;
-    all temporary samples are discarded before LearnGraphEditIndex returns. }
-  LFamilies := nil;
-  LFamSamples := nil;
-  LFamSampleKeys := nil;
-  LFamCount := 0;
-  LSampleBytes := 0;
+  { Pass 1b-rank: rank candidate structural families deterministically by
+    (RecordCount desc, Signature asc) before allocating samples so saturated
+    MaxAnchors eviction is 100% order-invariant and spends zero scratch on
+    pruned families. }
+  LFamRanks := nil;
+  LMaxRankCands := Max(256, LOpts.MaxAnchors * 8);
   LSeenRecs.Init(Max(64, Min(MaximumDistinctEditRecords, LRecordCount)));
   for LRecIdx := 0 to LRecordCount - 1 do
   begin
@@ -2418,30 +2663,102 @@ begin
       Continue;
     end;
     LFound := False;
-    LFamIdx := -1;
-    for I := 0 to LFamCount - 1 do
+    for I := 0 to High(LFamRanks) do
     begin
-      if LFamilies[I].Signature = LSig then
+      if LFamRanks[I].Signature = LSig then
       begin
-        LFamIdx := I;
+        Inc(LFamRanks[I].RecordCount);
         LFound := True;
         Break;
       end;
     end;
     if not LFound then
     begin
-      if LFamCount >= LOpts.MaxAnchors then
+      if Length(LFamRanks) < LMaxRankCands then
+      begin
+        SetLength(LFamRanks, Length(LFamRanks) + 1);
+        LFamRanks[High(LFamRanks)].Signature := LSig;
+        LFamRanks[High(LFamRanks)].RecordCount := 1;
+      end
+      else
       begin
         Inc(AIndex.Stats.PrunedAnchors);
-        Continue;
       end;
-      LFamIdx := LFamCount;
-      Inc(LFamCount);
-      SetLength(LFamilies, LFamCount);
-      SetLength(LFamSamples, LFamCount);
-      SetLength(LFamSampleKeys, LFamCount);
-      LFamilies[LFamIdx] := Default(TFamilyBuilder);
-      LFamilies[LFamIdx].Signature := LSig;
+    end;
+  end;
+  for I := 0 to High(LFamRanks) - 1 do
+  begin
+    K := I;
+    for J := I + 1 to High(LFamRanks) do
+    begin
+      if (LFamRanks[J].RecordCount > LFamRanks[K].RecordCount) or
+        ((LFamRanks[J].RecordCount = LFamRanks[K].RecordCount) and
+        (CompareRaw(LFamRanks[J].Signature, LFamRanks[K].Signature) < 0)) then
+      begin
+        K := J;
+      end;
+    end;
+    if K <> I then
+    begin
+      LSwapRank := LFamRanks[I];
+      LFamRanks[I] := LFamRanks[K];
+      LFamRanks[K] := LSwapRank;
+    end;
+  end;
+  if Length(LFamRanks) > LOpts.MaxAnchors then
+  begin
+    Inc(AIndex.Stats.PrunedAnchors, Length(LFamRanks) - LOpts.MaxAnchors);
+    SetLength(LFamRanks, LOpts.MaxAnchors);
+  end;
+
+  { Pass 1b: collect bounded deterministic bottom-k min-hash samples (<= 64)
+    only for the admitted top-ranked structural families; all temporary
+    samples are discarded before LearnGraphEditIndex returns. }
+  LFamCount := Length(LFamRanks);
+  SetLength(LFamilies, LFamCount);
+  SetLength(LFamSamples, LFamCount);
+  SetLength(LFamSampleKeys, LFamCount);
+  for I := 0 to LFamCount - 1 do
+  begin
+    LFamilies[I] := Default(TFamilyBuilder);
+    LFamilies[I].Signature := LFamRanks[I].Signature;
+    LFamSamples[I] := nil;
+    LFamSampleKeys[I] := nil;
+  end;
+  LSampleBytes := 0;
+  LSeenRecs.Init(Max(64, Min(MaximumDistinctEditRecords, LRecordCount)));
+  for LRecIdx := 0 to LRecordCount - 1 do
+  begin
+    if not ReadRecord(LRecIdx, LRec) then
+    begin
+      Continue;
+    end;
+    if (Length(LRec) < 3) or (Length(LRec) > LOpts.MaxRecordBytes) then
+    begin
+      Continue;
+    end;
+    LDig := RecordDigest128(LRec);
+    if not LSeenRecs.InsertIfNew(LDig) then
+    begin
+      Continue;
+    end;
+    LSig := FamilySignature(LRec, LFirstFreq, LPairFreq, LPre2, LPre3, LPre4);
+    if LSig = '' then
+    begin
+      Continue;
+    end;
+    LFamIdx := -1;
+    for I := 0 to LFamCount - 1 do
+    begin
+      if LFamilies[I].Signature = LSig then
+      begin
+        LFamIdx := I;
+        Break;
+      end;
+    end;
+    if LFamIdx < 0 then
+    begin
+      Continue;
     end;
     Inc(LFamilies[LFamIdx].RecordCount);
     if Length(LFamSamples[LFamIdx]) < CMaxSkeletonSample then
@@ -2689,11 +3006,12 @@ begin
   end;
 
   { Pass 2: stream distinct records once to populate bounded slot-conditioned
-    substitution rules, slot-set rules, base alternates, and irreversible
-    prompt hashes. ZERO raw records are retained. }
-  LRuleAgg.Init(Min(LOpts.MaxRules * 4, 65536));
-  LTrialAgg.Init(Min(LOpts.MaxRules * 2, 32768));
-  LBaseMap.Init(Min(LOpts.MaxRules, 4096));
+    substitution rules, slot-set rules, base alternates, collection provenance,
+    and irreversible prompt hashes. ZERO raw records are retained. }
+  LRuleAgg.Init(Min(Max(4096, LOpts.MaxRules * 4), 65536));
+  LTrialAgg.Init(Min(Max(2048, LOpts.MaxRules * 2), 32768));
+  LBaseMap.Init(Min(Max(1024, LOpts.MaxRules), 4096));
+  LColMap.Init(Max(64, Min(8192, LRecordCount)));
   LPromptHashes := nil;
   LPromptHashCount := 0;
   LSeenRecs.Init(Max(64, Min(MaximumDistinctEditRecords, LRecordCount)));
@@ -2714,6 +3032,8 @@ begin
       Continue;
     end;
     Inc(LRecOrdinal);
+    LColName := ResolveCollectionName(LRecIdx, LRecOrdinal);
+    LColOrdinal := LColMap.ResolveOrdinal(LColName);
     LSig := FamilySignature(LRec, LFirstFreq, LPairFreq, LPre2, LPre3, LPre4);
     LFamIdx := -1;
     for I := 0 to LFamCount - 1 do
@@ -2735,8 +3055,6 @@ begin
       Continue;
     end;
     LAnchorId := AIndex.Anchors[LFamIdx].AnchorId;
-    LBitIdx := (LRecOrdinal - 1) and 63;
-    LSourceBit := QWord(1) shl LBitIdx;
     { Record irreversible prompt hashes for every interior boundary literal. }
     for LBoundaryLit := 1 to High(AIndex.Anchors[LFamIdx].Literals) - 1 do
     begin
@@ -2798,8 +3116,9 @@ begin
           Continue;
         end;
         LRuleAgg.AddHit(LAnchorId, SmallInt(LSrcIdx), SmallInt(LDstIdx),
-          LSlotVals[LSrcIdx], LSlotVals[LDstIdx], LSourceBit,
-          LCondOwner, LTgtOwner, LTrialAgg);
+          LSlotVals[LSrcIdx], LSlotVals[LDstIdx], LColOrdinal,
+          LCondOwner, LTgtOwner, LTrialAgg, LOpts.RetainCompetingRules,
+          LOpts.MinSupport);
         { Deduplicate target value per record for slot-set (DstSlot = -1) rule. }
         LTargetAlreadyCounted := False;
         for K := 0 to High(LSeenTargets) do
@@ -2815,16 +3134,18 @@ begin
           SetLength(LSeenTargets, Length(LSeenTargets) + 1);
           LSeenTargets[High(LSeenTargets)] := LSlotVals[LDstIdx];
           LRuleAgg.AddHit(LAnchorId, SmallInt(LSrcIdx), -1,
-            LSlotVals[LSrcIdx], LSlotVals[LDstIdx], LSourceBit,
-            LCondOwner, LTgtOwner, LTrialAgg);
+            LSlotVals[LSrcIdx], LSlotVals[LDstIdx], LColOrdinal,
+            LCondOwner, LTgtOwner, LTrialAgg, LOpts.RetainCompetingRules,
+            LOpts.MinSupport);
         end;
       end;
     end;
   end;
 
-  { Pre-count how many distinct conflict-free conditions each
-    (Anchor, SrcSlot, DstSlot) pair exhibits so isolated single-token
-    coincidences under shuffled responses cannot smuggle rules or routes. }
+  { Pre-count how many distinct conflict-free (and competing supported) rules
+    each (Anchor, SrcSlot, DstSlot) pair exhibits so isolated coincidences
+    under shuffled responses cannot smuggle rules or routes. }
+  LMinCols := LOpts.MinDistinctCollections;
   LMaxSlots := 1;
   for I := 0 to High(AIndex.Anchors) do
   begin
@@ -2834,16 +3155,21 @@ begin
     end;
   end;
   LPairClean := nil;
+  LPairSupported := nil;
   if Length(AIndex.Anchors) > 0 then
   begin
     SetLength(LPairClean,
       Length(AIndex.Anchors) * LMaxSlots * (LMaxSlots + 1));
+    SetLength(LPairSupported, Length(LPairClean));
     FillChar(LPairClean[0], Length(LPairClean) * SizeOf(Integer), 0);
+    FillChar(LPairSupported[0], Length(LPairSupported) * SizeOf(Integer), 0);
     for I := 0 to LRuleAgg.Count - 1 do
     begin
+      LRuleCols := Length(LRuleAgg.Items[I].ColIds);
       if (LRuleAgg.Items[I].CondOwner = 0) or
         (LRuleAgg.Items[I].TargetOwner = 0) or
-        (LRuleAgg.Items[I].Support < LOpts.MinSupport) then
+        (LRuleAgg.Items[I].Support < LOpts.MinSupport) or
+        ((LMinCols > 0) and (LRuleCols < LMinCols)) then
       begin
         Continue;
       end;
@@ -2854,10 +3180,6 @@ begin
       begin
         LTrials := LRuleAgg.Items[I].Support;
       end;
-      if (LTrials - LRuleAgg.Items[I].Support) <> 0 then
-      begin
-        Continue;
-      end;
       LFamIdx := Integer(LRuleAgg.Items[I].AnchorId) - 1;
       if (LFamIdx >= 0) and (LFamIdx <= High(AIndex.Anchors)) and
         (LRuleAgg.Items[I].SrcSlot >= 0) and
@@ -2867,14 +3189,18 @@ begin
       begin
         LPairIdx := ((LFamIdx * LMaxSlots) + LRuleAgg.Items[I].SrcSlot) *
           (LMaxSlots + 1) + (LRuleAgg.Items[I].DstSlot + 1);
-        Inc(LPairClean[LPairIdx]);
+        Inc(LPairSupported[LPairIdx]);
+        if (LTrials - LRuleAgg.Items[I].Support) = 0 then
+        begin
+          Inc(LPairClean[LPairIdx]);
+        end;
       end;
     end;
   end;
 
-  { Admit verified rules meeting MinSupport, zero conflict, systematic slot
-    support (>= 2 distinct clean conditions), and island ownership; also
-    record observed slot-to-slot routes for each anchor. }
+  { Admit verified rules meeting MinSupport, MinDistinctCollections, island
+    ownership, and zero-conflict systematicity (or competing alternatives when
+    RetainCompetingRules is enabled for downstream joint solvers). }
   LOutRules := nil;
   LRuleCount := 0;
   for I := 0 to LRuleAgg.Count - 1 do
@@ -2887,6 +3213,7 @@ begin
       LTrials := LRuleAgg.Items[I].Support;
     end;
     LConflict := LTrials - LRuleAgg.Items[I].Support;
+    LRuleCols := Length(LRuleAgg.Items[I].ColIds);
     LFamIdx := Integer(LRuleAgg.Items[I].AnchorId) - 1;
     LPairIdx := -1;
     LSetCleanIdx := -1;
@@ -2901,12 +3228,11 @@ begin
       LSetCleanIdx := ((LFamIdx * LMaxSlots) + LRuleAgg.Items[I].SrcSlot) *
         (LMaxSlots + 1);
     end;
-    { Record observed slot route whenever an exact-slot pair correlates with
-      a verified conflict-free rule (exact or slot-set). }
     if (LRuleAgg.Items[I].DstSlot >= 0) and (LRuleAgg.Items[I].Support >= 1) and
       (LFamIdx >= 0) and (LFamIdx <= High(AIndex.Anchors)) then
     begin
       LHasRoute := (LRuleAgg.Items[I].Support >= LOpts.MinSupport) and
+        ((LMinCols = 0) or (LRuleCols >= LMinCols)) and
         (LConflict = 0) and (LPairIdx >= 0) and (LPairClean[LPairIdx] >= 2);
       if (not LHasRoute) and (LSetCleanIdx >= 0) and
         (LPairClean[LSetCleanIdx] >= 2) then
@@ -2920,6 +3246,8 @@ begin
             LRuleAgg.Items[LSetSlot].SrcSlot, -1,
             LRuleAgg.Items[LSetSlot].ConditionSpan);
           if (LRuleAgg.Items[LSetSlot].Support >= LOpts.MinSupport) and
+            ((LMinCols = 0) or
+            (Length(LRuleAgg.Items[LSetSlot].ColIds) >= LMinCols)) and
             ((LSetTrials - LRuleAgg.Items[LSetSlot].Support) = 0) then
           begin
             LHasRoute := True;
@@ -2934,7 +3262,17 @@ begin
       end;
     end;
     if (LRuleAgg.Items[I].Support < LOpts.MinSupport) or
-      (LConflict > 0) or (LPairIdx < 0) or (LPairClean[LPairIdx] < 2) then
+      ((LMinCols > 0) and (LRuleCols < LMinCols)) or (LPairIdx < 0) then
+    begin
+      Continue;
+    end;
+    LAdmitRule := (LConflict = 0) and (LPairClean[LPairIdx] >= 2);
+    if (not LAdmitRule) and LOpts.RetainCompetingRules and
+      (LPairSupported[LPairIdx] >= 2) then
+    begin
+      LAdmitRule := True;
+    end;
+    if not LAdmitRule then
     begin
       Continue;
     end;
@@ -2967,6 +3305,7 @@ begin
     LOutRules[LRuleCount].Trials := LTrials;
     LOutRules[LRuleCount].Conflict := LConflict;
     LOutRules[LRuleCount].DistinctSources := LRuleAgg.Items[I].Support;
+    LOutRules[LRuleCount].DistinctCollections := LRuleCols;
     LOutRules[LRuleCount].SourceMask := LRuleAgg.Items[I].SourceMask;
     LOutRules[LRuleCount].CondOwnerIslandId := LRuleAgg.Items[I].CondOwner;
     LOutRules[LRuleCount].BaseOwnerIslandId := LBaseOwner;
@@ -2974,21 +3313,21 @@ begin
     Inc(LRuleCount);
   end;
   SetLength(LOutRules, LRuleCount);
-  { Cap admitted rules deterministically by highest margin/support if over
-    MaxRules before sorting into binary-search storage order. }
+  { Cap admitted rules canonically by (margin desc, support desc, storage
+    order asc) so saturated MaxRules truncation is 100% order-invariant. }
   if Length(LOutRules) > LOpts.MaxRules then
   begin
-    { Keep top MaxRules by margin then support. }
     for I := 0 to LOpts.MaxRules - 1 do
     begin
       K := I;
       for J := I + 1 to High(LOutRules) do
       begin
-        if ((LOutRules[J].Support - LOutRules[J].Conflict) >
-          (LOutRules[K].Support - LOutRules[K].Conflict)) or
-          (((LOutRules[J].Support - LOutRules[J].Conflict) =
-          (LOutRules[K].Support - LOutRules[K].Conflict)) and
-          (LOutRules[J].Support > LOutRules[K].Support)) then
+        LJM := LOutRules[J].Support - LOutRules[J].Conflict;
+        LKM := LOutRules[K].Support - LOutRules[K].Conflict;
+        if (LJM > LKM) or
+          ((LJM = LKM) and (LOutRules[J].Support > LOutRules[K].Support)) or
+          ((LJM = LKM) and (LOutRules[J].Support = LOutRules[K].Support) and
+          (CompareRulesForStorage(LOutRules[J], LOutRules[K]) < 0)) then
         begin
           K := J;
         end;
@@ -3009,10 +3348,35 @@ begin
 
   AIndex.Rules := LOutRules;
   AIndex.KnownPromptHashes := LPromptHashes;
+  AIndex.Stats.DistinctCollections := LColMap.Count;
   AIndex.Stats.AnchorCount := Length(AIndex.Anchors);
   AIndex.Stats.TemplateCount := Length(AIndex.Anchors);
   AIndex.Stats.RuleCount := Length(AIndex.Rules);
   AIndex.Stats.KnownPromptCount := Length(AIndex.KnownPromptHashes);
+  AIndex.Stats.PromptHashBytes :=
+    Int64(Length(AIndex.KnownPromptHashes)) * CPromptEntrySize;
+  AIndex.Stats.AnchorLiteralBytes := 0;
+  for I := 0 to High(AIndex.Anchors) do
+  begin
+    for J := 0 to High(AIndex.Anchors[I].Literals) do
+    begin
+      Inc(AIndex.Stats.AnchorLiteralBytes,
+        Length(AIndex.Anchors[I].Literals[J]));
+    end;
+  end;
+  AIndex.Stats.RuleSpanBytes := 0;
+  AIndex.Stats.UniqueRuleSpanBytes := 0;
+  LUniqueSpans.Init(Max(64, Min(65536, Length(AIndex.Rules) * 3)));
+  for I := 0 to High(AIndex.Rules) do
+  begin
+    Inc(AIndex.Stats.RuleSpanBytes,
+      Length(AIndex.Rules[I].ConditionSpan) +
+      Length(AIndex.Rules[I].BaseOutputSpan) +
+      Length(AIndex.Rules[I].TargetOutputSpan));
+    CountUniqueRuleSpan(AIndex.Rules[I].ConditionSpan);
+    CountUniqueRuleSpan(AIndex.Rules[I].BaseOutputSpan);
+    CountUniqueRuleSpan(AIndex.Rules[I].TargetOutputSpan);
+  end;
   Inc(AIndex.Stats.PrunedRules, LRuleAgg.Pruned);
   Result := True;
 end;
@@ -3022,10 +3386,24 @@ function LearnGraphEditIndex(const AModelId, ARevision, AManifestDigest: String;
   const AOptions: TGraphEditOptions; out AIndex: TGraphEditIndex): Boolean;
 var
   LSources: array of TLearningSource;
+  LCols: array of String;
+begin
+  LSources := nil;
+  LCols := nil;
+  Result := LearnGraphEditIndexCore(AModelId, ARevision, AManifestDigest,
+    ARecords, LSources, False, LCols, AIslands, AOptions, AIndex);
+end;
+
+function LearnGraphEditIndex(const AModelId, ARevision, AManifestDigest: String;
+  const ARecords: TMuseSpans; const ACollectionIds: array of String;
+  const AIslands: TMuseIslands; const AOptions: TGraphEditOptions;
+  out AIndex: TGraphEditIndex): Boolean;
+var
+  LSources: array of TLearningSource;
 begin
   LSources := nil;
   Result := LearnGraphEditIndexCore(AModelId, ARevision, AManifestDigest,
-    ARecords, LSources, False, AIslands, AOptions, AIndex);
+    ARecords, LSources, False, ACollectionIds, AIslands, AOptions, AIndex);
 end;
 
 function LearnGraphEditIndex(const AModelId, ARevision, AManifestDigest: String;
@@ -3033,10 +3411,24 @@ function LearnGraphEditIndex(const AModelId, ARevision, AManifestDigest: String;
   const AOptions: TGraphEditOptions; out AIndex: TGraphEditIndex): Boolean;
 var
   LRecords: TMuseSpans;
+  LCols: array of String;
+begin
+  LRecords := nil;
+  LCols := nil;
+  Result := LearnGraphEditIndexCore(AModelId, ARevision, AManifestDigest,
+    LRecords, ASources, True, LCols, AIslands, AOptions, AIndex);
+end;
+
+function LearnGraphEditIndex(const AModelId, ARevision, AManifestDigest: String;
+  const ASources: array of TLearningSource;
+  const ACollectionIds: array of String; const AIslands: TMuseIslands;
+  const AOptions: TGraphEditOptions; out AIndex: TGraphEditIndex): Boolean;
+var
+  LRecords: TMuseSpans;
 begin
   LRecords := nil;
   Result := LearnGraphEditIndexCore(AModelId, ARevision, AManifestDigest,
-    LRecords, ASources, True, AIslands, AOptions, AIndex);
+    LRecords, ASources, True, ACollectionIds, AIslands, AOptions, AIndex);
 end;
 
 procedure WriteUInt16(const AStream: TStream; const AValue: Word);
@@ -3227,12 +3619,20 @@ var
   LRuleDirPos: Int64;
   LRuleDataPos: Int64;
   LRuleDataBytes: Int64;
+  LPageHashPos: Int64;
+  LPageHashCount: Cardinal;
+  LPageHashBytes: Int64;
   LHeaderPatchPos: Int64;
   LVersion: Cardinal;
   LMinSup: Cardinal;
+  LMinCols: Cardinal;
   LCount: Cardinal;
   I: Integer;
   J: Integer;
+  LPageIdx: Integer;
+  LPageLen: Integer;
+  LPageBytes: TBytes;
+  LPageDig: TDigest128;
   LPayload: TBytes;
   LShaHex: String;
   LShaRaw: TBytes;
@@ -3293,6 +3693,7 @@ begin
         WriteInt64(LRuleData, AIndex.Rules[LRuleIdx].Trials);
         WriteInt64(LRuleData, AIndex.Rules[LRuleIdx].Conflict);
         WriteInt64(LRuleData, AIndex.Rules[LRuleIdx].DistinctSources);
+        WriteInt64(LRuleData, AIndex.Rules[LRuleIdx].DistinctCollections);
         WriteUInt64(LRuleData, AIndex.Rules[LRuleIdx].SourceMask);
         WriteUInt32(LRuleData, AIndex.Rules[LRuleIdx].CondOwnerIslandId);
         WriteUInt32(LRuleData, AIndex.Rules[LRuleIdx].BaseOwnerIslandId);
@@ -3303,25 +3704,34 @@ begin
       LStartIdx := LEndIdx;
     end;
 
-    { 2. Write header + directory placeholders. }
+    { 2. Write v2 header + directory placeholders. }
     LMem.WriteBuffer(CIndexMagic[0], SizeOf(CIndexMagic));
     LVersion := GraphEditFormatVersion;
     WriteUInt32(LMem, LVersion);
     LMinSup := Cardinal(Max(2, AIndex.Options.MinSupport));
     WriteUInt32(LMem, LMinSup);
+    LMinCols := Cardinal(Max(0, AIndex.Options.MinDistinctCollections));
+    WriteUInt32(LMem, LMinCols);
     WriteUtf8Str(LMem, AIndex.ModelId);
     WriteUtf8Str(LMem, AIndex.Revision);
     WriteUtf8Str(LMem, AIndex.ManifestDigest);
     WriteInt64(LMem, AIndex.Stats.SourceRecords);
     WriteInt64(LMem, AIndex.Stats.DistinctRecords);
+    WriteInt64(LMem, AIndex.Stats.DistinctCollections);
     WriteUInt32(LMem, Cardinal(Length(AIndex.Anchors)));
     WriteUInt32(LMem, Cardinal(Length(AIndex.Rules)));
     WriteUInt32(LMem, Cardinal(Length(AIndex.KnownPromptHashes)));
     WriteInt64(LMem, AIndex.Stats.PrunedAnchors);
     WriteInt64(LMem, AIndex.Stats.PrunedRules);
     WriteInt64(LMem, AIndex.Stats.PrunedPrompts);
+    WriteInt64(LMem, AIndex.Stats.AnchorLiteralBytes);
+    WriteInt64(LMem, AIndex.Stats.RuleSpanBytes);
+    WriteInt64(LMem, AIndex.Stats.UniqueRuleSpanBytes);
+    WriteInt64(LMem, Int64(Length(AIndex.KnownPromptHashes)) *
+      CPromptEntrySize);
 
     LHeaderPatchPos := LMem.Position;
+    WriteInt64(LMem, 0); { PageHashBytes }
     WriteInt64(LMem, 0); { AnchorDirOffset }
     WriteInt64(LMem, 0); { PromptDirOffset }
     WriteUInt32(LMem, Cardinal(Length(AIndex.KnownPromptHashes)));
@@ -3329,6 +3739,8 @@ begin
     WriteUInt32(LMem, Cardinal(Length(LBuckets)));
     WriteInt64(LMem, 0); { RuleDataOffset }
     WriteInt64(LMem, LRuleData.Size);
+    WriteInt64(LMem, 0); { PageHashOffset }
+    WriteUInt32(LMem, 0); { PageHashCount }
 
     { 3. Write compact anchor skeleton table. }
     LAnchorDirPos := LMem.Position;
@@ -3389,8 +3801,13 @@ begin
       LMem.CopyFrom(LRuleData, LRuleData.Size);
     end;
 
-    { 7. Patch directory offsets in header. }
+    { 7. Patch directory offsets in header BEFORE computing page hashes so
+      page 0 digest matches finalized header bytes verbatim. }
+    LPageHashPos := LMem.Position;
+    LPageHashCount := Cardinal((LPageHashPos + CPageSize - 1) div CPageSize);
+    LPageHashBytes := Int64(LPageHashCount) * CPageHashEntrySize;
     LMem.Position := LHeaderPatchPos;
+    WriteInt64(LMem, LPageHashBytes);
     WriteInt64(LMem, LAnchorDirPos);
     WriteInt64(LMem, LPromptDirPos);
     LCount := Cardinal(Length(AIndex.KnownPromptHashes));
@@ -3400,8 +3817,24 @@ begin
     WriteUInt32(LMem, LCount);
     WriteInt64(LMem, LRuleDataPos);
     WriteInt64(LMem, LRuleDataBytes);
+    WriteInt64(LMem, LPageHashPos);
+    WriteUInt32(LMem, LPageHashCount);
 
-    { 8. Compute SHA-256 footer over entire payload. }
+    { 8. Append 128-bit SHA-256 page hashes over [0, LPageHashPos). }
+    LMem.Position := LPageHashPos;
+    for LPageIdx := 0 to Integer(LPageHashCount) - 1 do
+    begin
+      LPageLen := Integer(Min(Int64(CPageSize),
+        LPageHashPos - Int64(LPageIdx) * CPageSize));
+      SetLength(LPageBytes, LPageLen);
+      Move(PByte(LMem.Memory)[Int64(LPageIdx) * CPageSize], LPageBytes[0],
+        LPageLen);
+      LPageDig := DigestFromHex128(ArgoSha256(LPageBytes));
+      WriteUInt64(LMem, LPageDig.Lo);
+      WriteUInt64(LMem, LPageDig.Hi);
+    end;
+
+    { 9. Compute SHA-256 footer over entire payload including page hashes. }
     SetLength(LPayload, LMem.Size);
     LMem.Position := 0;
     LMem.ReadBuffer(LPayload[0], LMem.Size);
@@ -3415,7 +3848,7 @@ begin
     LMem.Position := LMem.Size;
     LMem.WriteBuffer(LShaRaw[0], Length(LShaRaw));
 
-    { 9. Atomically write temp file + flush + replace target. }
+    { 10. Atomically write temp file + flush + replace target. }
     CreateGUID(LGuid);
     LTempPath := AIndexPath + '.tmp-' +
       StringReplace(StringReplace(GUIDToString(LGuid), '{', '', [rfReplaceAll]),
@@ -3453,13 +3886,21 @@ end;
 
 constructor TGraphEditStore.Create(const AIndexPath: String;
   const ACachePages: Integer);
+begin
+  Create(AIndexPath, '', ACachePages);
+end;
+
+constructor TGraphEditStore.Create(const AIndexPath,
+  AExpectedManifestDigest: String; const ACachePages: Integer);
 var
   LHeadBuf: TBytes;
   LAnchorBuf: TBytes;
+  LPageHashBuf: TBytes;
   LOff: Integer;
   LMagic: array[0..7] of AnsiChar;
   LVersion: Cardinal;
   LMinSup: Cardinal;
+  LMinCols: Cardinal;
   LAnchorCount: Cardinal;
   LRuleCount: Cardinal;
   LPromptCount: Cardinal;
@@ -3471,16 +3912,27 @@ var
   LLitCount: Cardinal;
   LSlotCount: Cardinal;
   LRouteCount: Cardinal;
+  LExpectedPages: Int64;
+  LCheckPageOff: Int64;
+  LCheckPageLen: Integer;
+  LCheckBuf: TBytes;
 begin
   inherited Create;
   FPath := AIndexPath;
+  FExpectedManifestDigest := LowerCase(Trim(AExpectedManifestDigest));
   FCacheCapacity := Max(8, ACachePages);
   FOpenStatus := gesDamaged;
   FLastError := '';
+  FVersion := 0;
+  FMinDistinctCollections := 0;
+  FPageHashOffset := 0;
+  FPageHashCount := 0;
+  FPageHashes := nil;
   FStream := nil;
   FUseTick := 0;
   FStats := Default(TGraphEditLearnStats);
   FCumulative := Default(TGraphEditReadStats);
+  FLastValidationStats := Default(TGraphEditValidationStats);
   try
     if not FileExists(AIndexPath) then
     begin
@@ -3496,7 +3948,11 @@ begin
     FStats.IndexBytes := FStream.Size;
     SetLength(LHeadBuf, Min(4096, Integer(FStream.Size)));
     FStream.Position := 0;
-    FStream.ReadBuffer(LHeadBuf[0], Length(LHeadBuf));
+    if FStream.Read(LHeadBuf[0], Length(LHeadBuf)) <> Length(LHeadBuf) then
+    begin
+      FLastError := 'Unreadable graph edit index header';
+      Exit;
+    end;
     LOff := 0;
     Move(LHeadBuf[0], LMagic[0], SizeOf(LMagic));
     Inc(LOff, SizeOf(LMagic));
@@ -3506,18 +3962,29 @@ begin
       Exit;
     end;
     if (not ReadUInt32Buf(LHeadBuf, LOff, LVersion)) or
-      (LVersion <> GraphEditFormatVersion) then
+      ((LVersion <> GraphEditFormatVersion) and
+      (LVersion <> GraphEditFormatVersionV1)) then
     begin
       FOpenStatus := gesIncompatible;
       FLastError := 'Unsupported graph edit index format version';
       Exit;
     end;
+    FVersion := LVersion;
     if not ReadUInt32Buf(LHeadBuf, LOff, LMinSup) then
     begin
       FLastError := 'Truncated graph edit header';
       Exit;
     end;
     FMinSupport := Max(2, Integer(LMinSup));
+    if FVersion >= GraphEditFormatVersion then
+    begin
+      if not ReadUInt32Buf(LHeadBuf, LOff, LMinCols) then
+      begin
+        FLastError := 'Truncated collection provenance threshold';
+        Exit;
+      end;
+      FMinDistinctCollections := Integer(LMinCols);
+    end;
     if not ReadRawSpanBuf(LHeadBuf, LOff, LRaw) then
     begin
       FLastError := 'Truncated model id';
@@ -3536,15 +4003,58 @@ begin
       Exit;
     end;
     FManifestDigest := String(LRaw);
+    if (FExpectedManifestDigest <> '') and
+      (LowerCase(Trim(FManifestDigest)) <> FExpectedManifestDigest) then
+    begin
+      FOpenStatus := gesIncompatible;
+      FLastError := 'Graph edit index manifest digest mismatch';
+      Exit;
+    end;
     if (not ReadInt64Buf(LHeadBuf, LOff, FStats.SourceRecords)) or
-      (not ReadInt64Buf(LHeadBuf, LOff, FStats.DistinctRecords)) or
-      (not ReadUInt32Buf(LHeadBuf, LOff, LAnchorCount)) or
+      (not ReadInt64Buf(LHeadBuf, LOff, FStats.DistinctRecords)) then
+    begin
+      FLastError := 'Truncated graph edit record stats';
+      Exit;
+    end;
+    if FVersion >= GraphEditFormatVersion then
+    begin
+      if not ReadInt64Buf(LHeadBuf, LOff, FStats.DistinctCollections) then
+      begin
+        FLastError := 'Truncated collection stats';
+        Exit;
+      end;
+    end
+    else
+    begin
+      FStats.DistinctCollections := FStats.DistinctRecords;
+    end;
+    if (not ReadUInt32Buf(LHeadBuf, LOff, LAnchorCount)) or
       (not ReadUInt32Buf(LHeadBuf, LOff, LRuleCount)) or
       (not ReadUInt32Buf(LHeadBuf, LOff, LPromptCount)) or
       (not ReadInt64Buf(LHeadBuf, LOff, FStats.PrunedAnchors)) or
       (not ReadInt64Buf(LHeadBuf, LOff, FStats.PrunedRules)) or
-      (not ReadInt64Buf(LHeadBuf, LOff, FStats.PrunedPrompts)) or
-      (not ReadInt64Buf(LHeadBuf, LOff, LAnchorDirPos)) or
+      (not ReadInt64Buf(LHeadBuf, LOff, FStats.PrunedPrompts)) then
+    begin
+      FLastError := 'Truncated graph edit counts';
+      Exit;
+    end;
+    if FVersion >= GraphEditFormatVersion then
+    begin
+      if (not ReadInt64Buf(LHeadBuf, LOff, FStats.AnchorLiteralBytes)) or
+        (not ReadInt64Buf(LHeadBuf, LOff, FStats.RuleSpanBytes)) or
+        (not ReadInt64Buf(LHeadBuf, LOff, FStats.UniqueRuleSpanBytes)) or
+        (not ReadInt64Buf(LHeadBuf, LOff, FStats.PromptHashBytes)) or
+        (not ReadInt64Buf(LHeadBuf, LOff, FStats.PageHashBytes)) then
+      begin
+        FLastError := 'Truncated graph edit storage accounting';
+        Exit;
+      end;
+    end
+    else
+    begin
+      FStats.PromptHashBytes := Int64(LPromptCount) * CPromptEntrySize;
+    end;
+    if (not ReadInt64Buf(LHeadBuf, LOff, LAnchorDirPos)) or
       (not ReadInt64Buf(LHeadBuf, LOff, FPromptDirOffset)) or
       (not ReadUInt32Buf(LHeadBuf, LOff, FPromptDirCount)) or
       (not ReadInt64Buf(LHeadBuf, LOff, FRuleDirOffset)) or
@@ -3555,13 +4065,79 @@ begin
       FLastError := 'Truncated graph edit directory header';
       Exit;
     end;
-    if (LAnchorDirPos < LOff) or (FPromptDirOffset < LAnchorDirPos) or
-      (FRuleDirOffset < FPromptDirOffset) or
-      (FRuleDataOffset < FRuleDirOffset) or
-      (FRuleDataOffset + FRuleDataBytes + 32 > FStream.Size) then
+    if FVersion >= GraphEditFormatVersion then
     begin
-      FLastError := 'Invalid graph edit directory bounds';
-      Exit;
+      if (not ReadInt64Buf(LHeadBuf, LOff, FPageHashOffset)) or
+        (not ReadUInt32Buf(LHeadBuf, LOff, FPageHashCount)) then
+      begin
+        FLastError := 'Truncated graph edit page hash directory';
+        Exit;
+      end;
+      LExpectedPages := (FPageHashOffset + CPageSize - 1) div CPageSize;
+      if (LAnchorDirPos < LOff) or (FPromptDirOffset < LAnchorDirPos) or
+        (FRuleDirOffset < FPromptDirOffset) or
+        (FRuleDataOffset < FRuleDirOffset) or
+        (FPageHashOffset <> FRuleDataOffset + FRuleDataBytes) or
+        (Int64(FPageHashCount) <> LExpectedPages) or
+        (FPageHashOffset + Int64(FPageHashCount) * CPageHashEntrySize + 32 <>
+        FStream.Size) then
+      begin
+        FLastError := 'Invalid graph edit v2 directory bounds';
+        Exit;
+      end;
+      SetLength(LPageHashBuf, Integer(FPageHashCount) * CPageHashEntrySize);
+      FStream.Position := FPageHashOffset;
+      if (Length(LPageHashBuf) > 0) and
+        (FStream.Read(LPageHashBuf[0], Length(LPageHashBuf)) <>
+        Length(LPageHashBuf)) then
+      begin
+        FLastError := 'Unreadable graph edit page hash table';
+        Exit;
+      end;
+      SetLength(FPageHashes, FPageHashCount);
+      LOff := 0;
+      for I := 0 to Integer(FPageHashCount) - 1 do
+      begin
+        if (not ReadUInt64Buf(LPageHashBuf, LOff, FPageHashes[I].Lo)) or
+          (not ReadUInt64Buf(LPageHashBuf, LOff, FPageHashes[I].Hi)) then
+        begin
+          FLastError := 'Corrupt graph edit page hash table';
+          Exit;
+        end;
+      end;
+      { Verify all header + anchor pages immediately so header tampering fails
+        closed at open before trusting metadata or skeletons. }
+      LCheckPageOff := 0;
+      while LCheckPageOff < FPromptDirOffset do
+      begin
+        LCheckPageLen := Integer(Min(Int64(CPageSize),
+          FPageHashOffset - LCheckPageOff));
+        SetLength(LCheckBuf, LCheckPageLen);
+        FStream.Position := LCheckPageOff;
+        if FStream.Read(LCheckBuf[0], LCheckPageLen) <> LCheckPageLen then
+        begin
+          FLastError := 'Unreadable graph edit header/anchor page';
+          Exit;
+        end;
+        if not VerifyPageBytes(LCheckPageOff, LCheckBuf) then
+        begin
+          FLastError := 'Graph edit header/anchor page digest mismatch';
+          Exit;
+        end;
+        Inc(LCheckPageOff, CPageSize);
+      end;
+    end
+    else
+    begin
+      FPageHashOffset := FStream.Size - 32;
+      if (LAnchorDirPos < LOff) or (FPromptDirOffset < LAnchorDirPos) or
+        (FRuleDirOffset < FPromptDirOffset) or
+        (FRuleDataOffset < FRuleDirOffset) or
+        (FRuleDataOffset + FRuleDataBytes + 32 > FStream.Size) then
+      begin
+        FLastError := 'Invalid graph edit directory bounds';
+        Exit;
+      end;
     end;
     FStats.AnchorCount := Integer(LAnchorCount);
     FStats.TemplateCount := Integer(LAnchorCount);
@@ -3569,7 +4145,7 @@ begin
     FStats.KnownPromptCount := Integer(LPromptCount);
 
     { Read ONLY the compact anchor skeletons at open; prompt hashes and rule
-      buckets stay on disk and load on demand via paged binary search. }
+      buckets stay on disk and load on demand via verified paged binary search. }
     LAnchorBytes := FPromptDirOffset - LAnchorDirPos;
     if (LAnchorBytes < 4) or (LAnchorBytes > 4 * 1024 * 1024) then
     begin
@@ -3578,7 +4154,11 @@ begin
     end;
     SetLength(LAnchorBuf, Integer(LAnchorBytes));
     FStream.Position := LAnchorDirPos;
-    FStream.ReadBuffer(LAnchorBuf[0], Length(LAnchorBuf));
+    if FStream.Read(LAnchorBuf[0], Length(LAnchorBuf)) <> Length(LAnchorBuf) then
+    begin
+      FLastError := 'Unreadable anchor table';
+      Exit;
+    end;
     LOff := 0;
     if (not ReadUInt32Buf(LAnchorBuf, LOff, LAnchorCount)) or
       (LAnchorCount > 4096) then
@@ -3660,14 +4240,20 @@ end;
 
 function TGraphEditStore.FullValidation(out AError: String): Boolean;
 var
+  LStartMs: QWord;
   LPayload: TBytes;
   LStored: array[0..31] of Byte;
   LComputedHex: String;
   LComputed: array[0..31] of Byte;
+  LPageIdx: Integer;
+  LPageLen: Integer;
+  LPageBuf: TBytes;
   I: Integer;
 begin
   Result := False;
   AError := '';
+  FLastValidationStats := Default(TGraphEditValidationStats);
+  LStartMs := GetTickCount64;
   if (FOpenStatus <> gesReady) or (FStream = nil) then
   begin
     AError := FLastError;
@@ -3675,18 +4261,28 @@ begin
     begin
       AError := 'Graph edit store is not open';
     end;
+    FLastValidationStats.WallMs := GetTickCount64 - LStartMs;
     Exit;
   end;
   if FStream.Size < 64 then
   begin
     AError := 'Graph edit index too small for checksum';
+    FLastValidationStats.WallMs := GetTickCount64 - LStartMs;
     Exit;
   end;
   try
     SetLength(LPayload, Integer(FStream.Size - 32));
     FStream.Position := 0;
-    FStream.ReadBuffer(LPayload[0], Length(LPayload));
-    FStream.ReadBuffer(LStored[0], SizeOf(LStored));
+    if (FStream.Read(LPayload[0], Length(LPayload)) <> Length(LPayload)) or
+      (FStream.Read(LStored[0], SizeOf(LStored)) <> SizeOf(LStored)) then
+    begin
+      AError := 'Unreadable graph edit index during full validation';
+      FOpenStatus := gesDamaged;
+      FLastError := AError;
+      FLastValidationStats.WallMs := GetTickCount64 - LStartMs;
+      Exit;
+    end;
+    FLastValidationStats.BytesRead := FStream.Size;
     LComputedHex := ArgoSha256(LPayload);
     for I := 0 to 31 do
     begin
@@ -3696,13 +4292,41 @@ begin
     if not CompareMem(@LStored[0], @LComputed[0], SizeOf(LStored)) then
     begin
       AError := 'Graph edit index SHA-256 integrity mismatch';
+      FOpenStatus := gesDamaged;
+      FLastError := AError;
+      FLastValidationStats.WallMs := GetTickCount64 - LStartMs;
       Exit;
     end;
+    if (FVersion >= GraphEditFormatVersion) and (Length(FPageHashes) > 0) then
+    begin
+      for LPageIdx := 0 to High(FPageHashes) do
+      begin
+        LPageLen := Integer(Min(Int64(CPageSize),
+          FPageHashOffset - Int64(LPageIdx) * CPageSize));
+        SetLength(LPageBuf, LPageLen);
+        Move(LPayload[Integer(Int64(LPageIdx) * CPageSize)], LPageBuf[0],
+          LPageLen);
+        if not VerifyPageBytes(Int64(LPageIdx) * CPageSize, LPageBuf) then
+        begin
+          AError := 'Graph edit index page digest mismatch during validation';
+          FOpenStatus := gesDamaged;
+          FLastError := AError;
+          FLastValidationStats.WallMs := GetTickCount64 - LStartMs;
+          Exit;
+        end;
+        Inc(FLastValidationStats.VerifiedPages);
+      end;
+    end;
+    FLastValidationStats.WallMs := GetTickCount64 - LStartMs;
+    FLastValidationStats.Passed := True;
     Result := True;
   except
     on LExc: Exception do
     begin
       AError := LExc.Message;
+      FOpenStatus := gesDamaged;
+      FLastError := AError;
+      FLastValidationStats.WallMs := GetTickCount64 - LStartMs;
     end;
   end;
 end;
@@ -3763,16 +4387,58 @@ begin
   FSeenBuckets[High(FSeenBuckets)] := AKeyHash;
 end;
 
+function TGraphEditStore.VerifyPageBytes(const APageOffset: Int64;
+  const AData: TBytes): Boolean;
+var
+  LPageIdx: Int64;
+  LCheckLen: Integer;
+  LSlice: TBytes;
+  LDig: TDigest128;
+begin
+  if (FVersion < GraphEditFormatVersion) or (Length(FPageHashes) = 0) then
+  begin
+    Exit(True);
+  end;
+  if (APageOffset < 0) or ((APageOffset mod CPageSize) <> 0) then
+  begin
+    Exit(False);
+  end;
+  LPageIdx := APageOffset div CPageSize;
+  if (LPageIdx < 0) or (LPageIdx > High(FPageHashes)) then
+  begin
+    Exit(False);
+  end;
+  LCheckLen := Integer(Min(Int64(Length(AData)), FPageHashOffset - APageOffset));
+  if LCheckLen <= 0 then
+  begin
+    Exit(False);
+  end;
+  if LCheckLen = Length(AData) then
+  begin
+    LDig := DigestFromHex128(ArgoSha256(AData));
+  end
+  else
+  begin
+    SetLength(LSlice, LCheckLen);
+    Move(AData[0], LSlice[0], LCheckLen);
+    LDig := DigestFromHex128(ArgoSha256(LSlice));
+  end;
+  Result := (LDig.Lo = FPageHashes[Integer(LPageIdx)].Lo) and
+    (LDig.Hi = FPageHashes[Integer(LPageIdx)].Hi);
+end;
+
 function TGraphEditStore.ReadPageCached(const APageOffset: Int64;
-  var AStats: TGraphEditReadStats): TBytes;
+  var AStats: TGraphEditReadStats; out AOk: Boolean): TBytes;
 var
   I: Integer;
   LVictim: Integer;
   LOldest: QWord;
   LCount: Integer;
+  LGot: Integer;
   LWasSeen: Boolean;
 begin
   Result := nil;
+  AOk := False;
   Inc(FUseTick);
   for I := 0 to High(FPageCache) do
   begin
@@ -3780,17 +4446,46 @@ begin
     begin
       FPageCache[I].LastUse := FUseTick;
       Inc(AStats.CacheHits);
+      AOk := True;
       Exit(FPageCache[I].Data);
     end;
   end;
-  if (FStream = nil) or (APageOffset < 0) or (APageOffset >= FStream.Size) then
+  if (FStream = nil) or (APageOffset < 0) or
+    (APageOffset >= FPageHashOffset) then
   begin
+    FOpenStatus := gesDamaged;
+    FLastError := 'Graph edit page offset out of verified payload bounds';
     Exit;
   end;
-  LCount := Integer(Min(Int64(CPageSize), FStream.Size - APageOffset));
+  LCount := Integer(Min(Int64(CPageSize), FPageHashOffset - APageOffset));
   SetLength(Result, LCount);
-  FStream.Position := APageOffset;
-  FStream.ReadBuffer(Result[0], LCount);
+  try
+    FStream.Position := APageOffset;
+    LGot := FStream.Read(Result[0], LCount);
+  except
+    on LExc: Exception do
+    begin
+      Result := nil;
+      FOpenStatus := gesDamaged;
+      FLastError := 'Unreadable graph edit index page: ' + LExc.Message;
+      Exit;
+    end;
+  end;
+  if LGot <> LCount then
+  begin
+    Result := nil;
+    FOpenStatus := gesDamaged;
+    FLastError := 'Short read on graph edit index page';
+    Exit;
+  end;
+  if not VerifyPageBytes(APageOffset, Result) then
+  begin
+    Result := nil;
+    FOpenStatus := gesDamaged;
+    FLastError := 'Unverified graph edit index page digest mismatch';
+    Exit;
+  end;
+  Inc(AStats.PagesVerified);
   Inc(AStats.IndexPageReads);
   LWasSeen := HasSeenPage(APageOffset);
   if LWasSeen then
@@ -3823,10 +4518,12 @@ begin
   FPageCache[LVictim].PageKey := APageOffset;
   FPageCache[LVictim].Data := Result;
   FPageCache[LVictim].LastUse := FUseTick;
+  AOk := True;
 end;
 
 function TGraphEditStore.ReadRangePaged(const AOffset: Int64;
-  const ACount: Integer; var AStats: TGraphEditReadStats): TBytes;
+  const ACount: Integer; var AStats: TGraphEditReadStats;
+  out AOk: Boolean): TBytes;
 var
   LPos: Int64;
   LDone: Integer;
@@ -3834,10 +4531,19 @@ var
   LInPage: Integer;
   LTake: Integer;
   LPage: TBytes;
+  LPageOk: Boolean;
 begin
   Result := nil;
+  AOk := False;
   if ACount <= 0 then
   begin
+    AOk := True;
+    Exit;
+  end;
+  if (AOffset < 0) or (AOffset + Int64(ACount) > FPageHashOffset) then
+  begin
+    FOpenStatus := gesDamaged;
+    FLastError := 'Graph edit paged read exceeded verified payload bounds';
     Exit;
   end;
   SetLength(Result, ACount);
@@ -3847,8 +4553,8 @@ begin
   begin
     LPageOff := (LPos div CPageSize) * CPageSize;
     LInPage := Integer(LPos - LPageOff);
-    LPage := ReadPageCached(LPageOff, AStats);
-    if LInPage >= Length(LPage) then
+    LPage := ReadPageCached(LPageOff, AStats, LPageOk);
+    if (not LPageOk) or (LInPage >= Length(LPage)) then
     begin
       Result := nil;
       Exit;
@@ -3858,30 +4564,33 @@ begin
     Inc(LDone, LTake);
     Inc(LPos, LTake);
   end;
+  AOk := True;
 end;
 
 function TGraphEditStore.ReadPromptEntryAt(const AIndex: Cardinal;
-  var AStats: TGraphEditReadStats): TGraphEditPromptHash;
+  var AStats: TGraphEditReadStats; out AOk: Boolean): TGraphEditPromptHash;
 var
   LBuf: TBytes;
   LOff: Integer;
 begin
   Result := Default(TGraphEditPromptHash);
+  AOk := False;
   LBuf := ReadRangePaged(FPromptDirOffset + Int64(AIndex) * CPromptEntrySize,
-    CPromptEntrySize, AStats);
-  if Length(LBuf) <> CPromptEntrySize then
+    CPromptEntrySize, AStats, AOk);
+  if (not AOk) or (Length(LBuf) <> CPromptEntrySize) then
   begin
+    AOk := False;
     Exit;
   end;
   LOff := 0;
-  ReadUInt32Buf(LBuf, LOff, Result.AnchorId);
-  ReadUInt16Buf(LBuf, LOff, Result.BoundaryLit);
-  ReadUInt64Buf(LBuf, LOff, Result.HashLo);
-  ReadUInt64Buf(LBuf, LOff, Result.HashHi);
+  AOk := ReadUInt32Buf(LBuf, LOff, Result.AnchorId) and
+    ReadUInt16Buf(LBuf, LOff, Result.BoundaryLit) and
+    ReadUInt64Buf(LBuf, LOff, Result.HashLo) and
+    ReadUInt64Buf(LBuf, LOff, Result.HashHi);
 end;
 
 function TGraphEditStore.PromptExistsOnDisk(const AHash: TGraphEditPromptHash;
-  var AStats: TGraphEditReadStats): Boolean;
+  var AStats: TGraphEditReadStats; out AOk: Boolean): Boolean;
 var
   LLo: Int64;
   LHi: Int64;
@@ -3890,6 +4599,7 @@ var
   LCmp: Integer;
 begin
   Result := False;
+  AOk := True;
   if FPromptDirCount = 0 then
   begin
     Exit;
@@ -3899,7 +4609,11 @@ begin
   while LLo <= LHi do
   begin
     LMid := LLo + (LHi - LLo) div 2;
-    LEntry := ReadPromptEntryAt(Cardinal(LMid), AStats);
+    LEntry := ReadPromptEntryAt(Cardinal(LMid), AStats, AOk);
+    if not AOk then
+    begin
+      Exit(False);
+    end;
     LCmp := ComparePromptHash(LEntry, AHash);
     if LCmp = 0 then
     begin
@@ -3917,30 +4631,32 @@ begin
 end;
 
 function TGraphEditStore.ReadDirEntryAt(const AIndex: Cardinal;
-  var AStats: TGraphEditReadStats): TRuleDirEntry;
+  var AStats: TGraphEditReadStats; out AOk: Boolean): TRuleDirEntry;
 var
   LBuf: TBytes;
   LOff: Integer;
 begin
   Result := Default(TRuleDirEntry);
+  AOk := False;
   LBuf := ReadRangePaged(FRuleDirOffset + Int64(AIndex) * CDirEntrySize,
-    CDirEntrySize, AStats);
-  if Length(LBuf) <> CDirEntrySize then
+    CDirEntrySize, AStats, AOk);
+  if (not AOk) or (Length(LBuf) <> CDirEntrySize) then
   begin
+    AOk := False;
     Exit;
   end;
   LOff := 0;
-  ReadUInt64Buf(LBuf, LOff, Result.KeyHash);
-  ReadUInt32Buf(LBuf, LOff, Result.AnchorId);
-  ReadInt16Buf(LBuf, LOff, Result.SrcSlot);
-  ReadUInt16Buf(LBuf, LOff, Result.Reserved);
-  ReadInt64Buf(LBuf, LOff, Result.DataOffset);
-  ReadUInt32Buf(LBuf, LOff, Result.DataBytes);
+  AOk := ReadUInt64Buf(LBuf, LOff, Result.KeyHash) and
+    ReadUInt32Buf(LBuf, LOff, Result.AnchorId) and
+    ReadInt16Buf(LBuf, LOff, Result.SrcSlot) and
+    ReadUInt16Buf(LBuf, LOff, Result.Reserved) and
+    ReadInt64Buf(LBuf, LOff, Result.DataOffset) and
+    ReadUInt32Buf(LBuf, LOff, Result.DataBytes);
 end;
 
 function TGraphEditStore.LoadRuleBucket(const AAnchorId: Cardinal;
   const ASrcSlot: SmallInt; const ACondition: RawByteString;
-  var AStats: TGraphEditReadStats): TGraphEditRules;
+  var AStats: TGraphEditReadStats; out AOk: Boolean): TGraphEditRules;
 var
   I: Integer;
   LKeyHash: QWord;
@@ -3956,9 +4672,10 @@ var
   LMatched: TGraphEditRules;
   LVictim: Integer;
   LOldest: QWord;
-  LWasSeen: Boolean;
+  LRuleOk: Boolean;
 begin
   Result := nil;
+  AOk := True;
   Inc(FUseTick);
   for I := 0 to High(FBucketCache) do
   begin
@@ -3982,7 +4699,11 @@ begin
   while LLo < LHi do
   begin
     LMid := LLo + (LHi - LLo) div 2;
-    LEntry := ReadDirEntryAt(Cardinal(LMid), AStats);
+    LEntry := ReadDirEntryAt(Cardinal(LMid), AStats, AOk);
+    if not AOk then
+    begin
+      Exit(nil);
+    end;
     if LEntry.KeyHash < LKeyHash then
     begin
       LLo := LMid + 1;
@@ -3996,58 +4717,83 @@ begin
   LFirst := LLo;
   while LFirst < Int64(FRuleDirCount) do
   begin
-    LEntry := ReadDirEntryAt(Cardinal(LFirst), AStats);
+    LEntry := ReadDirEntryAt(Cardinal(LFirst), AStats, AOk);
+    if not AOk then
+    begin
+      Exit(nil);
+    end;
     if LEntry.KeyHash <> LKeyHash then
     begin
       Break;
     end;
     if (LEntry.AnchorId = AAnchorId) and (LEntry.SrcSlot = ASrcSlot) and
-      (LEntry.DataBytes > 0) and
-      (LEntry.DataOffset + Int64(LEntry.DataBytes) <= FStream.Size) then
+      (LEntry.DataBytes > 0) then
     begin
-      SetLength(LBuf, Integer(LEntry.DataBytes));
-      FStream.Position := LEntry.DataOffset;
-      FStream.ReadBuffer(LBuf[0], Length(LBuf));
-      Inc(AStats.RuleReads);
-      LWasSeen := HasSeenBucket(LKeyHash);
-      if LWasSeen then
+      if (LEntry.DataOffset < FRuleDataOffset) or
+        (LEntry.DataOffset + Int64(LEntry.DataBytes) > FPageHashOffset) then
       begin
-        Inc(AStats.WarmBytesRead, Length(LBuf));
-      end
-      else
-      begin
-        Inc(AStats.ColdBytesRead, Length(LBuf));
-        MarkSeenBucket(LKeyHash);
+        AOk := False;
+        FOpenStatus := gesDamaged;
+        FLastError := 'Rule bucket offset exceeded verified bounds';
+        Exit(nil);
       end;
-      LOff := 0;
-      if ReadUInt32Buf(LBuf, LOff, LCount) then
+      LBuf := ReadRangePaged(LEntry.DataOffset, Integer(LEntry.DataBytes),
+        AStats, AOk);
+      if not AOk then
       begin
-        for I := 0 to Integer(LCount) - 1 do
+        Exit(nil);
+      end;
+      Inc(AStats.RuleReads);
+      MarkSeenBucket(LKeyHash);
+      LOff := 0;
+      if not ReadUInt32Buf(LBuf, LOff, LCount) then
+      begin
+        AOk := False;
+        FOpenStatus := gesDamaged;
+        FLastError := 'Corrupt rule bucket count';
+        Exit(nil);
+      end;
+      for I := 0 to Integer(LCount) - 1 do
+      begin
+        LRule := Default(TGraphEditRule);
+        LRuleOk := ReadUInt32Buf(LBuf, LOff, LRule.AnchorId) and
+          ReadInt16Buf(LBuf, LOff, LRule.SrcSlot) and
+          ReadInt16Buf(LBuf, LOff, LRule.DstSlot) and
+          ReadUInt16Buf(LBuf, LOff, LRule.LearnedExtent) and
+          ReadRawSpanBuf(LBuf, LOff, LRule.ConditionSpan) and
+          ReadRawSpanBuf(LBuf, LOff, LRule.BaseOutputSpan) and
+          ReadRawSpanBuf(LBuf, LOff, LRule.TargetOutputSpan) and
+          ReadInt64Buf(LBuf, LOff, LRule.Support) and
+          ReadInt64Buf(LBuf, LOff, LRule.Trials) and
+          ReadInt64Buf(LBuf, LOff, LRule.Conflict) and
+          ReadInt64Buf(LBuf, LOff, LRule.DistinctSources);
+        if LRuleOk and (FVersion >= GraphEditFormatVersion) then
         begin
-          LRule := Default(TGraphEditRule);
-          if ReadUInt32Buf(LBuf, LOff, LRule.AnchorId) and
-            ReadInt16Buf(LBuf, LOff, LRule.SrcSlot) and
-            ReadInt16Buf(LBuf, LOff, LRule.DstSlot) and
-            ReadUInt16Buf(LBuf, LOff, LRule.LearnedExtent) and
-            ReadRawSpanBuf(LBuf, LOff, LRule.ConditionSpan) and
-            ReadRawSpanBuf(LBuf, LOff, LRule.BaseOutputSpan) and
-            ReadRawSpanBuf(LBuf, LOff, LRule.TargetOutputSpan) and
-            ReadInt64Buf(LBuf, LOff, LRule.Support) and
-            ReadInt64Buf(LBuf, LOff, LRule.Trials) and
-            ReadInt64Buf(LBuf, LOff, LRule.Conflict) and
-            ReadInt64Buf(LBuf, LOff, LRule.DistinctSources) and
-            ReadUInt64Buf(LBuf, LOff, LRule.SourceMask) and
+          LRuleOk := ReadInt64Buf(LBuf, LOff, LRule.DistinctCollections);
+        end
+        else if LRuleOk then
+        begin
+          LRule.DistinctCollections := LRule.DistinctSources;
+        end;
+        if LRuleOk then
+        begin
+          LRuleOk := ReadUInt64Buf(LBuf, LOff, LRule.SourceMask) and
             ReadUInt32Buf(LBuf, LOff, LRule.CondOwnerIslandId) and
             ReadUInt32Buf(LBuf, LOff, LRule.BaseOwnerIslandId) and
-            ReadUInt32Buf(LBuf, LOff, LRule.TargetOwnerIslandId) then
-          begin
-            if (LRule.AnchorId = AAnchorId) and (LRule.SrcSlot = ASrcSlot) and
-              (LRule.ConditionSpan = ACondition) then
-            begin
-              SetLength(LMatched, Length(LMatched) + 1);
-              LMatched[High(LMatched)] := LRule;
-            end;
-          end;
+            ReadUInt32Buf(LBuf, LOff, LRule.TargetOwnerIslandId);
+        end;
+        if not LRuleOk then
+        begin
+          AOk := False;
+          FOpenStatus := gesDamaged;
+          FLastError := 'Corrupt rule payload entry';
+          Exit(nil);
+        end;
+        if (LRule.AnchorId = AAnchorId) and (LRule.SrcSlot = ASrcSlot) and
+          (LRule.ConditionSpan = ACondition) then
+        begin
+          SetLength(LMatched, Length(LMatched) + 1);
+          LMatched[High(LMatched)] := LRule;
         end;
       end;
     end;
@@ -4086,6 +4832,7 @@ begin
   Inc(FCumulative.IndexPageReads, ADelta.IndexPageReads);
   Inc(FCumulative.RuleReads, ADelta.RuleReads);
   Inc(FCumulative.CacheHits, ADelta.CacheHits);
+  Inc(FCumulative.PagesVerified, ADelta.PagesVerified);
   Inc(FCumulative.ActiveIslands, ADelta.ActiveIslands);
 end;
 
@@ -4351,6 +5098,8 @@ var
   LBestTotalMargin: Int64;
   LOpenRouteCount: Integer;
   LOthOutPos: Integer;
+  LReadOk: Boolean;
+  LSeenPrompt: Boolean;
   I: Integer;
 begin
   AProposal := Default(TGraphEditProposal);
@@ -4360,6 +5109,12 @@ begin
   begin
     AProposal.Status := FOpenStatus;
     Exit(FOpenStatus);
+  end;
+  if (FExpectedManifestDigest <> '') and
+    (LowerCase(Trim(FManifestDigest)) <> FExpectedManifestDigest) then
+  begin
+    AProposal.Status := gesIncompatible;
+    Exit(gesIncompatible);
   end;
   if (AReader = nil) or (AReader.ModelId <> FModelId) or
     (AReader.Revision <> FRevision) then
@@ -4381,10 +5136,20 @@ begin
       Continue;
     end;
     { Check irreversible prompt-hash table on disk: unchanged/seen prompts must
-      return gesUnchanged with zero false edit additions. }
+      return gesUnchanged with zero false edit additions; unreadable or
+      unverified pages must fail closed with gesDamaged. }
     LPromptHash := ComputePromptHash(LAnchor.AnchorId, Word(LBoundaryLit),
       LPromptSlots, LFirstOutSlot);
-    if PromptExistsOnDisk(LPromptHash, LStats) then
+    LSeenPrompt := PromptExistsOnDisk(LPromptHash, LStats, LReadOk);
+    if not LReadOk then
+    begin
+      LStats.ActiveIslands := LActiveCount;
+      AccumulateStats(LStats);
+      AProposal.Status := gesDamaged;
+      AProposal.ReadStats := LStats;
+      Exit(gesDamaged);
+    end;
+    if LSeenPrompt then
     begin
       LStats.ActiveIslands := LActiveCount;
       AccumulateStats(LStats);
@@ -4413,7 +5178,15 @@ begin
     for LSrcIdx := 0 to LFirstOutSlot - 1 do
     begin
       LBuckets[LSrcIdx] := LoadRuleBucket(LAnchor.AnchorId, SmallInt(LSrcIdx),
-        LPromptSlots[LSrcIdx], LStats);
+        LPromptSlots[LSrcIdx], LStats, LReadOk);
+      if not LReadOk then
+      begin
+        LStats.ActiveIslands := LActiveCount;
+        AccumulateStats(LStats);
+        AProposal.Status := gesDamaged;
+        AProposal.ReadStats := LStats;
+        Exit(gesDamaged);
+      end;
     end;
     SetLength(LFilled, LOutCount);
     SetLength(LChosen, LOutCount);
@@ -4439,7 +5212,9 @@ begin
           begin
             Continue;
           end;
-          if (LRule.Support < FMinSupport) or (LRule.Conflict > 0) then
+          if (LRule.Support < FMinSupport) or (LRule.Conflict > 0) or
+            ((FMinDistinctCollections > 0) and
+            (LRule.DistinctCollections < FMinDistinctCollections)) then
           begin
             Continue;
           end;
@@ -4533,7 +5308,9 @@ begin
           begin
             Continue;
           end;
-          if (LRule.Support < FMinSupport) or (LRule.Conflict > 0) then
+          if (LRule.Support < FMinSupport) or (LRule.Conflict > 0) or
+            ((FMinDistinctCollections > 0) and
+            (LRule.DistinctCollections < FMinDistinctCollections)) then
           begin
             Continue;
           end;
@@ -4620,6 +5397,8 @@ begin
       LSites[LOutPos].Support := LChosen[LOutPos].Support;
       LSites[LOutPos].Conflict := LChosen[LOutPos].Conflict;
       LSites[LOutPos].DistinctSources := LChosen[LOutPos].DistinctSources;
+      LSites[LOutPos].DistinctCollections :=
+        LChosen[LOutPos].DistinctCollections;
       LSites[LOutPos].CondOwnerIslandId := LChosen[LOutPos].CondOwnerIslandId;
       LSites[LOutPos].BaseOwnerIslandId := LChosen[LOutPos].BaseOwnerIslandId;
       LSites[LOutPos].TargetOwnerIslandId :=
@@ -4676,6 +5455,434 @@ begin
   end;
   LBestProposal.ReadStats := LStats;
   AProposal := LBestProposal;
+  Result := gesReady;
+end;
+
+function TGraphEditStore.DiscoverCandidates(const AReader: TMuseReader;
+  const APrompt: RawByteString; const AMask: TGraphEditMask;
+  out ADiscovery: TGraphEditDiscovery): TGraphEditStatus;
+var
+  LStats: TGraphEditReadStats;
+  LActiveIds: array[0..127] of Cardinal;
+  LActiveCount: Integer;
+  LAnchorIdx: Integer;
+  LAnchor: TGraphEditAnchor;
+  LBoundaryLit: Integer;
+  LBoundaryPref: Integer;
+  LPromptSlots: TMuseSpans;
+  LFirstOutSlot: Integer;
+  LPromptHash: TGraphEditPromptHash;
+  LOutCount: Integer;
+  LBuckets: array of TGraphEditRules;
+  LSrcIdx: Integer;
+  LDstIdx: Integer;
+  LOutPos: Integer;
+  LRule: TGraphEditRule;
+  LReadOk: Boolean;
+  LSeenPrompt: Boolean;
+  LSites: TGraphEditSiteDiscoveries;
+  LAlts: TGraphEditAlternatives;
+  LAlt: TGraphEditAlternative;
+  LSwapAlt: TGraphEditAlternative;
+  LFilledExact: array of Boolean;
+  LSrcUsedExact: array of Boolean;
+  LAllCovered: Boolean;
+  LOpenRouteCount: Integer;
+  LOthOutPos: Integer;
+  LPrevGap: Integer;
+  LGapIdx: Integer;
+  LNextGapIdx: Integer;
+  LLitPiece: RawByteString;
+  LBestDisc: TGraphEditDiscovery;
+  LHasDisc: Boolean;
+  LBestScore: Int64;
+  LDiscScore: Int64;
+  I: Integer;
+
+  procedure AppendUniqueAlt(var AList: TGraphEditAlternatives;
+    const AItem: TGraphEditAlternative);
+  var
+    LI: Integer;
+  begin
+    for LI := 0 to High(AList) do
+    begin
+      if (AList[LI].SrcSlot = AItem.SrcSlot) and
+        (AList[LI].TargetSpan = AItem.TargetSpan) then
+      begin
+        if AItem.Support > AList[LI].Support then
+        begin
+          AList[LI] := AItem;
+        end;
+        Exit;
+      end;
+    end;
+    SetLength(AList, Length(AList) + 1);
+    AList[High(AList)] := AItem;
+  end;
+
+  procedure SortAlternatives(var AList: TGraphEditAlternatives);
+  var
+    LI: Integer;
+    LJ: Integer;
+    LK: Integer;
+    LMJ: Int64;
+    LMK: Int64;
+  begin
+    for LI := 0 to High(AList) - 1 do
+    begin
+      LK := LI;
+      for LJ := LI + 1 to High(AList) do
+      begin
+        LMJ := AList[LJ].Support - AList[LJ].Conflict;
+        LMK := AList[LK].Support - AList[LK].Conflict;
+        if (LMJ > LMK) or
+          ((LMJ = LMK) and (AList[LJ].Support > AList[LK].Support)) or
+          ((LMJ = LMK) and (AList[LJ].Support = AList[LK].Support) and
+          (CompareRaw(AList[LJ].TargetSpan, AList[LK].TargetSpan) < 0)) then
+        begin
+          LK := LJ;
+        end;
+      end;
+      if LK <> LI then
+      begin
+        LSwapAlt := AList[LI];
+        AList[LI] := AList[LK];
+        AList[LK] := LSwapAlt;
+      end;
+    end;
+  end;
+
+begin
+  ADiscovery := Default(TGraphEditDiscovery);
+  LStats := Default(TGraphEditReadStats);
+  LActiveCount := 0;
+  if (FOpenStatus <> gesReady) or (FStream = nil) then
+  begin
+    ADiscovery.Status := FOpenStatus;
+    Exit(FOpenStatus);
+  end;
+  if (FExpectedManifestDigest <> '') and
+    (LowerCase(Trim(FManifestDigest)) <> FExpectedManifestDigest) then
+  begin
+    ADiscovery.Status := gesIncompatible;
+    Exit(gesIncompatible);
+  end;
+  if (AReader = nil) or (AReader.ModelId <> FModelId) or
+    (AReader.Revision <> FRevision) then
+  begin
+    ADiscovery.Status := gesIncompatible;
+    Exit(gesIncompatible);
+  end;
+  LHasDisc := False;
+  LBestScore := -1;
+  LBestDisc := Default(TGraphEditDiscovery);
+
+  for LAnchorIdx := 0 to High(FAnchors) do
+  begin
+    LAnchor := FAnchors[LAnchorIdx];
+    if not MatchPromptToAnchor(LAnchor, APrompt, LBoundaryLit, LBoundaryPref,
+      LPromptSlots, LFirstOutSlot) then
+    begin
+      Continue;
+    end;
+    LPromptHash := ComputePromptHash(LAnchor.AnchorId, Word(LBoundaryLit),
+      LPromptSlots, LFirstOutSlot);
+    LSeenPrompt := PromptExistsOnDisk(LPromptHash, LStats, LReadOk);
+    if not LReadOk then
+    begin
+      LStats.ActiveIslands := LActiveCount;
+      AccumulateStats(LStats);
+      ADiscovery.Status := gesDamaged;
+      ADiscovery.ReadStats := LStats;
+      Exit(gesDamaged);
+    end;
+    if LSeenPrompt then
+    begin
+      LStats.ActiveIslands := LActiveCount;
+      AccumulateStats(LStats);
+      ADiscovery.Status := gesUnchanged;
+      ADiscovery.ModelId := FModelId;
+      ADiscovery.Revision := FRevision;
+      ADiscovery.AnchorId := LAnchor.AnchorId;
+      ADiscovery.ReadStats := LStats;
+      Exit(gesUnchanged);
+    end;
+    if FStats.PrunedPrompts > 0 then
+    begin
+      AccumulateStats(LStats);
+      ADiscovery.Status := gesLimit;
+      ADiscovery.ReadStats := LStats;
+      Exit(gesLimit);
+    end;
+    LOutCount := Length(LAnchor.Slots) - LFirstOutSlot;
+    if LOutCount <= 0 then
+    begin
+      Continue;
+    end;
+    SetLength(LBuckets, LFirstOutSlot);
+    for LSrcIdx := 0 to LFirstOutSlot - 1 do
+    begin
+      LBuckets[LSrcIdx] := LoadRuleBucket(LAnchor.AnchorId, SmallInt(LSrcIdx),
+        LPromptSlots[LSrcIdx], LStats, LReadOk);
+      if not LReadOk then
+      begin
+        LStats.ActiveIslands := LActiveCount;
+        AccumulateStats(LStats);
+        ADiscovery.Status := gesDamaged;
+        ADiscovery.ReadStats := LStats;
+        Exit(gesDamaged);
+      end;
+    end;
+    SetLength(LSites, LOutCount);
+    SetLength(LFilledExact, LOutCount);
+    SetLength(LSrcUsedExact, LFirstOutSlot);
+    FillChar(LFilledExact[0], LOutCount * SizeOf(Boolean), 0);
+    FillChar(LSrcUsedExact[0], LFirstOutSlot * SizeOf(Boolean), 0);
+
+    { Pass A: gather exact-slot admitted alternatives verified in AReader. }
+    for LOutPos := 0 to LOutCount - 1 do
+    begin
+      LDstIdx := LFirstOutSlot + LOutPos;
+      LSites[LOutPos] := Default(TGraphEditSiteDiscovery);
+      LSites[LOutPos].DstSlot := SmallInt(LDstIdx);
+      LSites[LOutPos].SrcSlot := -1;
+      LAlts := nil;
+      for LSrcIdx := 0 to LFirstOutSlot - 1 do
+      begin
+        for LRule in LBuckets[LSrcIdx] do
+        begin
+          if (LRule.DstSlot <> LDstIdx) or RuleIsMasked(LRule, AMask) then
+          begin
+            Continue;
+          end;
+          if (LRule.Support < FMinSupport) or
+            ((FMinDistinctCollections > 0) and
+            (LRule.DistinctCollections < FMinDistinctCollections)) then
+          begin
+            Continue;
+          end;
+          if (not VerifyOwnedInReader(AReader, LRule.ConditionSpan,
+            LRule.CondOwnerIslandId, LActiveIds, LActiveCount)) or
+            (not VerifyOwnedInReader(AReader, LRule.TargetOutputSpan,
+            LRule.TargetOwnerIslandId, LActiveIds, LActiveCount)) then
+          begin
+            Continue;
+          end;
+          LAlt := Default(TGraphEditAlternative);
+          LAlt.DstSlot := LRule.DstSlot;
+          LAlt.SrcSlot := LRule.SrcSlot;
+          LAlt.ConditionSpan := LRule.ConditionSpan;
+          LAlt.BaseSpan := LRule.BaseOutputSpan;
+          LAlt.TargetSpan := LRule.TargetOutputSpan;
+          LAlt.LearnedExtent := LRule.LearnedExtent;
+          LAlt.Support := LRule.Support;
+          LAlt.Trials := LRule.Trials;
+          LAlt.Conflict := LRule.Conflict;
+          LAlt.DistinctSources := LRule.DistinctSources;
+          LAlt.DistinctCollections := LRule.DistinctCollections;
+          LAlt.CondOwnerIslandId := LRule.CondOwnerIslandId;
+          LAlt.BaseOwnerIslandId := LRule.BaseOwnerIslandId;
+          LAlt.TargetOwnerIslandId := LRule.TargetOwnerIslandId;
+          LAlt.UsedSetRule := False;
+          AppendUniqueAlt(LAlts, LAlt);
+        end;
+      end;
+      SortAlternatives(LAlts);
+      if Length(LAlts) > 0 then
+      begin
+        LSites[LOutPos].Alternatives := LAlts;
+        LSites[LOutPos].SrcSlot := LAlts[0].SrcSlot;
+        LSites[LOutPos].ConditionSpan := LAlts[0].ConditionSpan;
+        LSites[LOutPos].CondOwnerIslandId := LAlts[0].CondOwnerIslandId;
+        LFilledExact[LOutPos] := True;
+        if (LAlts[0].SrcSlot >= 0) and (LAlts[0].SrcSlot < LFirstOutSlot) and
+          (LAlts[0].Conflict = 0) then
+        begin
+          LSrcUsedExact[LAlts[0].SrcSlot] := True;
+        end;
+      end;
+    end;
+
+    { Pass B: slot-set alternatives when Pass A fixed the layout and an unused
+      source slot has a unique remaining open route. }
+    for LOutPos := 0 to LOutCount - 1 do
+    begin
+      if LFilledExact[LOutPos] then
+      begin
+        Continue;
+      end;
+      LDstIdx := LFirstOutSlot + LOutPos;
+      LAlts := nil;
+      for LSrcIdx := 0 to LFirstOutSlot - 1 do
+      begin
+        if LSrcUsedExact[LSrcIdx] then
+        begin
+          Continue;
+        end;
+        if not HasObservedRoute(LAnchor, SmallInt(LSrcIdx),
+          SmallInt(LDstIdx)) then
+        begin
+          Continue;
+        end;
+        LOpenRouteCount := 0;
+        for LOthOutPos := 0 to LOutCount - 1 do
+        begin
+          if (not LFilledExact[LOthOutPos]) and
+            HasObservedRoute(LAnchor, SmallInt(LSrcIdx),
+            SmallInt(LFirstOutSlot + LOthOutPos)) then
+          begin
+            Inc(LOpenRouteCount);
+          end;
+        end;
+        if LOpenRouteCount <> 1 then
+        begin
+          Continue;
+        end;
+        for LRule in LBuckets[LSrcIdx] do
+        begin
+          if (LRule.DstSlot <> -1) or RuleIsMasked(LRule, AMask) then
+          begin
+            Continue;
+          end;
+          if (LRule.Support < FMinSupport) or
+            ((FMinDistinctCollections > 0) and
+            (LRule.DistinctCollections < FMinDistinctCollections)) then
+          begin
+            Continue;
+          end;
+          if (not VerifyOwnedInReader(AReader, LRule.ConditionSpan,
+            LRule.CondOwnerIslandId, LActiveIds, LActiveCount)) or
+            (not VerifyOwnedInReader(AReader, LRule.TargetOutputSpan,
+            LRule.TargetOwnerIslandId, LActiveIds, LActiveCount)) then
+          begin
+            Continue;
+          end;
+          LAlt := Default(TGraphEditAlternative);
+          LAlt.DstSlot := SmallInt(LDstIdx);
+          LAlt.SrcSlot := LRule.SrcSlot;
+          LAlt.ConditionSpan := LRule.ConditionSpan;
+          LAlt.BaseSpan := LRule.BaseOutputSpan;
+          LAlt.TargetSpan := LRule.TargetOutputSpan;
+          LAlt.LearnedExtent := LRule.LearnedExtent;
+          LAlt.Support := LRule.Support;
+          LAlt.Trials := LRule.Trials;
+          LAlt.Conflict := LRule.Conflict;
+          LAlt.DistinctSources := LRule.DistinctSources;
+          LAlt.DistinctCollections := LRule.DistinctCollections;
+          LAlt.CondOwnerIslandId := LRule.CondOwnerIslandId;
+          LAlt.BaseOwnerIslandId := LRule.BaseOwnerIslandId;
+          LAlt.TargetOwnerIslandId := LRule.TargetOwnerIslandId;
+          LAlt.UsedSetRule := True;
+          AppendUniqueAlt(LAlts, LAlt);
+        end;
+      end;
+      SortAlternatives(LAlts);
+      if Length(LAlts) > 0 then
+      begin
+        LSites[LOutPos].Alternatives := LAlts;
+        LSites[LOutPos].SrcSlot := LAlts[0].SrcSlot;
+        LSites[LOutPos].ConditionSpan := LAlts[0].ConditionSpan;
+        LSites[LOutPos].CondOwnerIslandId := LAlts[0].CondOwnerIslandId;
+        LFilledExact[LOutPos] := True;
+        if (LAlts[0].SrcSlot >= 0) and (LAlts[0].SrcSlot < LFirstOutSlot) then
+        begin
+          LSrcUsedExact[LAlts[0].SrcSlot] := True;
+        end;
+      end;
+    end;
+
+    LAllCovered := True;
+    LDiscScore := 0;
+    for LOutPos := 0 to LOutCount - 1 do
+    begin
+      if Length(LSites[LOutPos].Alternatives) = 0 then
+      begin
+        LAllCovered := False;
+        Break;
+      end;
+      Inc(LDiscScore, LSites[LOutPos].Alternatives[0].Support);
+    end;
+    if not LAllCovered then
+    begin
+      Continue;
+    end;
+
+    { Compute discovered boundary literals and JoinedNext purely from the
+      matched anchor skeleton (zero access to any expected answer). }
+    LLitPiece := Copy(LAnchor.Literals[LBoundaryLit], LBoundaryPref + 1,
+      MaxInt);
+    LPrevGap := LAnchor.Slots[LFirstOutSlot].GapIndex;
+    for LOutPos := 0 to LOutCount - 1 do
+    begin
+      LDstIdx := LFirstOutSlot + LOutPos;
+      LGapIdx := LAnchor.Slots[LDstIdx].GapIndex;
+      if LOutPos = 0 then
+      begin
+        LSites[LOutPos].LeftLiteral := LLitPiece;
+        for I := LBoundaryLit + 1 to LGapIdx do
+        begin
+          LSites[LOutPos].LeftLiteral := LSites[LOutPos].LeftLiteral +
+            LAnchor.Literals[I];
+        end;
+      end
+      else
+      begin
+        LSites[LOutPos].LeftLiteral := '';
+        for I := LPrevGap + 1 to LGapIdx do
+        begin
+          LSites[LOutPos].LeftLiteral := LSites[LOutPos].LeftLiteral +
+            LAnchor.Literals[I];
+        end;
+      end;
+      LPrevGap := LGapIdx;
+      if LOutPos < LOutCount - 1 then
+      begin
+        LNextGapIdx := LAnchor.Slots[LDstIdx + 1].GapIndex;
+        LSites[LOutPos].RightLiteral := '';
+        for I := LGapIdx + 1 to LNextGapIdx do
+        begin
+          LSites[LOutPos].RightLiteral := LSites[LOutPos].RightLiteral +
+            LAnchor.Literals[I];
+        end;
+        LSites[LOutPos].JoinedNext := (LSites[LOutPos].RightLiteral = '');
+      end
+      else
+      begin
+        LSites[LOutPos].RightLiteral := '';
+        for I := LGapIdx + 1 to High(LAnchor.Literals) do
+        begin
+          LSites[LOutPos].RightLiteral := LSites[LOutPos].RightLiteral +
+            LAnchor.Literals[I];
+        end;
+        LSites[LOutPos].JoinedNext := False;
+      end;
+    end;
+
+    if (not LHasDisc) or (LDiscScore > LBestScore) then
+    begin
+      LHasDisc := True;
+      LBestScore := LDiscScore;
+      LBestDisc := Default(TGraphEditDiscovery);
+      LBestDisc.Status := gesReady;
+      LBestDisc.ModelId := FModelId;
+      LBestDisc.Revision := FRevision;
+      LBestDisc.AnchorId := LAnchor.AnchorId;
+      LBestDisc.PrefixLiteral := LSites[0].LeftLiteral;
+      LBestDisc.SuffixLiteral := LSites[LOutCount - 1].RightLiteral;
+      LBestDisc.Sites := LSites;
+    end;
+  end;
+
+  LStats.ActiveIslands := LActiveCount;
+  AccumulateStats(LStats);
+  if not LHasDisc then
+  begin
+    ADiscovery.Status := gesNoProposal;
+    ADiscovery.ReadStats := LStats;
+    Exit(gesNoProposal);
+  end;
+  LBestDisc.ReadStats := LStats;
+  ADiscovery := LBestDisc;
   Result := gesReady;
 end;
 
@@ -4736,6 +5943,7 @@ begin
     ACandidates[0].Support := LSite.Support;
     ACandidates[0].Conflict := LSite.Conflict;
     ACandidates[0].DistinctSources := LSite.DistinctSources;
+    ACandidates[0].DistinctCollections := LSite.DistinctCollections;
     ACandidates[0].CondOwnerIslandId := LSite.CondOwnerIslandId;
     ACandidates[0].TargetOwnerIslandId := LSite.TargetOwnerIslandId;
   end
@@ -4748,6 +5956,7 @@ begin
     ACandidates[0].Support := LProposal.TotalSupport;
     ACandidates[0].Conflict := LProposal.TotalConflict;
     ACandidates[0].DistinctSources := LProposal.TotalSupport;
+    ACandidates[0].DistinctCollections := LProposal.TotalSupport;
   end;
   Result := gesReady;
 end;

@@ -323,12 +323,16 @@ begin
         LFold.Name + ': raw training record leaked into edits.index');
 
       LBeforeHash := FileSha256(LIndexPath);
-      LStore := TGraphEditStore.Create(LIndexPath, 64);
+      LStore := TGraphEditStore.Create(LIndexPath, LManifest, 64);
       try
         Check(LStore.OpenStatus = gesReady,
           LFold.Name + ' open failed: ' + LStore.LastError);
         Check(LStore.FullValidation(LErr),
           LFold.Name + ' validation failed: ' + LErr);
+        Check(LStore.LastValidationStats.Passed and
+          (LStore.LastValidationStats.BytesRead = LStore.Stats.IndexBytes) and
+          (LStore.LastValidationStats.VerifiedPages > 0),
+          LFold.Name + ' validation stats incomplete');
         Check(LStore.ManifestDigest = LManifest,
           LFold.Name + ' manifest digest mismatch');
 
@@ -975,6 +979,373 @@ begin
   WriteLn('Record, sample and prompt limits: OK');
 end;
 
+procedure CheckProvenanceAndSaturationControls(const ARoot: String);
+var
+  LRefFolds: TTransferFolds;
+  LModel: TMuseModel;
+  LArgoRoot: String;
+  LArgo: TArgoStore;
+  LRefs: TArgoArtifactReferences;
+  LRef: TArgoArtifactReference;
+  LManifest: String;
+  LWrongDigest: String;
+  LColsSingle: array of String;
+  LOpts: TGraphEditOptions;
+  LIdx: TGraphEditIndex;
+  LIdxPath: String;
+  LStore: TGraphEditStore;
+  LBadStore: TGraphEditStore;
+  LProp: TGraphEditProposal;
+  LErr: String;
+  LBigTrain: TMuseSpans;
+  LBigCols: array of String;
+  LBigIslands: TMuseIslands;
+  LNextIsl: Integer;
+  LI: Integer;
+  LJ: Integer;
+  LK: RawByteString;
+  LV: RawByteString;
+  LKO: RawByteString;
+  LVO: RawByteString;
+  LTampPath: String;
+  LTruncPath: String;
+  LBytes: TBytes;
+  LOut: TFileStream;
+  LSatTrain: TMuseSpans;
+  LSatRev: TMuseSpans;
+  LSatIslands: TMuseIslands;
+  LSatIdxA: TGraphEditIndex;
+  LSatIdxB: TGraphEditIndex;
+  LPrefix: AnsiChar;
+  LRuleIdx: Integer;
+  LFound80: Boolean;
+  LFoundMod64: Boolean;
+  LPayloadOff: Integer;
+
+  procedure AddBigIsland(const ASpan: RawByteString);
+  begin
+    LBigIslands[LNextIsl] := Default(TMuseIsland);
+    LBigIslands[LNextIsl].Id := Cardinal(LNextIsl + 1);
+    LBigIslands[LNextIsl].Position.Placed := True;
+    SetLength(LBigIslands[LNextIsl].Spans, 1);
+    LBigIslands[LNextIsl].Spans[0] := ASpan;
+    Inc(LNextIsl);
+  end;
+
+  function BigTag(const APrefix: AnsiChar; const ANum: Integer): RawByteString;
+  var
+    LBase: Integer;
+  begin
+    if APrefix in ['A'..'Z'] then
+    begin
+      LBase := Ord('A');
+    end
+    else
+    begin
+      LBase := Ord('a');
+    end;
+    if (APrefix = 'k') or (APrefix = 'K') then
+    begin
+      Result := AnsiChar(LBase + (ANum mod 13)) +
+        AnsiChar(Ord('0') + ((ANum div 13) mod 10)) +
+        AnsiChar(LBase + (((ANum * 7) + 3) mod 26));
+    end
+    else
+    begin
+      Result := AnsiChar(LBase + 13 + (ANum mod 13)) +
+        AnsiChar(Ord('7') + (ANum mod 3)) +
+        AnsiChar(LBase + (((ANum * 5) + 1) mod 26));
+    end;
+  end;
+
+begin
+  { 1. Collection provenance: 12 distinct records from ONE collection must
+    yield 0 admitted rules when MinDistinctCollections = 2. }
+  LRefFolds := ReferenceFolds;
+  LModel := TrainIslandsModel(LRefFolds[0].Training);
+  LArgoRoot := IncludeTrailingPathDelimiter(ARoot) + 'prov-single';
+  Check(TArgoWriter.WriteModel(LArgoRoot, 'edits-prov', 'r1', LModel, LErr),
+    'Provenance Argo write failed: ' + LErr);
+  Check(TArgoWriter.ListRevisionObjects(LArgoRoot, 'r1', LRefs, LErr) = rsReady,
+    'Provenance list objects failed: ' + LErr);
+  LManifest := '';
+  for LRef in LRefs do
+  begin
+    if LRef.Kind = aokManifest then
+    begin
+      LManifest := LRef.Digest;
+      Break;
+    end;
+  end;
+  Check(LManifest <> '', 'Missing provenance manifest digest');
+  SetLength(LColsSingle, Length(LRefFolds[0].Training));
+  for LI := 0 to High(LColsSingle) do
+  begin
+    LColsSingle[LI] := 'single-collection';
+  end;
+  LOpts := DefaultGraphEditOptions;
+  LOpts.MinDistinctCollections := 2;
+  Check(LearnGraphEditIndex('edits-prov', 'r1', LManifest,
+    LRefFolds[0].Training, LColsSingle, LModel.Islands, LOpts, LIdx),
+    'Single-collection learn failed');
+  Check((LIdx.Stats.DistinctCollections = 1) and (LIdx.Stats.RuleCount = 0),
+    'Single collection admitted rules despite MinDistinctCollections=2');
+  LIdxPath := IncludeTrailingPathDelimiter(LArgoRoot) + 'revisions' +
+    PathDelim + 'r1' + PathDelim + 'edits.index';
+  Check(TGraphEditWriter.WriteIndex(LIdxPath, LIdx, LErr),
+    'WriteIndex single-collection failed: ' + LErr);
+  LArgo := TArgoStore.Create(LArgoRoot, 'r1', 64);
+  try
+    LStore := TGraphEditStore.Create(LIdxPath, LManifest, 64);
+    try
+      Check(LStore.OpenStatus = gesReady, 'Single-col store open failed');
+      Check(LStore.Propose(LArgo, LRefFolds[0].Prompts[0], EmptyGraphEditMask,
+        LProp) = gesNoProposal,
+        'Single-collection index emitted a proposal');
+    finally
+      LStore.Free;
+    end;
+  finally
+    LArgo.Free;
+  end;
+
+  { 2. Provenance past 64 ordinals: build 80 distinct collections for v0 AND
+    ensure a 2-record key (kMod) appears ONLY at ordinals 1 and 65 (colliding
+    mod 64 in SourceMask!) from 2 distinct collections -> must still count
+    DistinctCollections = 2 (and 80 for v0 > 64!). }
+  SetLength(LBigIslands, (81 + 3) * 2);
+  LNextIsl := 0;
+  for LI := 0 to 80 do
+  begin
+    AddBigIsland(BigTag('k', LI));
+    AddBigIsland(BigTag('K', LI));
+  end;
+  for LJ := 0 to 2 do
+  begin
+    AddBigIsland(BigTag('v', LJ));
+    AddBigIsland(BigTag('V', LJ));
+  end;
+  { Arrange records so k0 appears at index 0 (col-0) and index 64 (col-64),
+    while k1..k79 each pair with v0 across distinct collections col-1..col-79
+    and k1..k3 also pair with v1, v2. }
+  LBigTrain := nil;
+  LBigCols := nil;
+  SetLength(LBigTrain, 80 + 6);
+  SetLength(LBigCols, Length(LBigTrain));
+  { Ordinal 1 (index 0): k0 + v0 in col-0 }
+  LBigTrain[0] := 'P[' + BigTag('k', 0) + '|' + BigTag('v', 0) + ']=>(' +
+    BigTag('K', 0) + ':' + BigTag('V', 0) + ')';
+  LBigCols[0] := 'col-0';
+  { Ordinals 2..64 (indices 1..63): k1..k63 + v0 in col-1..col-63 }
+  for LI := 1 to 63 do
+  begin
+    LBigTrain[LI] := 'P[' + BigTag('k', LI) + '|' + BigTag('v', 0) + ']=>(' +
+      BigTag('K', LI) + ':' + BigTag('V', 0) + ')';
+    LBigCols[LI] := 'col-' + IntToStr(LI);
+  end;
+  { Ordinal 65 (index 64): k0 + v1 in col-64 -> collides mod 64 with col-0! }
+  LBigTrain[64] := 'P[' + BigTag('k', 0) + '|' + BigTag('v', 1) + ']=>(' +
+    BigTag('K', 0) + ':' + BigTag('V', 1) + ')';
+  LBigCols[64] := 'col-64';
+  { Ordinals 66..80 (indices 65..79): k64..k78 + v0 in col-65..col-79 }
+  for LI := 65 to 79 do
+  begin
+    LBigTrain[LI] := 'P[' + BigTag('k', LI - 1) + '|' + BigTag('v', 0) +
+      ']=>(' + BigTag('K', LI - 1) + ':' + BigTag('V', 0) + ')';
+    LBigCols[LI] := 'col-' + IntToStr(LI);
+  end;
+  { Extra records so k1..k3 and v1..v2 also have >= 2 distinct collections. }
+  LBigTrain[80] := 'P[' + BigTag('k', 1) + '|' + BigTag('v', 1) + ']=>(' +
+    BigTag('K', 1) + ':' + BigTag('V', 1) + ')';
+  LBigCols[80] := 'col-80';
+  LBigTrain[81] := 'P[' + BigTag('k', 2) + '|' + BigTag('v', 1) + ']=>(' +
+    BigTag('K', 2) + ':' + BigTag('V', 1) + ')';
+  LBigCols[81] := 'col-81';
+  LBigTrain[82] := 'P[' + BigTag('k', 1) + '|' + BigTag('v', 2) + ']=>(' +
+    BigTag('K', 1) + ':' + BigTag('V', 2) + ')';
+  LBigCols[82] := 'col-82';
+  LBigTrain[83] := 'P[' + BigTag('k', 2) + '|' + BigTag('v', 2) + ']=>(' +
+    BigTag('K', 2) + ':' + BigTag('V', 2) + ')';
+  LBigCols[83] := 'col-83';
+  LBigTrain[84] := 'P[' + BigTag('k', 3) + '|' + BigTag('v', 2) + ']=>(' +
+    BigTag('K', 3) + ':' + BigTag('V', 2) + ')';
+  LBigCols[84] := 'col-84';
+  LBigTrain[85] := 'P[' + BigTag('k', 80) + '|' + BigTag('v', 0) + ']=>(' +
+    BigTag('K', 80) + ':' + BigTag('V', 0) + ')';
+  LBigCols[85] := 'col-85';
+
+  LOpts := DefaultGraphEditOptions;
+  LOpts.MinDistinctCollections := 2;
+  Check(LearnGraphEditIndex('edits-prov64', 'r1', StringOfChar('a', 64),
+    LBigTrain, LBigCols, LBigIslands, LOpts, LIdx),
+    'Mod-64 provenance learn failed');
+  Check(LIdx.Stats.DistinctCollections = 86,
+    'DistinctCollections did not track >64 collections exactly');
+  LFoundMod64 := False;
+  LFound80 := False;
+  for LRuleIdx := 0 to High(LIdx.Rules) do
+  begin
+    if (LIdx.Rules[LRuleIdx].DstSlot = 2) and
+      (LIdx.Rules[LRuleIdx].ConditionSpan = BigTag('k', 0)) and
+      (LIdx.Rules[LRuleIdx].TargetOutputSpan = BigTag('K', 0)) then
+    begin
+      Check(LIdx.Rules[LRuleIdx].DistinctCollections = 2,
+        'Ordinals 1 & 65 wrapped in DistinctCollections');
+      LFoundMod64 := True;
+    end;
+    if (LIdx.Rules[LRuleIdx].DstSlot = 3) and
+      (LIdx.Rules[LRuleIdx].ConditionSpan = BigTag('v', 0)) and
+      (LIdx.Rules[LRuleIdx].TargetOutputSpan = BigTag('V', 0)) then
+    begin
+      Check(LIdx.Rules[LRuleIdx].DistinctCollections = 80,
+        'Rule past 64 collections did not record exact 80 collections');
+      LFound80 := True;
+    end;
+  end;
+  Check(LFoundMod64 and LFound80,
+    'Missing expected mod-64 or >64 collection rules');
+
+  { 3. Exact manifest digest binding & fail-closed unverified/truncated page. }
+  LArgoRoot := IncludeTrailingPathDelimiter(ARoot) + 'prov-manifest';
+  LArgo := PublishArgoAndEditIndex(LArgoRoot, 'edits-manifest', 'r1',
+    LRefFolds[0].Training, DefaultGraphEditOptions, LIdxPath, LIdx, LManifest);
+  try
+    if LManifest[1] = '0' then
+    begin
+      LWrongDigest := '1' + Copy(LManifest, 2, MaxInt);
+    end
+    else
+    begin
+      LWrongDigest := '0' + Copy(LManifest, 2, MaxInt);
+    end;
+    LBadStore := TGraphEditStore.Create(LIdxPath, LWrongDigest, 32);
+    try
+      Check(LBadStore.OpenStatus = gesIncompatible,
+        'Wrong manifest digest was not rejected at open');
+      Check(LBadStore.Propose(LArgo, LRefFolds[0].Prompts[0],
+        EmptyGraphEditMask, LProp) = gesIncompatible,
+        'Wrong manifest digest was not rejected at Propose');
+    finally
+      LBadStore.Free;
+    end;
+
+    { Flip 1 byte in rule/prompt payload (keeping header intact) and query
+      WITHOUT calling FullValidation: per-page SHA-256 must fail closed! }
+    LBytes := FileBytes(LIdxPath);
+    LTampPath := IncludeTrailingPathDelimiter(ARoot) + 'tamp-page.index';
+    LPayloadOff := Max(256, Length(LBytes) - 96);
+    if LPayloadOff >= Length(LBytes) - 48 then
+    begin
+      LPayloadOff := Length(LBytes) div 2;
+    end;
+    LBytes[LPayloadOff] := LBytes[LPayloadOff] xor $3C;
+    LOut := TFileStream.Create(LTampPath, fmCreate);
+    try
+      LOut.WriteBuffer(LBytes[0], Length(LBytes));
+    finally
+      LOut.Free;
+    end;
+    LBadStore := TGraphEditStore.Create(LTampPath, LManifest, 32);
+    try
+      Check((LBadStore.OpenStatus = gesDamaged) or
+        (LBadStore.Propose(LArgo, LRefFolds[0].Prompts[0], EmptyGraphEditMask,
+        LProp) = gesDamaged),
+        'Tampered payload page was not caught fail-closed');
+    finally
+      LBadStore.Free;
+    end;
+
+    { Truncated file must fail closed at open with gesDamaged. }
+    LBytes := FileBytes(LIdxPath);
+    LTruncPath := IncludeTrailingPathDelimiter(ARoot) + 'trunc-page.index';
+    LOut := TFileStream.Create(LTruncPath, fmCreate);
+    try
+      LOut.WriteBuffer(LBytes[0], Length(LBytes) div 2);
+    finally
+      LOut.Free;
+    end;
+    LBadStore := TGraphEditStore.Create(LTruncPath, LManifest, 32);
+    try
+      Check(LBadStore.OpenStatus = gesDamaged,
+        'Truncated edits.index did not fail closed with gesDamaged');
+    finally
+      LBadStore.Free;
+    end;
+  finally
+    LArgo.Free;
+  end;
+
+  { 4. Saturated anchors (2 of 4 families) and saturated rule eviction (8 of 32)
+    must stay order-invariant when training records are reversed. }
+  LSatTrain := nil;
+  LSatIslands := nil;
+  SetLength(LSatIslands, 1);
+  LSatIslands[0] := Default(TMuseIsland);
+  LSatIslands[0].Id := 1;
+  LSatIslands[0].Position.Placed := True;
+  LSatIslands[0].Spans := [
+    'aa', 'bb', 'cc', 'dd', '11', '22', '33', '44',
+    'AA', 'BB', 'CC', 'DD', '66', '77', '88', '99'
+  ];
+  for LPrefix in ['A', 'B', 'C', 'D'] do
+  begin
+    for LI := 0 to 3 do
+    begin
+      LK := StringOfChar(AnsiChar(Ord('a') + LI), 2);
+      LKO := StringOfChar(AnsiChar(Ord('A') + LI), 2);
+      for LJ := 0 to 3 do
+      begin
+        if (LPrefix in ['C', 'D']) and (LJ = 3) then
+        begin
+          Continue;
+        end;
+        LV := StringOfChar(AnsiChar(Ord('1') + LJ), 2);
+        LVO := StringOfChar(AnsiChar(Ord('6') + LJ), 2);
+        SetLength(LSatTrain, Length(LSatTrain) + 1);
+        LSatTrain[High(LSatTrain)] := LPrefix + ':' + LK + '+' + LV + '=>' +
+          LKO + '/' + LVO;
+      end;
+    end;
+  end;
+  SetLength(LSatRev, Length(LSatTrain));
+  for LI := 0 to High(LSatTrain) do
+  begin
+    LSatRev[LI] := LSatTrain[High(LSatTrain) - LI];
+  end;
+  LOpts := DefaultGraphEditOptions;
+  LOpts.MaxAnchors := 2;
+  LOpts.MaxRules := 8;
+  Check(LearnGraphEditIndex('edits-sat', 'r1', StringOfChar('b', 64),
+    LSatTrain, LSatIslands, LOpts, LSatIdxA), 'Sat learn A failed');
+  Check(LearnGraphEditIndex('edits-sat', 'r1', StringOfChar('b', 64),
+    LSatRev, LSatIslands, LOpts, LSatIdxB), 'Sat learn B failed');
+  Check((LSatIdxA.Stats.AnchorCount = 2) and
+    (LSatIdxA.Stats.PrunedAnchors = 2) and
+    (LSatIdxA.Stats.RuleCount = 8) and
+    (LSatIdxA.Stats.PrunedRules > 0),
+    'Saturation controls did not exercise anchor and rule pruning');
+  Check((LSatIdxA.Stats.AnchorCount = LSatIdxB.Stats.AnchorCount) and
+    (LSatIdxA.Stats.PrunedAnchors = LSatIdxB.Stats.PrunedAnchors) and
+    (LSatIdxA.Stats.RuleCount = LSatIdxB.Stats.RuleCount) and
+    (LSatIdxA.Stats.PrunedRules = LSatIdxB.Stats.PrunedRules),
+    'Reordered input changed saturated anchor/rule pruning counts');
+  for LRuleIdx := 0 to High(LSatIdxA.Rules) do
+  begin
+    Check((LSatIdxA.Rules[LRuleIdx].AnchorId =
+      LSatIdxB.Rules[LRuleIdx].AnchorId) and
+      (LSatIdxA.Rules[LRuleIdx].SrcSlot = LSatIdxB.Rules[LRuleIdx].SrcSlot) and
+      (LSatIdxA.Rules[LRuleIdx].DstSlot = LSatIdxB.Rules[LRuleIdx].DstSlot) and
+      (LSatIdxA.Rules[LRuleIdx].ConditionSpan =
+      LSatIdxB.Rules[LRuleIdx].ConditionSpan) and
+      (LSatIdxA.Rules[LRuleIdx].TargetOutputSpan =
+      LSatIdxB.Rules[LRuleIdx].TargetOutputSpan) and
+      (LSatIdxA.Rules[LRuleIdx].Support = LSatIdxB.Rules[LRuleIdx].Support),
+      'Reordered input changed surviving rules under saturation');
+  end;
+  WriteLn('Collection provenance (>64), manifest binding, fail-closed pages ' +
+    '& saturated reordering: OK');
+end;
+
 procedure CheckBoundedScaling(const ARoot: String);
 const
   CRowCounts: array[0..2] of Integer = (25, 50, 100);
@@ -1175,10 +1546,25 @@ begin
           LProp.ReadStats.WarmBytesRead);
       end;
       Check(LWarmBytes = 0, 'Scale warm replay read non-zero disk bytes');
+      Check(LStore.FullValidation(LErr) and LStore.LastValidationStats.Passed,
+        'Scale FullValidation failed: ' + LErr);
+      Check((LStore.Stats.AnchorLiteralBytes > 0) and
+        (LStore.Stats.RuleSpanBytes > 0) and
+        (LStore.Stats.UniqueRuleSpanBytes > 0) and
+        (LStore.Stats.UniqueRuleSpanBytes <= LStore.Stats.RuleSpanBytes) and
+        (LStore.Stats.PageHashBytes > 0) and
+        (LStore.LastValidationStats.BytesRead = LStore.Stats.IndexBytes),
+        'Scale storage or validation accounting incomplete');
       WriteLn('scale records=', Length(LTrain), ' islands=', Length(LIslands),
         ' learn-ms=', LLearnMs, ' query-ms=', LQueryMs,
         ' rules=', LIdx.Stats.RuleCount,
         ' index-bytes=', LStore.Stats.IndexBytes,
+        ' lit-bytes=', LStore.Stats.AnchorLiteralBytes,
+        ' span-bytes=', LStore.Stats.RuleSpanBytes,
+        ' unique-span-bytes=', LStore.Stats.UniqueRuleSpanBytes,
+        ' page-hash-bytes=', LStore.Stats.PageHashBytes,
+        ' val-bytes=', LStore.LastValidationStats.BytesRead,
+        ' val-ms=', LStore.LastValidationStats.WallMs,
         ' cold-bytes=', LColdBytes, ' warm-bytes=', LWarmBytes,
         ' active-islands=', LActiveTotal,
         ' exact=', LHits, '/', Length(LHeldPrompts));
@@ -1253,6 +1639,7 @@ begin
     CheckRelabelingAndOrderStability(LRoot);
     CheckIncrementalRevisionsAndCorruption(LRoot);
     CheckDiscoveryLimits(LRoot);
+    CheckProvenanceAndSaturationControls(LRoot);
     CheckBoundedScaling(LRoot);
     WriteLn('PASS Muse bounded disk-backed graph-edit index');
   finally

@@ -527,16 +527,27 @@ begin
     (ALeft.StepPos = ARight.StepPos);
 end;
 
+function HasTailBytes(const AText, ATail: RawByteString): Boolean;
+begin
+  Result := (Length(ATail) > 0) and (Length(ATail) <= Length(AText)) and
+    CompareMem(@AText[Length(AText) - Length(ATail) + 1], @ATail[1],
+    Length(ATail));
+end;
+
 function HasActiveRunEvidence(const AActive: TActivation;
-  const ARun: RawByteString): Boolean;
+  const AFullText, AValue, ARun: RawByteString): Boolean;
 var
   LCloud: TMuseCloud;
+  LCov: RawByteString;
+  LHyp: TCloudHypothesis;
   LIsland: TMuseIsland;
   LLink: TIslandLink;
   LSpan: RawByteString;
+  LStreamEnd: Integer;
+  LTrans: RawByteString;
 begin
   Result := False;
-  if ARun = '' then
+  if (ARun = '') or not HasTailBytes(AFullText, ARun) then
   begin
     Exit;
   end;
@@ -544,7 +555,7 @@ begin
   begin
     for LSpan in LIsland.Spans do
     begin
-      if (Length(LSpan) >= Length(ARun)) and (Pos(ARun, LSpan) > 0) then
+      if (Length(LSpan) >= Length(ARun)) and HasTailBytes(AFullText, LSpan) then
       begin
         Exit(True);
       end;
@@ -552,10 +563,36 @@ begin
     for LLink in LIsland.Links do
     begin
       if (LLink.Support > 0) and
-        (Length(LLink.Cue) + Length(LLink.Value) >= Length(ARun)) and
-        (Pos(ARun, LLink.Cue + LLink.Value) > 0) then
+        (Length(LLink.Cue) + Length(LLink.Value) >= Length(ARun)) then
       begin
-        Exit(True);
+        LTrans := LLink.Cue + LLink.Value;
+        if HasTailBytes(AFullText, LTrans) then
+        begin
+          Exit(True);
+        end;
+      end;
+    end;
+  end;
+  LStreamEnd := Length(AFullText) - Length(AValue);
+  for LHyp in AActive.Clouds.Hypotheses do
+  begin
+    if not (LHyp.Cause in [ccPrompt, ccOutput]) or
+      (LHyp.EndOffset <> LStreamEnd) or (LHyp.MatchedBytes <= 0) then
+    begin
+      Continue;
+    end;
+    for LCloud in AActive.Clouds.Clouds do
+    begin
+      if (LCloud.Id = LHyp.CloudId) and
+        (LCloud.Kind in [ckSequence, ckHybrid]) and
+        (Length(LCloud.Sequence) >= LHyp.MatchedBytes + Length(AValue)) and
+        (Copy(LCloud.Sequence, LHyp.MatchedBytes + 1, Length(AValue)) = AValue) then
+      begin
+        LCov := Copy(LCloud.Sequence, 1, LHyp.MatchedBytes + Length(AValue));
+        if (Length(LCov) >= Length(ARun)) and HasTailBytes(LCov, ARun) then
+        begin
+          Exit(True);
+        end;
       end;
     end;
   end;
@@ -563,7 +600,7 @@ begin
   begin
     if (LCloud.Kind in [ckSequence, ckHybrid]) and
       (Length(LCloud.Sequence) >= Length(ARun)) and
-      (Pos(ARun, LCloud.Sequence) > 0) then
+      HasTailBytes(AFullText, LCloud.Sequence) then
     begin
       Exit(True);
     end;
@@ -647,7 +684,7 @@ begin
     end;
     LRun := Copy(AFullText, LFullLen - LCopies * LPeriod + 1,
       LCopies * LPeriod);
-    if HasActiveRunEvidence(AActive, LRun) then
+    if HasActiveRunEvidence(AActive, AFullText, ANode.Value, LRun) then
     begin
       Continue;
     end;

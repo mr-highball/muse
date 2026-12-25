@@ -2096,6 +2096,78 @@ begin
   finally
     LReader.Free;
   end;
+
+  { Unrelated-active-run negative controls: an active span or transition
+    containing a repeated run in an earlier prompt prefix or prior history
+    frame must NOT sustain an unrelated ungrounded 1-byte or 3-byte loop. }
+  LModel := Default(TMuseModel);
+  SetLength(LModel.Islands, 4);
+  LModel.Islands[0].Id := 1;
+  LModel.Islands[0].Spans := ['==='];
+  LModel.Islands[1].Id := 2;
+  LModel.Islands[1].Spans := ['='];
+  LModel.Islands[2].Id := 3;
+  LModel.Islands[2].Spans := ['ref:'];
+  LModel.Islands[3].Id := 4;
+  LModel.Islands[3].Spans := ['ref:========'];
+  AddSyntheticLink(LModel.Islands[0], 2, '=', 80, 0, 0);
+  AddSyntheticLink(LModel.Islands[2], 4, '========', 50, 0, 50);
+  LReader := TMemoryModelReader.Create('unrel-1b-ctrl', 'v1', LModel, 16);
+  try
+    LOptions := DefaultGenerationOptions;
+    LOptions.MaxBytes := 16;
+    LOptions.MaxRounds := 16;
+    LReply := Generate(LReader, 'ref:|loop:===', nil, LOptions);
+    Check(LReply.HasCandidate and (LReply.Reason = grRepeated) and
+      (LReply.Output = '='),
+      'Unrelated active prefix extended 1-byte loop: ' +
+      String(LReply.Output));
+    LReply := Generate(LReader, 'loop:===', ['ref:'], LOptions);
+    Check(LReply.HasCandidate and (LReply.Reason = grRepeated) and
+      (LReply.Output = '='),
+      'Unrelated active history extended 1-byte loop: ' +
+      String(LReply.Output));
+  finally
+    LReader.Free;
+  end;
+
+  LModel := Default(TMuseModel);
+  SetLength(LModel.Islands, 6);
+  LModel.Islands[0].Id := 1;
+  LModel.Islands[0].Spans := ['S'];
+  LModel.Islands[1].Id := 2;
+  LModel.Islands[1].Spans := ['a'];
+  LModel.Islands[2].Id := 3;
+  LModel.Islands[2].Spans := ['b'];
+  LModel.Islands[3].Id := 4;
+  LModel.Islands[3].Spans := ['c'];
+  LModel.Islands[4].Id := 5;
+  LModel.Islands[4].Spans := ['doc:'];
+  LModel.Islands[5].Id := 6;
+  LModel.Islands[5].Spans := ['doc:abcabcabc'];
+  AddSyntheticLink(LModel.Islands[0], 2, 'a', 10, 0, 0);
+  AddSyntheticLink(LModel.Islands[1], 3, 'b', 10, 0, 0);
+  AddSyntheticLink(LModel.Islands[2], 4, 'c', 10, 0, 0);
+  AddSyntheticLink(LModel.Islands[3], 2, 'a', 10, 0, 0);
+  AddSyntheticLink(LModel.Islands[4], 6, 'abcabcabc', 10, 0, 10);
+  LReader := TMemoryModelReader.Create('unrel-3b-ctrl', 'v1', LModel, 16);
+  try
+    LOptions := DefaultGenerationOptions;
+    LOptions.MaxBytes := 16;
+    LOptions.MaxRounds := 16;
+    LReply := Generate(LReader, 'doc:|S', nil, LOptions);
+    Check(LReply.HasCandidate and (LReply.Reason = grRepeated) and
+      (LReply.Output = 'abc'),
+      'Unrelated active prefix extended 3-byte loop: ' +
+      String(LReply.Output));
+    LReply := Generate(LReader, 'S', ['doc:'], LOptions);
+    Check(LReply.HasCandidate and (LReply.Reason = grRepeated) and
+      (LReply.Output = 'abc'),
+      'Unrelated active history extended 3-byte loop: ' +
+      String(LReply.Output));
+  finally
+    LReader.Free;
+  end;
 end;
 
 procedure CheckFramedCloudContinueStop(const ARoot: String);
