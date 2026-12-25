@@ -1,10 +1,12 @@
-# Muse native service and built-in accounts (M13)
+# Muse native service, accounts and harness API (M13–M19)
 
-The M13 service wraps `muse.model`, `muse.clouds`, `muse.generation` and
-`muse.context` over pinned Argo v2 and v3 readers behind built-in accounts,
-owner-scoped conversations, an atomic single-file store and an explicit
-loopback HTTP wire contract. The planned Nyx browser UI will consume the
-service API. Only the native process needs access to Argo storage.
+The Muse native service wraps `muse.model`, `muse.clouds`, `muse.generation`,
+`muse.context` and `muse.revisions` over pinned Argo v2 and v3 readers behind
+built-in accounts, owner-scoped multi-chat workspaces, contextual branching,
+admin source collections, durable learning jobs, release controls, an atomic
+single-file store and an explicit loopback HTTP wire contract. The same-origin
+Nyx browser harness (`docs/browser.md`) consumes this API directly; only the
+native process accesses Argo storage.
 
 ## Architecture and dependency boundary
 
@@ -14,20 +16,24 @@ service API. Only the native process needs access to Argo storage.
   `/dev/urandom` on POSIX), SHA-256 session token digests and constant-time
   comparisons.
 - `src/muse.service.store.pas` — single-transaction durable binary store
-  (`MUSESVC1` + trailing SHA-256 integrity envelope), protected by an OS file
-  lease (`muse.lifecycle.lock`) and atomic temp-file + flush + replace writes.
+  (`MUSESVC1` Format 3 + trailing SHA-256 integrity envelope), protected by an
+  OS file lease (`muse.lifecycle.lock`) and atomic temp-file + flush + replace
+  writes.
 - `src/muse.service.pas` — `TMuseService` core implementing accounts, roles,
   session invalidation, per-model manager/Argo root registration, owner-scoped
-  branches and turns, atomic turn commit with idempotent `request_id`, lossless
-  v3/v4/v5 checkpoint import/export and admin orphan-pin recovery. Free of HTTP,
-  UI and WFC imports.
+  branches/search/pagination/archive/delete, contextual cross-revision/model
+  branching, atomic turn commit with idempotent `request_id`, lossless
+  v3/v4/v5 checkpoint import/export, admin source collections, durable
+  background learning jobs, guarded release controls and orphan-pin recovery.
+  Free of HTTP, UI and WFC imports.
 - `src/muse.service.http.pas` — `TMuseServiceHttpHandler`,
   `TMuseServiceHttpServer` and `TMuseServiceHttpClient` implementing the
-  loopback JSON + Base64 wire contract. Only `src/argo.remote.server.pas` and
+  loopback JSON + Base64 wire contract and optional same-origin static
+  `WebRoot` hosting. Only `src/argo.remote.server.pas` and
   `src/muse.service.http.pas` are allowed to import `httpdefs`/`fphttpserver`
   under `src/`.
 - `tools/muse.serviced.lpr` — standalone loopback HTTP service daemon binding
-  strictly to `127.0.0.1`.
+  strictly to `127.0.0.1`, with optional `--web-root <dir>` static hosting.
 
 ## Security, accounts and ownership
 
@@ -54,10 +60,24 @@ service API. Only the native process needs access to Argo storage.
    bearer token digests, Argo peer credentials and local filesystem paths
    (`ServiceRoot`, `ManagerRoot`, `ArgoRoot`) stay strictly server-side and are
    never emitted on the wire.
-6. **Loopback transport.** `TMuseServiceHttpServer` and `muse.serviced` bind
-   only to `127.0.0.1`. `TMuseServiceHttpClient` accepts only
-   `http://127.0.0.1:<port>` or `http://localhost:<port>`, disables HTTP
-   redirects and enforces bounded response streams.
+6. **Loopback transport and same-origin static hosting.**
+   `TMuseServiceHttpServer` and `muse.serviced` bind only to `127.0.0.1`.
+   `TMuseServiceHttpClient` accepts only `http://127.0.0.1:<port>` or
+   `http://localhost:<port>`, disables HTTP redirects and enforces bounded
+   response streams. When `--web-root <dir>` (or `WebRoot`) is configured,
+   non-`/v1/*` `GET` requests serve static browser assets from that directory
+   without requiring `X-Muse-Protocol`, while `/v1/*` routes always enforce
+   `X-Muse-Protocol: 1`. Static resolution rejects `..`, `\`, `%2e`, `%5c`,
+   `%2f`, `%00`, hidden dotfiles, symlinks/reparse points, files over 16 MiB
+   and non-allowlisted extensions (`.html`, `.js`, `.css`, `.svg`, `.json`,
+   `.png`, `.ico`, `.txt`, `.map`) with `404 Not Found`. Every static response
+   sends:
+   - `Content-Security-Policy: default-src 'self'; script-src 'self';
+     style-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'`
+   - `X-Content-Type-Options: nosniff`
+   - `Cache-Control: no-store`
+   - `Referrer-Policy: no-referrer`
+   - `X-Frame-Options: DENY`
 
 ## Wire protocol and binary framing
 
@@ -114,14 +134,39 @@ nonnegative integer `byte_length` (or `reply_byte_length`).
 | `POST` | `/v1/admin/models` | Admin | Register `(model_id, manager_root, argo_root)` |
 | `POST` | `/v1/admin/pins/recover` | Admin | Audited orphan-pin recovery and reconciliation |
 | `GET` | `/v1/models` | Bearer | List registered models and revision IDs (no paths) |
-| `POST` | `/v1/branches` | Bearer | Create an owner-scoped conversation branch |
-| `GET` | `/v1/branches` | Bearer | List caller-owned branches only |
+| `POST` | `/v1/branches` | Bearer | Create branch (`model_id`, `revision_id`, opt `title`) |
+| `GET` | `/v1/branches` | Bearer | List/search owned chats (`?q=`, `?include_archived=1`) |
 | `POST` | `/v1/branches/get` | Bearer | Fetch one caller-owned branch (`branch_id`) |
-| `POST` | `/v1/branches/turns` | Bearer | List turns in one caller-owned branch |
-| `POST` | `/v1/turns/get` | Bearer | Fetch one caller-owned turn, graph and diagnostics |
-| `POST` | `/v1/generate` | Bearer | Run pinned Argo v2/v3 start, continue or rebind |
+| `POST` | `/v1/branches/turns` | Bearer | Paginate turns (`offset`, `limit`, `total`) |
+| `POST` | `/v1/branches/<id>/rename` | Bearer | Rename an owned branch (`title`) |
+| `POST` | `/v1/branches/<id>/archive` | Bearer | Archive or restore an owned branch |
+| `POST` | `/v1/branches/<id>/delete` | Bearer | Soft-delete branch (preserves child turns) |
+| `POST` | `/v1/branches/fork` | Bearer | Fork owned turn onto target model/revision |
+| `POST` | `/v1/turns/get` | Bearer | Fetch one owned turn, graph and diagnostics |
+| `GET` | `/v1/turns/<id>/checkpoint` | Bearer | Export owned turn checkpoint by path ID |
+| `POST` | `/v1/generate` | Bearer | Run pinned Argo v2/v3 start/continue/rebind |
 | `POST` | `/v1/checkpoints/import` | Bearer | Import validated Context v3/v4/v5 checkpoint |
-| `POST` | `/v1/checkpoints/export` | Bearer | Export lossless checkpoint by `turn_id`/`graph_ref` |
+| `POST` | `/v1/checkpoints/export` | Bearer | Export checkpoint by `turn_id`/`graph_ref` |
+| `POST` | `/v1/admin/collections` | Admin | Create source collection (`model_id`, `name`) |
+| `GET` | `/v1/admin/collections` | Admin | List collections (optional `?model_id=`) |
+| `GET` | `/v1/admin/collections/<id>` | Admin | Fetch one source collection and its items |
+| `POST` | `/v1/admin/collections/<id>/uploads/start` | Admin | Start chunked upload |
+| `POST` | `/v1/admin/collections/<id>/uploads/<uid>/chunk` | Admin | Append B64 chunk |
+| `POST` | `/v1/admin/collections/<id>/uploads/<uid>/finish` | Admin | Finalize SHA-256 |
+| `POST` | `/v1/admin/collections/<id>/sources/remove` | Admin | Remove collection source |
+| `POST` | `/v1/admin/collections/<id>/diff` | Admin | Diff collection vs `base_revision` |
+| `POST` | `/v1/admin/collections/<id>/selections` | Admin | Freeze immutable selection (no job) |
+| `GET` | `/v1/admin/selections` | Admin | List frozen selections (`?model_id=`) |
+| `GET` | `/v1/admin/selections/<id>` | Admin | Fetch one immutable frozen selection |
+| `POST` | `/v1/admin/jobs` | Admin | Start learning job (`rebuild`/`incremental`) |
+| `GET` | `/v1/admin/jobs` | Admin | List learning jobs (optional `?model_id=`) |
+| `GET` | `/v1/admin/jobs/<id>` | Admin | Poll job status, timings and build stats |
+| `POST` | `/v1/admin/jobs/<id>/cancel` | Admin | Cancel a queued or running learning job |
+| `GET` | `/v1/admin/models/<m>/revisions` | Admin | List revisions, validation and pins |
+| `POST` | `/v1/admin/models/<m>/publish` | Admin | Guarded CAS publish (`expected_default`) |
+| `POST` | `/v1/admin/models/<m>/rollback` | Admin | Guarded CAS rollback (`expected_default`) |
+| `POST` | `/v1/admin/models/<m>/collect` | Admin | Collect unreferenced model artifacts |
+| `GET` | `/v1/admin/models/<m>/audit` | Admin | List durable release/collect audit entries |
 
 ## Outcome, atomicity and durability
 
@@ -179,16 +224,43 @@ Generation outcomes follow the
   completion-audit flush failure after pin deletion returns HTTP `500` with
   `outcome: "removed_pending_audit"` until retried and reconciled.
 
+- **Workspace lifecycle, search and lineage (M15–M16).** Listing, searching
+  (`?q=`, `?include_archived=1`) and turn pagination (`offset`, `limit`,
+  `total`) read only the service metadata store without opening Argo packs.
+  `GET /v1/branches` omits archived chats unless `include_archived=1` is set.
+  Deleting a parent branch hides it from direct access and search while
+  preserving inherited turns and revision pins for any surviving child branch.
+  `POST /v1/branches/fork` binds a new branch from an owned turn onto a target
+  model/revision with strict `byte_length` validation, idempotent `request_id`
+  replay and fail-closed aborts that leave zero partial branches on error.
+- **Collections, durable jobs and release controls (M17–M19).** All
+  `/v1/admin/collections*`, `/v1/admin/selections*`, `/v1/admin/jobs*` and
+  `/v1/admin/models/<m>/*` routes require administrator privileges and return
+  `403 Forbidden` to ordinary users. Chunked uploads validate `byte_length`
+  per chunk and SHA-256 at finish, honoring `reserved_for_eval` exclusion
+  across diffs, immutable frozen selections and training jobs. Learning jobs
+  record separate `learn_ms`, `persist_ms`, `validate_ms`, `peak_memory_bytes`
+  and `TRevisionBuildStats`, and never alter the published default revision.
+  `publish` and `rollback` enforce `expected_default` CAS (returning `409
+  Conflict` with `current_default` and `audit` on stale default), and
+  `collect` prunes unreferenced candidates while protecting the default, live
+  chats, archived chats, surviving child ancestor lineages, active jobs and
+  active Argo pins.
+
 ### Service state compatibility
 
-The file keeps its `MUSESVC1` magic. Format 2 adds a signature of the
-original generation request per turn. The reader accepts format 1 and
-upgrades on the next successful write. A format 1 turn keeps its prior
-snapshot bytes and can be read and exported. Its original selectors and
-operation cannot be reconstructed reliably. Reuse of that request ID
-returns a conflict. Read the saved turn before starting another action.
-Older daemons cannot open upgraded state. Back up the stopped service's
-state before upgrading if rollback is needed. The HTTP protocol stays at 1.
+The file keeps its `MUSESVC1` magic. Format 2 added a signature of the
+original generation request per turn, and Format 3 adds M15 branch metadata
+(`title`, `archived`, `deleted`, `parent_branch_id`, `fork_parent_turn_id`,
+`updated_utc`) plus M17–M19 source collections, upload staging metadata,
+frozen selections, durable learning jobs and release audit entries. The reader
+accepts Formats 1 and 2 cleanly and upgrades to Format 3 on the next
+successful write. A format 1 turn keeps its prior snapshot bytes and can be
+read and exported. Its original selectors and operation cannot be
+reconstructed reliably. Reuse of that request ID returns a conflict. Read the
+saved turn before starting another action. Older daemons cannot open upgraded
+state. Back up the stopped service's state before upgrading if rollback is
+needed. The HTTP protocol stays at 1.
 
 Each transaction currently reads and rewrites a complete state file.
 The writer rejects a replacement over 128 MiB including its checksum or
@@ -316,17 +388,18 @@ Content-Type: application/json; charset=utf-8
 }
 ```
 
-## Running the CLI daemon and M13 acceptance test
+## Running the CLI daemon and service tests
 
 ```powershell
-# Run the full M13 acceptance suite (compiles muse.serviced and tests Win32/Win64)
-./build.ps1 -Rebuild -Tests accounts
-./build.ps1 -Rebuild -Win64 -Tests accounts
+# Run the M13 accounts and M15-M19 harness suites (Win32 and Win64)
+./build.ps1 -Rebuild -Tests accounts,harness
+./build.ps1 -Rebuild -Win64 -Tests accounts,harness
 
-# Start the loopback daemon directly
+# Start the loopback daemon with same-origin browser UI hosting
 ./build/native/3.3.1/x86_64-win64/bin/muse.serviced.exe `
   --root E:\muse-service-data `
   --port 45101 `
+  --web-root build/browser `
   --bootstrap-admin admin `
   --bootstrap-password-file E:\secrets\admin-bootstrap.txt
 ```

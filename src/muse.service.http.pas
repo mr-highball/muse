@@ -22,6 +22,7 @@ uses
   muse.generation,
   muse.lookup,
   muse.model,
+  muse.revisions,
   muse.service,
   muse.service.store;
 
@@ -29,6 +30,10 @@ const
   MuseServiceProtocolVersion = 1;
   MuseServiceHeaderProtocol = 'X-Muse-Protocol';
   MuseServiceMaxBodyBytes = 32 * 1024 * 1024;
+  MuseServiceMaxStaticBytes = 16 * 1024 * 1024;
+  MuseServiceStaticCsp =
+    'default-src ''self''; script-src ''self''; style-src ''self''; ' +
+    'connect-src ''self''; object-src ''none''; base-uri ''none''';
 
 type
   TMuseServiceHttpHandler = class
@@ -37,11 +42,16 @@ type
     FMaxBodyBytes: Integer;
     FOwnsService: Boolean;
     FService: TMuseService;
+    FWebRoot: String;
+    procedure SetWebRoot(const AValue: String);
     function ExtractBearerToken(const AAuthorization: String): String;
     procedure SendJson(const AResponse: TFPHTTPConnectionResponse;
       const AHttpCode: Integer; const AJsonText: String);
     procedure SendError(const AResponse: TFPHTTPConnectionResponse;
       const AStatus: TServiceStatus; const AMessage: String);
+    procedure SendStaticNotFound(const AResponse: TFPHTTPConnectionResponse);
+    procedure HandleStaticAsset(const ARequest: TFPHTTPConnectionRequest;
+      const AResponse: TFPHTTPConnectionResponse);
     function ParseBodyObject(const ARequest: TFPHTTPConnectionRequest;
       const AResponse: TFPHTTPConnectionResponse;
       out ABody: TObject): Boolean;
@@ -90,6 +100,71 @@ type
     procedure HandleRecoverOrphanPin(
       const ARequest: TFPHTTPConnectionRequest;
       const AResponse: TFPHTTPConnectionResponse);
+    procedure HandleRenameBranch(const ARequest: TFPHTTPConnectionRequest;
+      const AResponse: TFPHTTPConnectionResponse; const ABranchId: String);
+    procedure HandleArchiveBranch(const ARequest: TFPHTTPConnectionRequest;
+      const AResponse: TFPHTTPConnectionResponse; const ABranchId: String);
+    procedure HandleDeleteBranch(const ARequest: TFPHTTPConnectionRequest;
+      const AResponse: TFPHTTPConnectionResponse; const ABranchId: String);
+    procedure HandleExportTurnCheckpointGet(
+      const ARequest: TFPHTTPConnectionRequest;
+      const AResponse: TFPHTTPConnectionResponse; const ATurnId: String);
+    procedure HandleForkBranch(const ARequest: TFPHTTPConnectionRequest;
+      const AResponse: TFPHTTPConnectionResponse);
+    procedure HandleCreateCollection(const ARequest: TFPHTTPConnectionRequest;
+      const AResponse: TFPHTTPConnectionResponse);
+    procedure HandleListCollections(const ARequest: TFPHTTPConnectionRequest;
+      const AResponse: TFPHTTPConnectionResponse);
+    procedure HandleGetCollection(const ARequest: TFPHTTPConnectionRequest;
+      const AResponse: TFPHTTPConnectionResponse;
+      const ACollectionId: String);
+    procedure HandleStartSourceUpload(
+      const ARequest: TFPHTTPConnectionRequest;
+      const AResponse: TFPHTTPConnectionResponse;
+      const ACollectionId: String);
+    procedure HandleAppendSourceChunk(
+      const ARequest: TFPHTTPConnectionRequest;
+      const AResponse: TFPHTTPConnectionResponse;
+      const ACollectionId, AUploadId: String);
+    procedure HandleFinishSourceUpload(
+      const ARequest: TFPHTTPConnectionRequest;
+      const AResponse: TFPHTTPConnectionResponse;
+      const ACollectionId, AUploadId: String);
+    procedure HandleRemoveCollectionSource(
+      const ARequest: TFPHTTPConnectionRequest;
+      const AResponse: TFPHTTPConnectionResponse;
+      const ACollectionId: String);
+    procedure HandleDiffCollection(const ARequest: TFPHTTPConnectionRequest;
+      const AResponse: TFPHTTPConnectionResponse;
+      const ACollectionId: String);
+    procedure HandleFreezeSelection(const ARequest: TFPHTTPConnectionRequest;
+      const AResponse: TFPHTTPConnectionResponse;
+      const ACollectionId: String);
+    procedure HandleListSelections(const ARequest: TFPHTTPConnectionRequest;
+      const AResponse: TFPHTTPConnectionResponse);
+    procedure HandleGetSelection(const ARequest: TFPHTTPConnectionRequest;
+      const AResponse: TFPHTTPConnectionResponse; const ASelectionId: String);
+    procedure HandleStartLearningJob(const ARequest: TFPHTTPConnectionRequest;
+      const AResponse: TFPHTTPConnectionResponse);
+    procedure HandleListLearningJobs(const ARequest: TFPHTTPConnectionRequest;
+      const AResponse: TFPHTTPConnectionResponse);
+    procedure HandleGetLearningJob(const ARequest: TFPHTTPConnectionRequest;
+      const AResponse: TFPHTTPConnectionResponse; const AJobId: String);
+    procedure HandleCancelLearningJob(
+      const ARequest: TFPHTTPConnectionRequest;
+      const AResponse: TFPHTTPConnectionResponse; const AJobId: String);
+    procedure HandleListModelRevisions(
+      const ARequest: TFPHTTPConnectionRequest;
+      const AResponse: TFPHTTPConnectionResponse; const AModelId: String);
+    procedure HandlePublishRevision(const ARequest: TFPHTTPConnectionRequest;
+      const AResponse: TFPHTTPConnectionResponse; const AModelId: String);
+    procedure HandleRollbackRevision(const ARequest: TFPHTTPConnectionRequest;
+      const AResponse: TFPHTTPConnectionResponse; const AModelId: String);
+    procedure HandleCollectModelArtifacts(
+      const ARequest: TFPHTTPConnectionRequest;
+      const AResponse: TFPHTTPConnectionResponse; const AModelId: String);
+    procedure HandleListReleaseAudit(const ARequest: TFPHTTPConnectionRequest;
+      const AResponse: TFPHTTPConnectionResponse; const AModelId: String);
   public
     constructor Create(const AService: TMuseService;
       const AOwnsService: Boolean = False);
@@ -99,6 +174,7 @@ type
       var AResponse: TFPHTTPConnectionResponse);
     property MaxBodyBytes: Integer read FMaxBodyBytes write FMaxBodyBytes;
     property Service: TMuseService read FService;
+    property WebRoot: String read FWebRoot write SetWebRoot;
   end;
 
   TMuseServiceHttpServer = class
@@ -110,6 +186,8 @@ type
     FThread: TThread;
     function GetBaseURL: String;
     function GetService: TMuseService;
+    function GetWebRoot: String;
+    procedure SetWebRoot(const AValue: String);
   public
     constructor Create(const AService: TMuseService; const APort: Word;
       const AOwnsService: Boolean = False);
@@ -122,6 +200,7 @@ type
     property Handler: TMuseServiceHttpHandler read FHandler;
     property Port: Word read FPort;
     property Service: TMuseService read GetService;
+    property WebRoot: String read GetWebRoot write SetWebRoot;
   end;
 
   TMuseServiceHttpClient = class
@@ -137,6 +216,8 @@ type
   public
     constructor Create(const ABaseURL: String);
     function Health(out AProtocol: Integer; out AError: String): Boolean;
+    function RawGet(const APath: String; out AHttpCode: Integer;
+      out AHeaders, ABody, AError: String): Boolean;
     function RawJsonRequest(const AMethod, APath, AToken, ABodyJson: String;
       out AHttpCode: Integer; out AResponseBody, AError: String): Boolean;
     function BootstrapAdmin(const AUsername, APassword: String;
@@ -188,6 +269,82 @@ type
     function RecoverOrphanPin(const AAdminToken, AModelId, APinToken,
       AReason: String; out AOutcome: TArgoRecoveryOutcome;
       out AError: String): TServiceStatus;
+    function RenameBranch(const AToken, ABranchId, ATitle: String;
+      out ABranch: TServiceBranchInfo; out AError: String): TServiceStatus;
+    function ArchiveBranch(const AToken, ABranchId: String;
+      const AArchived: Boolean; out ABranch: TServiceBranchInfo;
+      out AError: String): TServiceStatus;
+    function DeleteBranch(const AToken, ABranchId: String;
+      out AError: String): TServiceStatus;
+    function SearchBranches(const AToken, AQuery: String;
+      const AIncludeArchived: Boolean; out ABranches: TServiceBranchInfos;
+      out AError: String): TServiceStatus;
+    function ListBranchTurnsPaged(const AToken, ABranchId: String;
+      const AOffset, ALimit: Integer; out ATurns: TServiceTurnInfos;
+      out ATotal: Integer; out AError: String): TServiceStatus;
+    function ForkBranchFromTurn(const AToken: String;
+      const ARequest: TServiceForkRequest; out ABranch: TServiceBranchInfo;
+      out AResponse: TServiceGenerateResponse): TServiceStatus;
+    function CreateCollection(const AAdminToken, AModelId, AName: String;
+      out ACollection: TServiceCollection;
+      out AError: String): TServiceStatus;
+    function ListCollections(const AAdminToken, AModelId: String;
+      out ACollections: TServiceCollections;
+      out AError: String): TServiceStatus;
+    function GetCollection(const AAdminToken, ACollectionId: String;
+      out ACollection: TServiceCollection;
+      out AError: String): TServiceStatus;
+    function StartSourceUpload(const AAdminToken, ACollectionId, ADisplayName,
+      AContributionId: String; const AExpectedBytes: Int64;
+      const AReservedForEval: Boolean; out AUploadId,
+      AError: String): TServiceStatus;
+    function AppendSourceChunk(const AAdminToken, ACollectionId,
+      AUploadId: String; const AChunkBytes: TBytes;
+      const ADeclaredLen: Int64; out AReceivedBytes: Int64;
+      out AError: String): TServiceStatus;
+    function FinishSourceUpload(const AAdminToken, ACollectionId,
+      AUploadId: String; out AItem: TServiceSourceItem;
+      out AError: String): TServiceStatus;
+    function RemoveCollectionSource(const AAdminToken, ACollectionId,
+      AContributionId: String; out AError: String): TServiceStatus;
+    function DiffCollection(const AAdminToken, ACollectionId,
+      ABaseRevision: String; out ADiff: TServiceCollectionDiff;
+      out AError: String): TServiceStatus;
+    function FreezeSelection(const AAdminToken, ACollectionId,
+      ABaseRevision: String; out ASelection: TServiceSelection;
+      out AError: String): TServiceStatus;
+    function GetSelection(const AAdminToken, ASelectionId: String;
+      out ASelection: TServiceSelection;
+      out AError: String): TServiceStatus;
+    function ListSelections(const AAdminToken, AModelId: String;
+      out ASelections: TServiceSelections;
+      out AError: String): TServiceStatus;
+    function StartLearningJob(const AAdminToken: String;
+      const ARequest: TServiceJobRequest; out AJob: TServiceLearningJob;
+      out AError: String): TServiceStatus;
+    function ListLearningJobs(const AAdminToken, AModelId: String;
+      out AJobs: TServiceLearningJobs; out AError: String): TServiceStatus;
+    function GetLearningJob(const AAdminToken, AJobId: String;
+      out AJob: TServiceLearningJob; out AError: String): TServiceStatus;
+    function CancelLearningJob(const AAdminToken, AJobId: String;
+      out AJob: TServiceLearningJob; out AError: String): TServiceStatus;
+    function ListModelRevisions(const AAdminToken, AModelId: String;
+      out ADefaultRevision: String; out ARevisions: TServiceModelRevisionInfos;
+      out AError: String): TServiceStatus;
+    function PublishRevision(const AAdminToken, AModelId, AExpectedDefault,
+      ATargetRevision, AReason: String; out ACurrentDefault: String;
+      out AAuditEntry: TServiceReleaseAuditEntry;
+      out AError: String): TServiceStatus;
+    function RollbackRevision(const AAdminToken, AModelId, AExpectedDefault,
+      ATargetRevision, AReason: String; out ACurrentDefault: String;
+      out AAuditEntry: TServiceReleaseAuditEntry;
+      out AError: String): TServiceStatus;
+    function CollectModelArtifacts(const AAdminToken, AModelId: String;
+      out ARemovedObjects: Integer; out AProtectedRevisions: TArgoRevisionIDs;
+      out AError: String): TServiceStatus;
+    function ListReleaseAudit(const AAdminToken, AModelId: String;
+      out AEntries: TServiceReleaseAuditEntries;
+      out AError: String): TServiceStatus;
     property BaseURL: String read FBaseURL;
     property ConnectTimeout: Integer read FConnectTimeout
       write FConnectTimeout;
@@ -224,6 +381,16 @@ uses
   BaseUnix,
   {$ENDIF}
   muse.service.crypto;
+
+{$IFDEF MSWINDOWS}
+const
+  CWinInvalidFileAttributes = Cardinal($FFFFFFFF);
+  CWinFileAttrDirectory = Cardinal($00000010);
+  CWinFileAttrReparsePoint = Cardinal($00000400);
+
+function WinGetFileAttributesW(ALpFileName: PWideChar): Cardinal; stdcall;
+  external 'kernel32.dll' name 'GetFileAttributesW';
+{$ENDIF}
 
 type
   TDoubleBits = packed record
@@ -1111,7 +1278,13 @@ begin
   Result.Add('model_id', ABranch.ModelId);
   Result.Add('revision_id', ABranch.RevisionId);
   Result.Add('tip_turn_id', ABranch.TipTurnId);
+  Result.Add('title', ABranch.Title);
+  Result.Add('archived', ABranch.Archived);
+  Result.Add('deleted', False);
+  Result.Add('parent_branch_id', ABranch.ParentBranchId);
+  Result.Add('fork_parent_turn_id', ABranch.ForkParentTurnId);
   Result.Add('created_utc', ABranch.CreatedUtc);
+  Result.Add('updated_utc', ABranch.UpdatedUtc);
 end;
 
 function JsonToBranch(const AObj: TJSONObject;
@@ -1126,8 +1299,744 @@ begin
   ABranch.ModelId := JsonOptString(AObj, 'model_id', '');
   ABranch.RevisionId := JsonOptString(AObj, 'revision_id', '');
   ABranch.TipTurnId := JsonOptString(AObj, 'tip_turn_id', '');
+  ABranch.Title := JsonOptString(AObj, 'title', '');
+  ABranch.Archived := JsonOptBool(AObj, 'archived', False);
+  ABranch.ParentBranchId := JsonOptString(AObj, 'parent_branch_id', '');
+  ABranch.ForkParentTurnId := JsonOptString(AObj, 'fork_parent_turn_id', '');
   ABranch.CreatedUtc := JsonOptInt64(AObj, 'created_utc', 0);
+  ABranch.UpdatedUtc := JsonOptInt64(AObj, 'updated_utc', ABranch.CreatedUtc);
   Result := True;
+end;
+
+function StageModeName(const AMode: TStageMode): String;
+begin
+  if AMode = smIncremental then
+  begin
+    Result := 'incremental';
+  end
+  else
+  begin
+    Result := 'rebuild';
+  end;
+end;
+
+function TryParseStageMode(const AName: String;
+  out AMode: TStageMode): Boolean;
+begin
+  if AName = 'incremental' then
+  begin
+    AMode := smIncremental;
+    Exit(True);
+  end;
+  if AName = 'rebuild' then
+  begin
+    AMode := smRebuild;
+    Exit(True);
+  end;
+  AMode := smRebuild;
+  Result := False;
+end;
+
+function ParseServiceJobStatus(const AName: String): TServiceJobStatus;
+begin
+  if AName = 'running' then
+  begin
+    Result := sjRunning;
+  end
+  else if AName = 'cancel_requested' then
+  begin
+    Result := sjCancelRequested;
+  end
+  else if AName = 'cancelled' then
+  begin
+    Result := sjCancelled;
+  end
+  else if AName = 'succeeded' then
+  begin
+    Result := sjSucceeded;
+  end
+  else if AName = 'failed' then
+  begin
+    Result := sjFailed;
+  end
+  else
+  begin
+    Result := sjQueued;
+  end;
+end;
+
+function ParseServiceDiffKind(const AName: String): TServiceDiffKind;
+begin
+  if AName = 'unchanged' then
+  begin
+    Result := sdkUnchanged;
+  end
+  else if AName = 'duplicate_content' then
+  begin
+    Result := sdkDuplicateContent;
+  end
+  else if AName = 'replaced' then
+  begin
+    Result := sdkReplaced;
+  end
+  else if AName = 'removed' then
+  begin
+    Result := sdkRemoved;
+  end
+  else if AName = 'reserved_excluded' then
+  begin
+    Result := sdkReservedExcluded;
+  end
+  else
+  begin
+    Result := sdkNew;
+  end;
+end;
+
+function ParseServiceRevisionStatus(
+  const AName: String): TServiceRevisionStatus;
+begin
+  if AName = 'published' then
+  begin
+    Result := srsPublished;
+  end
+  else if AName = 'retained' then
+  begin
+    Result := srsRetained;
+  end
+  else
+  begin
+    Result := srsCandidate;
+  end;
+end;
+
+function SourceItemToJson(const AItem: TServiceSourceItem;
+  const AOrderIndex: Integer): TJSONObject;
+begin
+  Result := TJSONObject.Create;
+  Result.Add('item_id', AItem.ContributionId);
+  Result.Add('contribution_id', AItem.ContributionId);
+  Result.Add('content_id', AItem.ContentId);
+  Result.Add('display_name', AItem.DisplayName);
+  Result.Add('byte_length', AItem.ByteLength);
+  Result.Add('reserved_for_eval', AItem.ReservedForEval);
+  Result.Add('added_utc', AItem.AddedUtc);
+  Result.Add('order_index', AOrderIndex);
+end;
+
+function JsonToSourceItem(const AObj: TJSONObject;
+  out AItem: TServiceSourceItem): Boolean;
+begin
+  AItem := Default(TServiceSourceItem);
+  if AObj = nil then
+  begin
+    Exit(False);
+  end;
+  AItem.ContributionId := JsonOptString(AObj, 'contribution_id', '');
+  if AItem.ContributionId = '' then
+  begin
+    AItem.ContributionId := JsonOptString(AObj, 'item_id', '');
+  end;
+  AItem.ContentId := JsonOptString(AObj, 'content_id', '');
+  AItem.DisplayName := JsonOptString(AObj, 'display_name', '');
+  AItem.ByteLength := JsonOptInt64(AObj, 'byte_length', 0);
+  AItem.ReservedForEval := JsonOptBool(AObj, 'reserved_for_eval', False);
+  AItem.AddedUtc := JsonOptInt64(AObj, 'added_utc', 0);
+  Result := True;
+end;
+
+function CollectionToJson(const ACollection: TServiceCollection): TJSONObject;
+var
+  LIndex: Integer;
+  LItems: TJSONArray;
+begin
+  Result := TJSONObject.Create;
+  Result.Add('collection_id', ACollection.CollectionId);
+  Result.Add('model_id', ACollection.ModelId);
+  Result.Add('name', ACollection.Name);
+  LItems := TJSONArray.Create;
+  for LIndex := 0 to High(ACollection.Items) do
+  begin
+    LItems.Add(SourceItemToJson(ACollection.Items[LIndex], LIndex));
+  end;
+  Result.Add('items', LItems);
+  Result.Add('created_utc', ACollection.CreatedUtc);
+  Result.Add('updated_utc', ACollection.UpdatedUtc);
+end;
+
+function JsonToCollection(const AObj: TJSONObject;
+  out ACollection: TServiceCollection): Boolean;
+var
+  LIndex: Integer;
+  LItems: TJSONArray;
+begin
+  ACollection := Default(TServiceCollection);
+  if AObj = nil then
+  begin
+    Exit(False);
+  end;
+  ACollection.CollectionId := JsonOptString(AObj, 'collection_id', '');
+  ACollection.ModelId := JsonOptString(AObj, 'model_id', '');
+  ACollection.Name := JsonOptString(AObj, 'name', '');
+  ACollection.CreatedUtc := JsonOptInt64(AObj, 'created_utc', 0);
+  ACollection.UpdatedUtc := JsonOptInt64(AObj, 'updated_utc',
+    ACollection.CreatedUtc);
+  LItems := JsonOptArray(AObj, 'items');
+  if LItems <> nil then
+  begin
+    SetLength(ACollection.Items, LItems.Count);
+    for LIndex := 0 to LItems.Count - 1 do
+    begin
+      if (LItems.Items[LIndex].JSONType <> jtObject) or
+          (not JsonToSourceItem(TJSONObject(LItems.Items[LIndex]),
+          ACollection.Items[LIndex])) then
+      begin
+        Exit(False);
+      end;
+    end;
+  end;
+  Result := True;
+end;
+
+function DiffToJson(const ADiff: TServiceCollectionDiff): TJSONObject;
+var
+  LEntries: TJSONArray;
+  LEntry: TJSONObject;
+  LIndex: Integer;
+  LKindName: String;
+  LSelectedCount: Integer;
+begin
+  LSelectedCount := ADiff.NewCount + ADiff.UnchangedCount +
+    ADiff.DuplicateCount + ADiff.ReplacedCount;
+  Result := TJSONObject.Create;
+  Result.Add('collection_id', ADiff.CollectionId);
+  Result.Add('model_id', ADiff.ModelId);
+  Result.Add('base_revision', ADiff.BaseRevision);
+  Result.Add('selected_count', LSelectedCount);
+  Result.Add('selected_bytes', ADiff.SelectedBytes);
+  Result.Add('reserved_bytes', ADiff.ReservedBytes);
+  Result.Add('new_count', ADiff.NewCount);
+  Result.Add('unchanged_count', ADiff.UnchangedCount);
+  Result.Add('duplicate_count', ADiff.DuplicateCount);
+  Result.Add('replaced_count', ADiff.ReplacedCount);
+  Result.Add('removed_count', ADiff.RemovedCount);
+  Result.Add('reserved_count', ADiff.ReservedExcludedCount);
+  Result.Add('reserved_excluded_count', ADiff.ReservedExcludedCount);
+  LEntries := TJSONArray.Create;
+  for LIndex := 0 to High(ADiff.Entries) do
+  begin
+    LKindName := ServiceDiffKindName(ADiff.Entries[LIndex].Kind);
+    LEntry := TJSONObject.Create;
+    LEntry.Add('contribution_id', ADiff.Entries[LIndex].ContributionId);
+    LEntry.Add('content_id', ADiff.Entries[LIndex].ContentId);
+    LEntry.Add('display_name', ADiff.Entries[LIndex].DisplayName);
+    LEntry.Add('byte_length', ADiff.Entries[LIndex].ByteLength);
+    LEntry.Add('kind', LKindName);
+    LEntry.Add('classification', LKindName);
+    LEntry.Add('reserved_for_eval',
+      ADiff.Entries[LIndex].Kind = sdkReservedExcluded);
+    LEntry.Add('existing_content_id',
+      ADiff.Entries[LIndex].ExistingContentId);
+    LEntry.Add('duplicate_of_contribution_id',
+      ADiff.Entries[LIndex].DuplicateOfContributionId);
+    LEntries.Add(LEntry);
+  end;
+  Result.Add('entries', LEntries);
+end;
+
+function JsonToDiff(const AObj: TJSONObject;
+  out ADiff: TServiceCollectionDiff): Boolean;
+var
+  LEntries: TJSONArray;
+  LEntryObj: TJSONObject;
+  LIndex: Integer;
+  LKindName: String;
+begin
+  ADiff := Default(TServiceCollectionDiff);
+  if AObj = nil then
+  begin
+    Exit(False);
+  end;
+  ADiff.CollectionId := JsonOptString(AObj, 'collection_id', '');
+  ADiff.ModelId := JsonOptString(AObj, 'model_id', '');
+  ADiff.BaseRevision := JsonOptString(AObj, 'base_revision', '');
+  ADiff.NewCount := JsonOptInt(AObj, 'new_count', 0);
+  ADiff.UnchangedCount := JsonOptInt(AObj, 'unchanged_count', 0);
+  ADiff.DuplicateCount := JsonOptInt(AObj, 'duplicate_count', 0);
+  ADiff.ReplacedCount := JsonOptInt(AObj, 'replaced_count', 0);
+  ADiff.RemovedCount := JsonOptInt(AObj, 'removed_count', 0);
+  ADiff.ReservedExcludedCount := JsonOptInt(AObj, 'reserved_excluded_count',
+    JsonOptInt(AObj, 'reserved_count', 0));
+  ADiff.SelectedBytes := JsonOptInt64(AObj, 'selected_bytes', 0);
+  ADiff.ReservedBytes := JsonOptInt64(AObj, 'reserved_bytes', 0);
+  LEntries := JsonOptArray(AObj, 'entries');
+  if LEntries <> nil then
+  begin
+    SetLength(ADiff.Entries, LEntries.Count);
+    for LIndex := 0 to LEntries.Count - 1 do
+    begin
+      if LEntries.Items[LIndex].JSONType <> jtObject then
+      begin
+        Exit(False);
+      end;
+      LEntryObj := TJSONObject(LEntries.Items[LIndex]);
+      ADiff.Entries[LIndex].ContributionId :=
+        JsonOptString(LEntryObj, 'contribution_id', '');
+      ADiff.Entries[LIndex].ContentId :=
+        JsonOptString(LEntryObj, 'content_id', '');
+      ADiff.Entries[LIndex].DisplayName :=
+        JsonOptString(LEntryObj, 'display_name', '');
+      ADiff.Entries[LIndex].ByteLength :=
+        JsonOptInt64(LEntryObj, 'byte_length', 0);
+      LKindName := JsonOptString(LEntryObj, 'kind',
+        JsonOptString(LEntryObj, 'classification', 'new'));
+      ADiff.Entries[LIndex].Kind := ParseServiceDiffKind(LKindName);
+      ADiff.Entries[LIndex].ExistingContentId :=
+        JsonOptString(LEntryObj, 'existing_content_id', '');
+      ADiff.Entries[LIndex].DuplicateOfContributionId :=
+        JsonOptString(LEntryObj, 'duplicate_of_contribution_id', '');
+    end;
+  end;
+  Result := True;
+end;
+
+function SelectionToJson(const ASelection: TServiceSelection): TJSONObject;
+var
+  LIndex: Integer;
+  LItems: TJSONArray;
+begin
+  Result := TJSONObject.Create;
+  Result.Add('selection_id', ASelection.SelectionId);
+  Result.Add('collection_id', ASelection.CollectionId);
+  Result.Add('model_id', ASelection.ModelId);
+  Result.Add('base_revision', ASelection.BaseRevision);
+  Result.Add('item_count', Length(ASelection.Items));
+  Result.Add('total_bytes', ASelection.TotalSelectedBytes);
+  Result.Add('total_selected_bytes', ASelection.TotalSelectedBytes);
+  Result.Add('excluded_reserved_count', ASelection.ExcludedReservedCount);
+  Result.Add('duplicate_count', ASelection.DuplicateCount);
+  LItems := TJSONArray.Create;
+  for LIndex := 0 to High(ASelection.Items) do
+  begin
+    LItems.Add(SourceItemToJson(ASelection.Items[LIndex], LIndex));
+  end;
+  Result.Add('items', LItems);
+  Result.Add('created_utc', ASelection.CreatedUtc);
+end;
+
+function JsonToSelection(const AObj: TJSONObject;
+  out ASelection: TServiceSelection): Boolean;
+var
+  LIndex: Integer;
+  LItems: TJSONArray;
+begin
+  ASelection := Default(TServiceSelection);
+  if AObj = nil then
+  begin
+    Exit(False);
+  end;
+  ASelection.SelectionId := JsonOptString(AObj, 'selection_id', '');
+  ASelection.CollectionId := JsonOptString(AObj, 'collection_id', '');
+  ASelection.ModelId := JsonOptString(AObj, 'model_id', '');
+  ASelection.BaseRevision := JsonOptString(AObj, 'base_revision', '');
+  ASelection.ExcludedReservedCount :=
+    JsonOptInt(AObj, 'excluded_reserved_count', 0);
+  ASelection.DuplicateCount := JsonOptInt(AObj, 'duplicate_count', 0);
+  ASelection.TotalSelectedBytes := JsonOptInt64(AObj, 'total_selected_bytes',
+    JsonOptInt64(AObj, 'total_bytes', 0));
+  ASelection.CreatedUtc := JsonOptInt64(AObj, 'created_utc', 0);
+  LItems := JsonOptArray(AObj, 'items');
+  if LItems <> nil then
+  begin
+    SetLength(ASelection.Items, LItems.Count);
+    for LIndex := 0 to LItems.Count - 1 do
+    begin
+      if (LItems.Items[LIndex].JSONType <> jtObject) or
+          (not JsonToSourceItem(TJSONObject(LItems.Items[LIndex]),
+          ASelection.Items[LIndex])) then
+      begin
+        Exit(False);
+      end;
+    end;
+  end;
+  Result := True;
+end;
+
+function BuildStatsToJson(const AStats: TRevisionBuildStats): TJSONObject;
+begin
+  Result := TJSONObject.Create;
+  Result.Add('source_count', AStats.SourceCount);
+  Result.Add('learned_source_count', AStats.LearnedSourceCount);
+  Result.Add('reused_source_count', AStats.ReusedSourceCount);
+  Result.Add('observation_count', AStats.ObservationCount);
+  Result.Add('island_count', AStats.IslandCount);
+  Result.Add('link_count', AStats.LinkCount);
+  Result.Add('pruned_evidence', AStats.PrunedEvidence);
+  Result.Add('pruned_links', AStats.PrunedLinks);
+  Result.Add('dropped_provenance', AStats.DroppedProvenance);
+  Result.Add('adaptive', AStats.Adaptive);
+  Result.Add('workers_used', AStats.WorkersUsed);
+  Result.Add('internal_stops', AStats.InternalStops);
+  Result.Add('evidence_bytes', AStats.EvidenceBytes);
+  Result.Add('cloud_count', AStats.CloudCount);
+  Result.Add('cloud_link_count', AStats.CloudLinkCount);
+  Result.Add('pruned_clouds', AStats.PrunedClouds);
+  Result.Add('pruned_cloud_links', AStats.PrunedCloudLinks);
+  Result.Add('selected_bytes', AStats.SelectedBytes);
+  Result.Add('processed_bytes', AStats.ProcessedBytes);
+  Result.Add('omitted_bytes', AStats.OmittedBytes);
+  Result.Add('sampled_bytes', AStats.SampledBytes);
+  Result.Add('truncated_stages', AStats.TruncatedStages);
+end;
+
+function JsonToBuildStats(const AObj: TJSONObject): TRevisionBuildStats;
+begin
+  Result := Default(TRevisionBuildStats);
+  if AObj = nil then
+  begin
+    Exit;
+  end;
+  Result.SourceCount := JsonOptInt(AObj, 'source_count', 0);
+  Result.LearnedSourceCount := JsonOptInt(AObj, 'learned_source_count', 0);
+  Result.ReusedSourceCount := JsonOptInt(AObj, 'reused_source_count', 0);
+  Result.ObservationCount := JsonOptInt64(AObj, 'observation_count', 0);
+  Result.IslandCount := JsonOptInt(AObj, 'island_count', 0);
+  Result.LinkCount := JsonOptInt(AObj, 'link_count', 0);
+  Result.PrunedEvidence := JsonOptInt64(AObj, 'pruned_evidence', 0);
+  Result.PrunedLinks := JsonOptInt64(AObj, 'pruned_links', 0);
+  Result.DroppedProvenance := JsonOptInt64(AObj, 'dropped_provenance', 0);
+  Result.Adaptive := JsonOptBool(AObj, 'adaptive', False);
+  Result.WorkersUsed := JsonOptInt(AObj, 'workers_used', 0);
+  Result.InternalStops := JsonOptInt64(AObj, 'internal_stops', 0);
+  Result.EvidenceBytes := JsonOptInt64(AObj, 'evidence_bytes', 0);
+  Result.CloudCount := JsonOptInt(AObj, 'cloud_count', 0);
+  Result.CloudLinkCount := JsonOptInt(AObj, 'cloud_link_count', 0);
+  Result.PrunedClouds := JsonOptInt64(AObj, 'pruned_clouds', 0);
+  Result.PrunedCloudLinks := JsonOptInt64(AObj, 'pruned_cloud_links', 0);
+  Result.SelectedBytes := JsonOptInt64(AObj, 'selected_bytes', 0);
+  Result.ProcessedBytes := JsonOptInt64(AObj, 'processed_bytes', 0);
+  Result.OmittedBytes := JsonOptInt64(AObj, 'omitted_bytes', 0);
+  Result.SampledBytes := JsonOptInt64(AObj, 'sampled_bytes', 0);
+  Result.TruncatedStages := JsonOptInt(AObj, 'truncated_stages', 0);
+end;
+
+function JobToJson(const AJob: TServiceLearningJob): TJSONObject;
+begin
+  Result := TJSONObject.Create;
+  Result.Add('job_id', AJob.JobId);
+  Result.Add('request_id', AJob.RequestId);
+  Result.Add('requester_user_id', Int64(AJob.RequesterUserId));
+  Result.Add('requester_username', AJob.RequesterUsername);
+  Result.Add('requester', AJob.RequesterUsername);
+  Result.Add('model_id', AJob.ModelId);
+  Result.Add('selection_id', AJob.SelectionId);
+  Result.Add('base_revision', AJob.BaseRevision);
+  Result.Add('target_revision', AJob.TargetRevision);
+  Result.Add('mode', StageModeName(AJob.Mode));
+  Result.Add('enable_clouds', AJob.EnableClouds);
+  Result.Add('job_status', ServiceJobStatusName(AJob.Status));
+  Result.Add('phase', AJob.Phase);
+  Result.Add('progress_done', AJob.ProgressDone);
+  Result.Add('progress_total', AJob.ProgressTotal);
+  Result.Add('learn_ms', AJob.LearnMs);
+  Result.Add('persist_ms', AJob.PersistMs);
+  Result.Add('validate_ms', AJob.ValidateMs);
+  Result.Add('peak_memory_bytes', AJob.PeakMemoryBytes);
+  Result.Add('stats', BuildStatsToJson(AJob.Stats));
+  Result.Add('error_message', AJob.ErrorMessage);
+  Result.Add('created_utc', AJob.CreatedUtc);
+  Result.Add('finished_utc', AJob.FinishedUtc);
+end;
+
+function JsonToJob(const AObj: TJSONObject;
+  out AJob: TServiceLearningJob): Boolean;
+var
+  LMode: TStageMode;
+begin
+  AJob := Default(TServiceLearningJob);
+  if AObj = nil then
+  begin
+    Exit(False);
+  end;
+  AJob.JobId := JsonOptString(AObj, 'job_id', '');
+  AJob.RequestId := JsonOptString(AObj, 'request_id', '');
+  AJob.RequesterUserId := QWord(JsonOptInt64(AObj, 'requester_user_id', 0));
+  AJob.RequesterUsername := JsonOptString(AObj, 'requester_username',
+    JsonOptString(AObj, 'requester', ''));
+  AJob.ModelId := JsonOptString(AObj, 'model_id', '');
+  AJob.SelectionId := JsonOptString(AObj, 'selection_id', '');
+  AJob.BaseRevision := JsonOptString(AObj, 'base_revision', '');
+  AJob.TargetRevision := JsonOptString(AObj, 'target_revision', '');
+  if TryParseStageMode(JsonOptString(AObj, 'mode', 'rebuild'), LMode) then
+  begin
+    AJob.Mode := LMode;
+  end
+  else
+  begin
+    AJob.Mode := smRebuild;
+  end;
+  AJob.EnableClouds := JsonOptBool(AObj, 'enable_clouds', False);
+  AJob.Status := ParseServiceJobStatus(JsonOptString(AObj, 'job_status',
+    JsonOptString(AObj, 'status', 'queued')));
+  AJob.Phase := JsonOptString(AObj, 'phase', '');
+  AJob.ProgressDone := JsonOptInt64(AObj, 'progress_done', 0);
+  AJob.ProgressTotal := JsonOptInt64(AObj, 'progress_total', 0);
+  AJob.LearnMs := JsonOptInt64(AObj, 'learn_ms', 0);
+  AJob.PersistMs := JsonOptInt64(AObj, 'persist_ms', 0);
+  AJob.ValidateMs := JsonOptInt64(AObj, 'validate_ms', 0);
+  AJob.PeakMemoryBytes := JsonOptInt64(AObj, 'peak_memory_bytes', 0);
+  AJob.Stats := JsonToBuildStats(JsonOptObject(AObj, 'stats'));
+  AJob.ErrorMessage := JsonOptString(AObj, 'error_message', '');
+  AJob.CreatedUtc := JsonOptInt64(AObj, 'created_utc', 0);
+  AJob.FinishedUtc := JsonOptInt64(AObj, 'finished_utc', 0);
+  Result := True;
+end;
+
+function ModelRevisionToJson(
+  const ARev: TServiceModelRevisionInfo): TJSONObject;
+var
+  LRetained: Boolean;
+begin
+  LRetained := (ARev.Status <> srsCandidate) or
+    ((ARev.PinnedByLiveChats + ARev.PinnedByArchivedChats +
+    ARev.PinnedByJobs + ARev.ActiveArgoPins) > 0);
+  Result := TJSONObject.Create;
+  Result.Add('revision_id', ARev.RevisionId);
+  Result.Add('base_revision_id', ARev.BaseRevisionId);
+  Result.Add('revision_status', ServiceRevisionStatusName(ARev.Status));
+  Result.Add('is_default', ARev.IsDefault);
+  Result.Add('retained', LRetained);
+  Result.Add('validated', ARev.Validated);
+  Result.Add('validation_error', ARev.ValidationError);
+  Result.Add('format_version', Int64(ARev.FormatVersion));
+  Result.Add('island_count', Int64(ARev.IslandCount));
+  Result.Add('link_count', Int64(ARev.LinkCount));
+  Result.Add('cloud_count', Int64(ARev.CloudCount));
+  Result.Add('cloud_link_count', Int64(ARev.CloudLinkCount));
+  Result.Add('pinned_by_live_chats', ARev.PinnedByLiveChats);
+  Result.Add('pinned_by_archived_chats', ARev.PinnedByArchivedChats);
+  Result.Add('pinned_by_chats',
+    ARev.PinnedByLiveChats + ARev.PinnedByArchivedChats);
+  Result.Add('pinned_by_jobs', ARev.PinnedByJobs);
+  Result.Add('active_argo_pins', ARev.ActiveArgoPins);
+end;
+
+function JsonToModelRevision(const AObj: TJSONObject;
+  out ARev: TServiceModelRevisionInfo): Boolean;
+begin
+  ARev := Default(TServiceModelRevisionInfo);
+  if AObj = nil then
+  begin
+    Exit(False);
+  end;
+  ARev.RevisionId := JsonOptString(AObj, 'revision_id', '');
+  ARev.BaseRevisionId := JsonOptString(AObj, 'base_revision_id', '');
+  ARev.Status := ParseServiceRevisionStatus(
+    JsonOptString(AObj, 'revision_status', 'candidate'));
+  ARev.IsDefault := JsonOptBool(AObj, 'is_default', False);
+  ARev.Validated := JsonOptBool(AObj, 'validated', False);
+  ARev.ValidationError := JsonOptString(AObj, 'validation_error', '');
+  ARev.FormatVersion := JsonOptCardinal(AObj, 'format_version', 0);
+  ARev.IslandCount := JsonOptCardinal(AObj, 'island_count', 0);
+  ARev.LinkCount := QWord(JsonOptInt64(AObj, 'link_count', 0));
+  ARev.CloudCount := JsonOptCardinal(AObj, 'cloud_count', 0);
+  ARev.CloudLinkCount := QWord(JsonOptInt64(AObj, 'cloud_link_count', 0));
+  ARev.PinnedByLiveChats := JsonOptInt(AObj, 'pinned_by_live_chats', 0);
+  ARev.PinnedByArchivedChats :=
+    JsonOptInt(AObj, 'pinned_by_archived_chats', 0);
+  ARev.PinnedByJobs := JsonOptInt(AObj, 'pinned_by_jobs', 0);
+  ARev.ActiveArgoPins := JsonOptInt(AObj, 'active_argo_pins', 0);
+  Result := True;
+end;
+
+function ReleaseAuditToJson(
+  const AEntry: TServiceReleaseAuditEntry): TJSONObject;
+begin
+  Result := TJSONObject.Create;
+  Result.Add('utc', AEntry.Utc);
+  Result.Add('actor', AEntry.Actor);
+  Result.Add('action', AEntry.Action);
+  Result.Add('model_id', AEntry.ModelId);
+  Result.Add('source_revision', AEntry.SourceRevision);
+  Result.Add('target_revision', AEntry.TargetRevision);
+  Result.Add('result', AEntry.Result);
+  Result.Add('reason', AEntry.Reason);
+end;
+
+function JsonToReleaseAudit(const AObj: TJSONObject;
+  out AEntry: TServiceReleaseAuditEntry): Boolean;
+begin
+  AEntry := Default(TServiceReleaseAuditEntry);
+  if AObj = nil then
+  begin
+    Exit(False);
+  end;
+  AEntry.Utc := JsonOptInt64(AObj, 'utc', 0);
+  AEntry.Actor := JsonOptString(AObj, 'actor', '');
+  AEntry.Action := JsonOptString(AObj, 'action', '');
+  AEntry.ModelId := JsonOptString(AObj, 'model_id', '');
+  AEntry.SourceRevision := JsonOptString(AObj, 'source_revision', '');
+  AEntry.TargetRevision := JsonOptString(AObj, 'target_revision', '');
+  AEntry.Result := JsonOptString(AObj, 'result', '');
+  AEntry.Reason := JsonOptString(AObj, 'reason', '');
+  Result := True;
+end;
+
+function HexDigitValue(const AChar: Char): Integer;
+begin
+  if (AChar >= '0') and (AChar <= '9') then
+  begin
+    Exit(Ord(AChar) - Ord('0'));
+  end;
+  if (AChar >= 'a') and (AChar <= 'f') then
+  begin
+    Exit(Ord(AChar) - Ord('a') + 10);
+  end;
+  if (AChar >= 'A') and (AChar <= 'F') then
+  begin
+    Exit(Ord(AChar) - Ord('A') + 10);
+  end;
+  Result := -1;
+end;
+
+function PercentDecode(const AText: String): String;
+var
+  LHi: Integer;
+  LIndex: Integer;
+  LLo: Integer;
+  LOut: RawByteString;
+begin
+  LOut := '';
+  LIndex := 1;
+  while LIndex <= Length(AText) do
+  begin
+    if (AText[LIndex] = '%') and (LIndex + 2 <= Length(AText)) then
+    begin
+      LHi := HexDigitValue(AText[LIndex + 1]);
+      LLo := HexDigitValue(AText[LIndex + 2]);
+      if (LHi >= 0) and (LLo >= 0) then
+      begin
+        LOut := LOut + AnsiChar((LHi shl 4) or LLo);
+        Inc(LIndex, 3);
+        Continue;
+      end;
+    end
+    else if AText[LIndex] = '+' then
+    begin
+      LOut := LOut + ' ';
+      Inc(LIndex);
+      Continue;
+    end;
+    LOut := LOut + AnsiChar(Ord(AText[LIndex]) and $FF);
+    Inc(LIndex);
+  end;
+  Result := String(LOut);
+end;
+
+function PercentEncode(const AText: String): String;
+const
+  CHex: array[0..15] of Char = '0123456789ABCDEF';
+var
+  LB: Byte;
+  LIndex: Integer;
+  LRaw: RawByteString;
+begin
+  Result := '';
+  LRaw := RawByteString(AText);
+  for LIndex := 1 to Length(LRaw) do
+  begin
+    LB := Byte(LRaw[LIndex]);
+    if ((LB >= Ord('A')) and (LB <= Ord('Z'))) or
+        ((LB >= Ord('a')) and (LB <= Ord('z'))) or
+        ((LB >= Ord('0')) and (LB <= Ord('9'))) or
+        (LB = Ord('-')) or (LB = Ord('_')) or
+        (LB = Ord('.')) or (LB = Ord('~')) then
+    begin
+      Result := Result + Char(LB);
+    end
+    else
+    begin
+      Result := Result + '%' + CHex[LB shr 4] + CHex[LB and $0F];
+    end;
+  end;
+end;
+
+function RequestQueryValue(const ARequest: TFPHTTPConnectionRequest;
+  const AName: String): String;
+var
+  LEq: Integer;
+  LIndex: Integer;
+  LKey: String;
+  LPair: String;
+  LQuery: String;
+  LStart: Integer;
+begin
+  Result := '';
+  LQuery := ARequest.QueryString;
+  if LQuery = '' then
+  begin
+    LEq := Pos('?', ARequest.URI);
+    if LEq > 0 then
+    begin
+      LQuery := Copy(ARequest.URI, LEq + 1, MaxInt);
+    end;
+  end;
+  if LQuery = '' then
+  begin
+    Exit;
+  end;
+  LStart := 1;
+  for LIndex := 1 to Length(LQuery) + 1 do
+  begin
+    if (LIndex > Length(LQuery)) or (LQuery[LIndex] = '&') then
+    begin
+      LPair := Copy(LQuery, LStart, LIndex - LStart);
+      LEq := Pos('=', LPair);
+      if LEq > 0 then
+      begin
+        LKey := PercentDecode(Copy(LPair, 1, LEq - 1));
+        if LKey = AName then
+        begin
+          Exit(PercentDecode(Copy(LPair, LEq + 1, MaxInt)));
+        end;
+      end;
+      LStart := LIndex + 1;
+    end;
+  end;
+end;
+
+function SplitPathSegments(const APath: String): TStringArray;
+var
+  LClean: String;
+  LCount: Integer;
+  LIndex: Integer;
+  LQPos: Integer;
+  LSeg: String;
+  LStart: Integer;
+begin
+  Result := nil;
+  LClean := APath;
+  LQPos := Pos('?', LClean);
+  if LQPos > 0 then
+  begin
+    LClean := Copy(LClean, 1, LQPos - 1);
+  end;
+  LCount := 0;
+  LStart := 1;
+  for LIndex := 1 to Length(LClean) + 1 do
+  begin
+    if (LIndex > Length(LClean)) or (LClean[LIndex] = '/') then
+    begin
+      LSeg := Copy(LClean, LStart, LIndex - LStart);
+      if LSeg <> '' then
+      begin
+        SetLength(Result, LCount + 1);
+        Result[LCount] := PercentDecode(LSeg);
+        Inc(LCount);
+      end;
+      LStart := LIndex + 1;
+    end;
+  end;
 end;
 
 function OptionsToJson(const AOptions: TGenerationOptions): TJSONObject;
@@ -1713,7 +2622,23 @@ begin
   FService := AService;
   FOwnsService := AOwnsService;
   FMaxBodyBytes := MuseServiceMaxBodyBytes;
+  FWebRoot := '';
   FLock := TCriticalSection.Create;
+end;
+
+procedure TMuseServiceHttpHandler.SetWebRoot(const AValue: String);
+var
+  LTrimmed: String;
+begin
+  LTrimmed := Trim(AValue);
+  if LTrimmed = '' then
+  begin
+    FWebRoot := '';
+  end
+  else
+  begin
+    FWebRoot := ExcludeTrailingPathDelimiter(ExpandFileName(LTrimmed));
+  end;
 end;
 
 destructor TMuseServiceHttpHandler.Destroy;
@@ -2350,11 +3275,13 @@ var
   LBody: TJSONObject;
   LBodyObj: TObject;
   LBranch: TServiceBranchInfo;
+  LBranchId: String;
   LError: String;
   LModelId: String;
   LResp: TJSONObject;
   LRevisionId: String;
   LStatus: TServiceStatus;
+  LTitle: String;
   LToken: String;
 begin
   if not ParseBodyObject(ARequest, AResponse, LBodyObj) then
@@ -2370,11 +3297,23 @@ begin
         'model_id and revision_id are required');
       Exit;
     end;
+    LTitle := Trim(JsonOptString(LBody, 'title', ''));
+    if Length(LTitle) > 256 then
+    begin
+      SendError(AResponse, ssInvalidRequest, 'Branch title is too long');
+      Exit;
+    end;
     LToken := ExtractBearerToken(ARequest.Authorization);
     FLock.Acquire;
     try
       LStatus := FService.CreateBranch(LToken, LModelId, LRevisionId,
         LBranch, LError);
+      if (LStatus = ssOk) and (LTitle <> '') then
+      begin
+        LBranchId := LBranch.BranchId;
+        LStatus := FService.RenameBranch(LToken, LBranchId, LTitle,
+          LBranch, LError);
+      end;
     finally
       FLock.Release;
     end;
@@ -2404,15 +3343,22 @@ var
   LArr: TJSONArray;
   LBranches: TServiceBranchInfos;
   LError: String;
+  LIncludeArchived: Boolean;
+  LIncludeText: String;
   LIndex: Integer;
+  LQuery: String;
   LResp: TJSONObject;
   LStatus: TServiceStatus;
   LToken: String;
 begin
   LToken := ExtractBearerToken(ARequest.Authorization);
+  LQuery := RequestQueryValue(ARequest, 'q');
+  LIncludeText := LowerCase(RequestQueryValue(ARequest, 'include_archived'));
+  LIncludeArchived := (LIncludeText = '1') or (LIncludeText = 'true');
   FLock.Acquire;
   try
-    LStatus := FService.ListBranches(LToken, LBranches, LError);
+    LStatus := FService.SearchBranches(LToken, LQuery, LIncludeArchived,
+      LBranches, LError);
   finally
     FLock.Release;
   end;
@@ -2497,9 +3443,12 @@ var
   LBranchId: String;
   LError: String;
   LIndex: Integer;
+  LLimit: Integer;
+  LOffset: Integer;
   LResp: TJSONObject;
   LStatus: TServiceStatus;
   LToken: String;
+  LTotal: Integer;
   LTurns: TServiceTurnInfos;
 begin
   if not ParseBodyObject(ARequest, AResponse, LBodyObj) then
@@ -2513,10 +3462,13 @@ begin
       SendError(AResponse, ssInvalidRequest, 'branch_id is required');
       Exit;
     end;
+    LOffset := JsonOptInt(LBody, 'offset', 0);
+    LLimit := JsonOptInt(LBody, 'limit', 0);
     LToken := ExtractBearerToken(ARequest.Authorization);
     FLock.Acquire;
     try
-      LStatus := FService.ListBranchTurns(LToken, LBranchId, LTurns, LError);
+      LStatus := FService.ListBranchTurnsPaged(LToken, LBranchId, LOffset,
+        LLimit, LTurns, LTotal, LError);
     finally
       FLock.Release;
     end;
@@ -2529,6 +3481,7 @@ begin
     try
       LResp.Add('status', ServiceStatusName(LStatus));
       LResp.Add('error', '');
+      LResp.Add('total', LTotal);
       LArr := TJSONArray.Create;
       for LIndex := 0 to High(LTurns) do
       begin
@@ -2881,12 +3834,1496 @@ begin
   end;
 end;
 
+procedure TMuseServiceHttpHandler.HandleRenameBranch(
+  const ARequest: TFPHTTPConnectionRequest;
+  const AResponse: TFPHTTPConnectionResponse; const ABranchId: String);
+var
+  LBody: TJSONObject;
+  LBodyObj: TObject;
+  LBranch: TServiceBranchInfo;
+  LError: String;
+  LResp: TJSONObject;
+  LStatus: TServiceStatus;
+  LTitle: String;
+  LToken: String;
+begin
+  if not ParseBodyObject(ARequest, AResponse, LBodyObj) then
+  begin
+    Exit;
+  end;
+  LBody := TJSONObject(LBodyObj);
+  try
+    if not JsonGetString(LBody, 'title', LTitle) then
+    begin
+      SendError(AResponse, ssInvalidRequest, 'title is required');
+      Exit;
+    end;
+    LToken := ExtractBearerToken(ARequest.Authorization);
+    FLock.Acquire;
+    try
+      LStatus := FService.RenameBranch(LToken, ABranchId, LTitle,
+        LBranch, LError);
+    finally
+      FLock.Release;
+    end;
+    if LStatus <> ssOk then
+    begin
+      SendError(AResponse, LStatus, LError);
+      Exit;
+    end;
+    LResp := TJSONObject.Create;
+    try
+      LResp.Add('status', ServiceStatusName(LStatus));
+      LResp.Add('error', '');
+      LResp.Add('branch', BranchToJson(LBranch));
+      SendJson(AResponse, 200, LResp.AsJSON);
+    finally
+      LResp.Free;
+    end;
+  finally
+    LBody.Free;
+  end;
+end;
+
+procedure TMuseServiceHttpHandler.HandleArchiveBranch(
+  const ARequest: TFPHTTPConnectionRequest;
+  const AResponse: TFPHTTPConnectionResponse; const ABranchId: String);
+var
+  LArchived: Boolean;
+  LBody: TJSONObject;
+  LBodyObj: TObject;
+  LBranch: TServiceBranchInfo;
+  LError: String;
+  LResp: TJSONObject;
+  LStatus: TServiceStatus;
+  LToken: String;
+begin
+  if not ParseBodyObject(ARequest, AResponse, LBodyObj) then
+  begin
+    Exit;
+  end;
+  LBody := TJSONObject(LBodyObj);
+  try
+    if not JsonGetBool(LBody, 'archived', LArchived) then
+    begin
+      SendError(AResponse, ssInvalidRequest, 'archived boolean is required');
+      Exit;
+    end;
+    LToken := ExtractBearerToken(ARequest.Authorization);
+    FLock.Acquire;
+    try
+      LStatus := FService.ArchiveBranch(LToken, ABranchId, LArchived,
+        LBranch, LError);
+    finally
+      FLock.Release;
+    end;
+    if LStatus <> ssOk then
+    begin
+      SendError(AResponse, LStatus, LError);
+      Exit;
+    end;
+    LResp := TJSONObject.Create;
+    try
+      LResp.Add('status', ServiceStatusName(LStatus));
+      LResp.Add('error', '');
+      LResp.Add('branch', BranchToJson(LBranch));
+      SendJson(AResponse, 200, LResp.AsJSON);
+    finally
+      LResp.Free;
+    end;
+  finally
+    LBody.Free;
+  end;
+end;
+
+procedure TMuseServiceHttpHandler.HandleDeleteBranch(
+  const ARequest: TFPHTTPConnectionRequest;
+  const AResponse: TFPHTTPConnectionResponse; const ABranchId: String);
+var
+  LError: String;
+  LResp: TJSONObject;
+  LStatus: TServiceStatus;
+  LToken: String;
+begin
+  LToken := ExtractBearerToken(ARequest.Authorization);
+  FLock.Acquire;
+  try
+    LStatus := FService.DeleteBranch(LToken, ABranchId, LError);
+  finally
+    FLock.Release;
+  end;
+  if LStatus <> ssOk then
+  begin
+    SendError(AResponse, LStatus, LError);
+    Exit;
+  end;
+  LResp := TJSONObject.Create;
+  try
+    LResp.Add('status', ServiceStatusName(LStatus));
+    LResp.Add('error', '');
+    SendJson(AResponse, 200, LResp.AsJSON);
+  finally
+    LResp.Free;
+  end;
+end;
+
+procedure TMuseServiceHttpHandler.HandleExportTurnCheckpointGet(
+  const ARequest: TFPHTTPConnectionRequest;
+  const AResponse: TFPHTTPConnectionResponse; const ATurnId: String);
+var
+  LBytes: TBytes;
+  LError: String;
+  LReference: String;
+  LResp: TJSONObject;
+  LStatus: TServiceStatus;
+  LToken: String;
+  LVersion: Integer;
+begin
+  LToken := ExtractBearerToken(ARequest.Authorization);
+  FLock.Acquire;
+  try
+    LStatus := FService.ExportCheckpoint(LToken, ATurnId, LBytes,
+      LVersion, LReference, LError);
+  finally
+    FLock.Release;
+  end;
+  if LStatus <> ssOk then
+  begin
+    SendError(AResponse, LStatus, LError);
+    Exit;
+  end;
+  LResp := TJSONObject.Create;
+  try
+    LResp.Add('status', ServiceStatusName(LStatus));
+    LResp.Add('error', '');
+    LResp.Add('version', LVersion);
+    LResp.Add('reference', LReference);
+    LResp.Add('byte_length', Int64(Length(LBytes)));
+    LResp.Add('snapshot_base64', EncodeWireBase64(LBytes));
+    SendJson(AResponse, 200, LResp.AsJSON);
+  finally
+    LResp.Free;
+  end;
+end;
+
+procedure TMuseServiceHttpHandler.HandleForkBranch(
+  const ARequest: TFPHTTPConnectionRequest;
+  const AResponse: TFPHTTPConnectionResponse);
+var
+  LBody: TJSONObject;
+  LBodyObj: TObject;
+  LBranch: TServiceBranchInfo;
+  LBytes: TBytes;
+  LDeclaredLength: Int64;
+  LForkReq: TServiceForkRequest;
+  LGenResp: TServiceGenerateResponse;
+  LOptsObj: TJSONObject;
+  LPayloadB64: String;
+  LResp: TJSONObject;
+  LStatus: TServiceStatus;
+  LToken: String;
+begin
+  if not ParseBodyObject(ARequest, AResponse, LBodyObj) then
+  begin
+    Exit;
+  end;
+  LBody := TJSONObject(LBodyObj);
+  try
+    if (not JsonGetInt64(LBody, 'byte_length', LDeclaredLength)) or
+        (LDeclaredLength < 0) then
+    begin
+      SendError(AResponse, ssInvalidRequest,
+        'Nonnegative integer byte_length is required');
+      Exit;
+    end;
+    if not JsonGetString(LBody, 'payload_base64', LPayloadB64) then
+    begin
+      SendError(AResponse, ssInvalidRequest,
+        'String payload_base64 is required');
+      Exit;
+    end;
+    if not DecodeWireBase64(LPayloadB64, LBytes) then
+    begin
+      SendError(AResponse, ssInvalidRequest,
+        'payload_base64 is not valid base64');
+      Exit;
+    end;
+    if Int64(Length(LBytes)) <> LDeclaredLength then
+    begin
+      SendError(AResponse, ssInvalidRequest,
+        'Declared byte_length disagrees with decoded payload length');
+      Exit;
+    end;
+
+    LForkReq := Default(TServiceForkRequest);
+    LForkReq.SourceBranchId := JsonOptString(LBody, 'source_branch_id', '');
+    LForkReq.SourceTurnId := JsonOptString(LBody, 'source_turn_id',
+      JsonOptString(LBody, 'parent_turn_id', ''));
+    LForkReq.SourceGraphRef := JsonOptString(LBody, 'source_graph_ref',
+      JsonOptString(LBody, 'parent_graph_ref', ''));
+    LForkReq.RequestId := JsonOptString(LBody, 'request_id', '');
+    LForkReq.TargetModelId := JsonOptString(LBody, 'target_model_id',
+      JsonOptString(LBody, 'model_id', ''));
+    LForkReq.TargetRevisionId := JsonOptString(LBody, 'target_revision_id',
+      JsonOptString(LBody, 'revision_id', ''));
+    LForkReq.Title := JsonOptString(LBody, 'title', '');
+    LForkReq.DeclaredByteLength := LDeclaredLength;
+    LForkReq.PromptBytes := BytesToRaw(LBytes);
+    LForkReq.RebindOnly := JsonOptBool(LBody, 'rebind_only', False);
+    LForkReq.UseOptions := JsonOptBool(LBody, 'use_options', False);
+    LOptsObj := JsonOptObject(LBody, 'options');
+    if LOptsObj <> nil then
+    begin
+      JsonToOptions(LOptsObj, LForkReq.Options);
+      if LBody.Find('use_options') = nil then
+      begin
+        LForkReq.UseOptions := True;
+      end;
+    end
+    else
+    begin
+      LForkReq.Options := DefaultGenerationOptions;
+    end;
+
+    LToken := ExtractBearerToken(ARequest.Authorization);
+    FLock.Acquire;
+    try
+      LStatus := FService.ForkBranchFromTurn(LToken, LForkReq, LBranch,
+        LGenResp);
+    finally
+      FLock.Release;
+    end;
+    LResp := TJSONObject.Create;
+    try
+      LResp.Add('status', ServiceStatusName(LStatus));
+      LResp.Add('error', LGenResp.ErrorMessage);
+      LResp.Add('branch', BranchToJson(LBranch));
+      LResp.Add('response', GenerateResponseToJson(LStatus, LGenResp));
+      SendJson(AResponse, ServiceHttpCodeForStatus(LStatus), LResp.AsJSON);
+    finally
+      LResp.Free;
+    end;
+  finally
+    LBody.Free;
+  end;
+end;
+
+procedure TMuseServiceHttpHandler.HandleCreateCollection(
+  const ARequest: TFPHTTPConnectionRequest;
+  const AResponse: TFPHTTPConnectionResponse);
+var
+  LBody: TJSONObject;
+  LBodyObj: TObject;
+  LCol: TServiceCollection;
+  LError: String;
+  LModelId: String;
+  LName: String;
+  LResp: TJSONObject;
+  LStatus: TServiceStatus;
+  LToken: String;
+begin
+  if not ParseBodyObject(ARequest, AResponse, LBodyObj) then
+  begin
+    Exit;
+  end;
+  LBody := TJSONObject(LBodyObj);
+  try
+    if (not JsonGetString(LBody, 'model_id', LModelId)) or
+        (not JsonGetString(LBody, 'name', LName)) then
+    begin
+      SendError(AResponse, ssInvalidRequest,
+        'model_id and name are required');
+      Exit;
+    end;
+    LToken := ExtractBearerToken(ARequest.Authorization);
+    FLock.Acquire;
+    try
+      LStatus := FService.CreateCollection(LToken, LModelId, LName,
+        LCol, LError);
+    finally
+      FLock.Release;
+    end;
+    if LStatus <> ssOk then
+    begin
+      SendError(AResponse, LStatus, LError);
+      Exit;
+    end;
+    LResp := TJSONObject.Create;
+    try
+      LResp.Add('status', ServiceStatusName(LStatus));
+      LResp.Add('error', '');
+      LResp.Add('collection', CollectionToJson(LCol));
+      SendJson(AResponse, 200, LResp.AsJSON);
+    finally
+      LResp.Free;
+    end;
+  finally
+    LBody.Free;
+  end;
+end;
+
+procedure TMuseServiceHttpHandler.HandleListCollections(
+  const ARequest: TFPHTTPConnectionRequest;
+  const AResponse: TFPHTTPConnectionResponse);
+var
+  LArr: TJSONArray;
+  LCols: TServiceCollections;
+  LError: String;
+  LIndex: Integer;
+  LModelId: String;
+  LResp: TJSONObject;
+  LStatus: TServiceStatus;
+  LToken: String;
+begin
+  LToken := ExtractBearerToken(ARequest.Authorization);
+  LModelId := RequestQueryValue(ARequest, 'model_id');
+  FLock.Acquire;
+  try
+    LStatus := FService.ListCollections(LToken, LModelId, LCols, LError);
+  finally
+    FLock.Release;
+  end;
+  if LStatus <> ssOk then
+  begin
+    SendError(AResponse, LStatus, LError);
+    Exit;
+  end;
+  LResp := TJSONObject.Create;
+  try
+    LResp.Add('status', ServiceStatusName(LStatus));
+    LResp.Add('error', '');
+    LArr := TJSONArray.Create;
+    for LIndex := 0 to High(LCols) do
+    begin
+      LArr.Add(CollectionToJson(LCols[LIndex]));
+    end;
+    LResp.Add('collections', LArr);
+    SendJson(AResponse, 200, LResp.AsJSON);
+  finally
+    LResp.Free;
+  end;
+end;
+
+procedure TMuseServiceHttpHandler.HandleGetCollection(
+  const ARequest: TFPHTTPConnectionRequest;
+  const AResponse: TFPHTTPConnectionResponse; const ACollectionId: String);
+var
+  LCol: TServiceCollection;
+  LError: String;
+  LResp: TJSONObject;
+  LStatus: TServiceStatus;
+  LToken: String;
+begin
+  LToken := ExtractBearerToken(ARequest.Authorization);
+  FLock.Acquire;
+  try
+    LStatus := FService.GetCollection(LToken, ACollectionId, LCol, LError);
+  finally
+    FLock.Release;
+  end;
+  if LStatus <> ssOk then
+  begin
+    SendError(AResponse, LStatus, LError);
+    Exit;
+  end;
+  LResp := TJSONObject.Create;
+  try
+    LResp.Add('status', ServiceStatusName(LStatus));
+    LResp.Add('error', '');
+    LResp.Add('collection', CollectionToJson(LCol));
+    SendJson(AResponse, 200, LResp.AsJSON);
+  finally
+    LResp.Free;
+  end;
+end;
+
+procedure TMuseServiceHttpHandler.HandleStartSourceUpload(
+  const ARequest: TFPHTTPConnectionRequest;
+  const AResponse: TFPHTTPConnectionResponse; const ACollectionId: String);
+var
+  LBody: TJSONObject;
+  LBodyObj: TObject;
+  LContribId: String;
+  LDisplayName: String;
+  LError: String;
+  LExpectedBytes: Int64;
+  LReserved: Boolean;
+  LResp: TJSONObject;
+  LStatus: TServiceStatus;
+  LToken: String;
+  LUploadId: String;
+begin
+  if not ParseBodyObject(ARequest, AResponse, LBodyObj) then
+  begin
+    Exit;
+  end;
+  LBody := TJSONObject(LBodyObj);
+  try
+    if (not JsonGetString(LBody, 'display_name', LDisplayName)) or
+        (not JsonGetInt64(LBody, 'expected_bytes', LExpectedBytes)) or
+        (LExpectedBytes < 0) then
+    begin
+      SendError(AResponse, ssInvalidRequest,
+        'display_name and nonnegative expected_bytes are required');
+      Exit;
+    end;
+    LContribId := JsonOptString(LBody, 'contribution_id', '');
+    LReserved := JsonOptBool(LBody, 'reserved_for_eval', False);
+    LToken := ExtractBearerToken(ARequest.Authorization);
+    FLock.Acquire;
+    try
+      LStatus := FService.StartSourceUpload(LToken, ACollectionId,
+        LDisplayName, LContribId, LExpectedBytes, LReserved,
+        LUploadId, LError);
+    finally
+      FLock.Release;
+    end;
+    if LStatus <> ssOk then
+    begin
+      SendError(AResponse, LStatus, LError);
+      Exit;
+    end;
+    LResp := TJSONObject.Create;
+    try
+      LResp.Add('status', ServiceStatusName(LStatus));
+      LResp.Add('error', '');
+      LResp.Add('upload_id', LUploadId);
+      SendJson(AResponse, 200, LResp.AsJSON);
+    finally
+      LResp.Free;
+    end;
+  finally
+    LBody.Free;
+  end;
+end;
+
+procedure TMuseServiceHttpHandler.HandleAppendSourceChunk(
+  const ARequest: TFPHTTPConnectionRequest;
+  const AResponse: TFPHTTPConnectionResponse;
+  const ACollectionId, AUploadId: String);
+var
+  LBody: TJSONObject;
+  LBodyObj: TObject;
+  LBytes: TBytes;
+  LDeclaredLen: Int64;
+  LError: String;
+  LPayloadB64: String;
+  LReceived: Int64;
+  LResp: TJSONObject;
+  LStatus: TServiceStatus;
+  LToken: String;
+begin
+  if not ParseBodyObject(ARequest, AResponse, LBodyObj) then
+  begin
+    Exit;
+  end;
+  LBody := TJSONObject(LBodyObj);
+  try
+    if (not JsonGetInt64(LBody, 'byte_length', LDeclaredLen)) or
+        (LDeclaredLen < 0) then
+    begin
+      SendError(AResponse, ssInvalidRequest,
+        'Nonnegative integer byte_length is required');
+      Exit;
+    end;
+    if not JsonGetString(LBody, 'payload_base64', LPayloadB64) then
+    begin
+      SendError(AResponse, ssInvalidRequest,
+        'String payload_base64 is required');
+      Exit;
+    end;
+    if not DecodeWireBase64(LPayloadB64, LBytes) then
+    begin
+      SendError(AResponse, ssInvalidRequest,
+        'payload_base64 is not valid base64');
+      Exit;
+    end;
+    if Int64(Length(LBytes)) <> LDeclaredLen then
+    begin
+      SendError(AResponse, ssInvalidRequest,
+        'Declared byte_length disagrees with decoded chunk length');
+      Exit;
+    end;
+    LToken := ExtractBearerToken(ARequest.Authorization);
+    FLock.Acquire;
+    try
+      LStatus := FService.AppendSourceChunk(LToken, ACollectionId, AUploadId,
+        LBytes, LDeclaredLen, LReceived, LError);
+    finally
+      FLock.Release;
+    end;
+    if LStatus <> ssOk then
+    begin
+      SendError(AResponse, LStatus, LError);
+      Exit;
+    end;
+    LResp := TJSONObject.Create;
+    try
+      LResp.Add('status', ServiceStatusName(LStatus));
+      LResp.Add('error', '');
+      LResp.Add('received_bytes', LReceived);
+      SendJson(AResponse, 200, LResp.AsJSON);
+    finally
+      LResp.Free;
+    end;
+  finally
+    LBody.Free;
+  end;
+end;
+
+procedure TMuseServiceHttpHandler.HandleFinishSourceUpload(
+  const ARequest: TFPHTTPConnectionRequest;
+  const AResponse: TFPHTTPConnectionResponse;
+  const ACollectionId, AUploadId: String);
+var
+  LError: String;
+  LItem: TServiceSourceItem;
+  LResp: TJSONObject;
+  LStatus: TServiceStatus;
+  LToken: String;
+begin
+  LToken := ExtractBearerToken(ARequest.Authorization);
+  FLock.Acquire;
+  try
+    LStatus := FService.FinishSourceUpload(LToken, ACollectionId, AUploadId,
+      LItem, LError);
+  finally
+    FLock.Release;
+  end;
+  if LStatus <> ssOk then
+  begin
+    SendError(AResponse, LStatus, LError);
+    Exit;
+  end;
+  LResp := TJSONObject.Create;
+  try
+    LResp.Add('status', ServiceStatusName(LStatus));
+    LResp.Add('error', '');
+    LResp.Add('item', SourceItemToJson(LItem, 0));
+    SendJson(AResponse, 200, LResp.AsJSON);
+  finally
+    LResp.Free;
+  end;
+end;
+
+procedure TMuseServiceHttpHandler.HandleRemoveCollectionSource(
+  const ARequest: TFPHTTPConnectionRequest;
+  const AResponse: TFPHTTPConnectionResponse; const ACollectionId: String);
+var
+  LBody: TJSONObject;
+  LBodyObj: TObject;
+  LContribId: String;
+  LError: String;
+  LResp: TJSONObject;
+  LStatus: TServiceStatus;
+  LToken: String;
+begin
+  if not ParseBodyObject(ARequest, AResponse, LBodyObj) then
+  begin
+    Exit;
+  end;
+  LBody := TJSONObject(LBodyObj);
+  try
+    LContribId := JsonOptString(LBody, 'contribution_id', '');
+    if LContribId = '' then
+    begin
+      LContribId := JsonOptString(LBody, 'item_id', '');
+    end;
+    if LContribId = '' then
+    begin
+      SendError(AResponse, ssInvalidRequest,
+        'contribution_id or item_id is required');
+      Exit;
+    end;
+    LToken := ExtractBearerToken(ARequest.Authorization);
+    FLock.Acquire;
+    try
+      LStatus := FService.RemoveCollectionSource(LToken, ACollectionId,
+        LContribId, LError);
+    finally
+      FLock.Release;
+    end;
+    if LStatus <> ssOk then
+    begin
+      SendError(AResponse, LStatus, LError);
+      Exit;
+    end;
+    LResp := TJSONObject.Create;
+    try
+      LResp.Add('status', ServiceStatusName(LStatus));
+      LResp.Add('error', '');
+      SendJson(AResponse, 200, LResp.AsJSON);
+    finally
+      LResp.Free;
+    end;
+  finally
+    LBody.Free;
+  end;
+end;
+
+procedure TMuseServiceHttpHandler.HandleDiffCollection(
+  const ARequest: TFPHTTPConnectionRequest;
+  const AResponse: TFPHTTPConnectionResponse; const ACollectionId: String);
+var
+  LBaseRev: String;
+  LBody: TJSONObject;
+  LBodyObj: TObject;
+  LDiff: TServiceCollectionDiff;
+  LError: String;
+  LResp: TJSONObject;
+  LStatus: TServiceStatus;
+  LToken: String;
+begin
+  if not ParseBodyObject(ARequest, AResponse, LBodyObj) then
+  begin
+    Exit;
+  end;
+  LBody := TJSONObject(LBodyObj);
+  try
+    LBaseRev := JsonOptString(LBody, 'base_revision', '');
+    LToken := ExtractBearerToken(ARequest.Authorization);
+    FLock.Acquire;
+    try
+      LStatus := FService.DiffCollection(LToken, ACollectionId, LBaseRev,
+        LDiff, LError);
+    finally
+      FLock.Release;
+    end;
+    if LStatus <> ssOk then
+    begin
+      SendError(AResponse, LStatus, LError);
+      Exit;
+    end;
+    LResp := TJSONObject.Create;
+    try
+      LResp.Add('status', ServiceStatusName(LStatus));
+      LResp.Add('error', '');
+      LResp.Add('diff', DiffToJson(LDiff));
+      SendJson(AResponse, 200, LResp.AsJSON);
+    finally
+      LResp.Free;
+    end;
+  finally
+    LBody.Free;
+  end;
+end;
+
+procedure TMuseServiceHttpHandler.HandleFreezeSelection(
+  const ARequest: TFPHTTPConnectionRequest;
+  const AResponse: TFPHTTPConnectionResponse; const ACollectionId: String);
+var
+  LBaseRev: String;
+  LBody: TJSONObject;
+  LBodyObj: TObject;
+  LError: String;
+  LResp: TJSONObject;
+  LSelection: TServiceSelection;
+  LStatus: TServiceStatus;
+  LToken: String;
+begin
+  if not ParseBodyObject(ARequest, AResponse, LBodyObj) then
+  begin
+    Exit;
+  end;
+  LBody := TJSONObject(LBodyObj);
+  try
+    LBaseRev := JsonOptString(LBody, 'base_revision', '');
+    LToken := ExtractBearerToken(ARequest.Authorization);
+    FLock.Acquire;
+    try
+      LStatus := FService.FreezeSelection(LToken, ACollectionId, LBaseRev,
+        LSelection, LError);
+    finally
+      FLock.Release;
+    end;
+    if LStatus <> ssOk then
+    begin
+      SendError(AResponse, LStatus, LError);
+      Exit;
+    end;
+    LResp := TJSONObject.Create;
+    try
+      LResp.Add('status', ServiceStatusName(LStatus));
+      LResp.Add('error', '');
+      LResp.Add('selection', SelectionToJson(LSelection));
+      SendJson(AResponse, 200, LResp.AsJSON);
+    finally
+      LResp.Free;
+    end;
+  finally
+    LBody.Free;
+  end;
+end;
+
+procedure TMuseServiceHttpHandler.HandleListSelections(
+  const ARequest: TFPHTTPConnectionRequest;
+  const AResponse: TFPHTTPConnectionResponse);
+var
+  LArr: TJSONArray;
+  LError: String;
+  LIndex: Integer;
+  LModelId: String;
+  LResp: TJSONObject;
+  LSelections: TServiceSelections;
+  LStatus: TServiceStatus;
+  LToken: String;
+begin
+  LToken := ExtractBearerToken(ARequest.Authorization);
+  LModelId := RequestQueryValue(ARequest, 'model_id');
+  FLock.Acquire;
+  try
+    LStatus := FService.ListSelections(LToken, LModelId, LSelections, LError);
+  finally
+    FLock.Release;
+  end;
+  if LStatus <> ssOk then
+  begin
+    SendError(AResponse, LStatus, LError);
+    Exit;
+  end;
+  LResp := TJSONObject.Create;
+  try
+    LResp.Add('status', ServiceStatusName(LStatus));
+    LResp.Add('error', '');
+    LArr := TJSONArray.Create;
+    for LIndex := 0 to High(LSelections) do
+    begin
+      LArr.Add(SelectionToJson(LSelections[LIndex]));
+    end;
+    LResp.Add('selections', LArr);
+    SendJson(AResponse, 200, LResp.AsJSON);
+  finally
+    LResp.Free;
+  end;
+end;
+
+procedure TMuseServiceHttpHandler.HandleGetSelection(
+  const ARequest: TFPHTTPConnectionRequest;
+  const AResponse: TFPHTTPConnectionResponse; const ASelectionId: String);
+var
+  LError: String;
+  LResp: TJSONObject;
+  LSelection: TServiceSelection;
+  LStatus: TServiceStatus;
+  LToken: String;
+begin
+  LToken := ExtractBearerToken(ARequest.Authorization);
+  FLock.Acquire;
+  try
+    LStatus := FService.GetSelection(LToken, ASelectionId, LSelection,
+      LError);
+  finally
+    FLock.Release;
+  end;
+  if LStatus <> ssOk then
+  begin
+    SendError(AResponse, LStatus, LError);
+    Exit;
+  end;
+  LResp := TJSONObject.Create;
+  try
+    LResp.Add('status', ServiceStatusName(LStatus));
+    LResp.Add('error', '');
+    LResp.Add('selection', SelectionToJson(LSelection));
+    SendJson(AResponse, 200, LResp.AsJSON);
+  finally
+    LResp.Free;
+  end;
+end;
+
+procedure TMuseServiceHttpHandler.HandleStartLearningJob(
+  const ARequest: TFPHTTPConnectionRequest;
+  const AResponse: TFPHTTPConnectionResponse);
+var
+  LBody: TJSONObject;
+  LBodyObj: TObject;
+  LError: String;
+  LJob: TServiceLearningJob;
+  LJobReq: TServiceJobRequest;
+  LMode: TStageMode;
+  LModeText: String;
+  LResp: TJSONObject;
+  LStatus: TServiceStatus;
+  LToken: String;
+begin
+  if not ParseBodyObject(ARequest, AResponse, LBodyObj) then
+  begin
+    Exit;
+  end;
+  LBody := TJSONObject(LBodyObj);
+  try
+    LModeText := JsonOptString(LBody, 'mode', 'rebuild');
+    if not TryParseStageMode(LModeText, LMode) then
+    begin
+      SendError(AResponse, ssInvalidRequest,
+        'mode must be rebuild or incremental');
+      Exit;
+    end;
+    LJobReq := Default(TServiceJobRequest);
+    LJobReq.RequestId := JsonOptString(LBody, 'request_id', '');
+    LJobReq.ModelId := JsonOptString(LBody, 'model_id', '');
+    LJobReq.SelectionId := JsonOptString(LBody, 'selection_id', '');
+    LJobReq.CollectionId := JsonOptString(LBody, 'collection_id', '');
+    LJobReq.BaseRevision := JsonOptString(LBody, 'base_revision', '');
+    LJobReq.TargetRevision := JsonOptString(LBody, 'target_revision', '');
+    LJobReq.Mode := LMode;
+    LJobReq.EnableClouds := JsonOptBool(LBody, 'enable_clouds', False);
+    LJobReq.CancelBeforeBuild := JsonOptBool(LBody, 'cancel_before_build',
+      False);
+    LJobReq.CancelBeforeWrite := JsonOptBool(LBody, 'cancel_before_write',
+      False);
+    LToken := ExtractBearerToken(ARequest.Authorization);
+    FLock.Acquire;
+    try
+      LStatus := FService.StartLearningJob(LToken, LJobReq, LJob, LError);
+    finally
+      FLock.Release;
+    end;
+    if LStatus <> ssOk then
+    begin
+      SendError(AResponse, LStatus, LError);
+      Exit;
+    end;
+    LResp := TJSONObject.Create;
+    try
+      LResp.Add('status', ServiceStatusName(LStatus));
+      LResp.Add('error', '');
+      LResp.Add('job', JobToJson(LJob));
+      SendJson(AResponse, 200, LResp.AsJSON);
+    finally
+      LResp.Free;
+    end;
+  finally
+    LBody.Free;
+  end;
+end;
+
+procedure TMuseServiceHttpHandler.HandleListLearningJobs(
+  const ARequest: TFPHTTPConnectionRequest;
+  const AResponse: TFPHTTPConnectionResponse);
+var
+  LArr: TJSONArray;
+  LError: String;
+  LIndex: Integer;
+  LJobs: TServiceLearningJobs;
+  LModelId: String;
+  LResp: TJSONObject;
+  LStatus: TServiceStatus;
+  LToken: String;
+begin
+  LToken := ExtractBearerToken(ARequest.Authorization);
+  LModelId := RequestQueryValue(ARequest, 'model_id');
+  FLock.Acquire;
+  try
+    LStatus := FService.ListLearningJobs(LToken, LModelId, LJobs, LError);
+  finally
+    FLock.Release;
+  end;
+  if LStatus <> ssOk then
+  begin
+    SendError(AResponse, LStatus, LError);
+    Exit;
+  end;
+  LResp := TJSONObject.Create;
+  try
+    LResp.Add('status', ServiceStatusName(LStatus));
+    LResp.Add('error', '');
+    LArr := TJSONArray.Create;
+    for LIndex := 0 to High(LJobs) do
+    begin
+      LArr.Add(JobToJson(LJobs[LIndex]));
+    end;
+    LResp.Add('jobs', LArr);
+    SendJson(AResponse, 200, LResp.AsJSON);
+  finally
+    LResp.Free;
+  end;
+end;
+
+procedure TMuseServiceHttpHandler.HandleGetLearningJob(
+  const ARequest: TFPHTTPConnectionRequest;
+  const AResponse: TFPHTTPConnectionResponse; const AJobId: String);
+var
+  LError: String;
+  LJob: TServiceLearningJob;
+  LResp: TJSONObject;
+  LStatus: TServiceStatus;
+  LToken: String;
+begin
+  LToken := ExtractBearerToken(ARequest.Authorization);
+  FLock.Acquire;
+  try
+    LStatus := FService.GetLearningJob(LToken, AJobId, LJob, LError);
+  finally
+    FLock.Release;
+  end;
+  if LStatus <> ssOk then
+  begin
+    SendError(AResponse, LStatus, LError);
+    Exit;
+  end;
+  LResp := TJSONObject.Create;
+  try
+    LResp.Add('status', ServiceStatusName(LStatus));
+    LResp.Add('error', '');
+    LResp.Add('job', JobToJson(LJob));
+    SendJson(AResponse, 200, LResp.AsJSON);
+  finally
+    LResp.Free;
+  end;
+end;
+
+procedure TMuseServiceHttpHandler.HandleCancelLearningJob(
+  const ARequest: TFPHTTPConnectionRequest;
+  const AResponse: TFPHTTPConnectionResponse; const AJobId: String);
+var
+  LError: String;
+  LJob: TServiceLearningJob;
+  LResp: TJSONObject;
+  LStatus: TServiceStatus;
+  LToken: String;
+begin
+  LToken := ExtractBearerToken(ARequest.Authorization);
+  FLock.Acquire;
+  try
+    LStatus := FService.CancelLearningJob(LToken, AJobId, LJob, LError);
+  finally
+    FLock.Release;
+  end;
+  if LStatus <> ssOk then
+  begin
+    SendError(AResponse, LStatus, LError);
+    Exit;
+  end;
+  LResp := TJSONObject.Create;
+  try
+    LResp.Add('status', ServiceStatusName(LStatus));
+    LResp.Add('error', '');
+    LResp.Add('job', JobToJson(LJob));
+    SendJson(AResponse, 200, LResp.AsJSON);
+  finally
+    LResp.Free;
+  end;
+end;
+
+procedure TMuseServiceHttpHandler.HandleListModelRevisions(
+  const ARequest: TFPHTTPConnectionRequest;
+  const AResponse: TFPHTTPConnectionResponse; const AModelId: String);
+var
+  LArr: TJSONArray;
+  LDefaultRev: String;
+  LError: String;
+  LIndex: Integer;
+  LResp: TJSONObject;
+  LRevs: TServiceModelRevisionInfos;
+  LStatus: TServiceStatus;
+  LToken: String;
+begin
+  LToken := ExtractBearerToken(ARequest.Authorization);
+  FLock.Acquire;
+  try
+    LStatus := FService.ListModelRevisions(LToken, AModelId, LDefaultRev,
+      LRevs, LError);
+  finally
+    FLock.Release;
+  end;
+  if LStatus <> ssOk then
+  begin
+    SendError(AResponse, LStatus, LError);
+    Exit;
+  end;
+  LResp := TJSONObject.Create;
+  try
+    LResp.Add('status', ServiceStatusName(LStatus));
+    LResp.Add('error', '');
+    LResp.Add('default_revision', LDefaultRev);
+    LArr := TJSONArray.Create;
+    for LIndex := 0 to High(LRevs) do
+    begin
+      LArr.Add(ModelRevisionToJson(LRevs[LIndex]));
+    end;
+    LResp.Add('revisions', LArr);
+    SendJson(AResponse, 200, LResp.AsJSON);
+  finally
+    LResp.Free;
+  end;
+end;
+
+procedure TMuseServiceHttpHandler.HandlePublishRevision(
+  const ARequest: TFPHTTPConnectionRequest;
+  const AResponse: TFPHTTPConnectionResponse; const AModelId: String);
+var
+  LAudit: TServiceReleaseAuditEntry;
+  LBody: TJSONObject;
+  LBodyObj: TObject;
+  LCurDefault: String;
+  LError: String;
+  LExpected: String;
+  LReason: String;
+  LResp: TJSONObject;
+  LStatus: TServiceStatus;
+  LTarget: String;
+  LToken: String;
+begin
+  if not ParseBodyObject(ARequest, AResponse, LBodyObj) then
+  begin
+    Exit;
+  end;
+  LBody := TJSONObject(LBodyObj);
+  try
+    if not JsonGetString(LBody, 'target_revision', LTarget) then
+    begin
+      SendError(AResponse, ssInvalidRequest, 'target_revision is required');
+      Exit;
+    end;
+    LExpected := JsonOptString(LBody, 'expected_default', '');
+    LReason := JsonOptString(LBody, 'reason', '');
+    LToken := ExtractBearerToken(ARequest.Authorization);
+    FLock.Acquire;
+    try
+      LStatus := FService.PublishRevision(LToken, AModelId, LExpected,
+        LTarget, LReason, LCurDefault, LAudit, LError);
+    finally
+      FLock.Release;
+    end;
+    if (LStatus <> ssOk) and (LCurDefault = '') and (LAudit.Action = '') then
+    begin
+      SendError(AResponse, LStatus, LError);
+      Exit;
+    end;
+    LResp := TJSONObject.Create;
+    try
+      LResp.Add('status', ServiceStatusName(LStatus));
+      LResp.Add('error', LError);
+      LResp.Add('current_default', LCurDefault);
+      LResp.Add('audit', ReleaseAuditToJson(LAudit));
+      SendJson(AResponse, ServiceHttpCodeForStatus(LStatus), LResp.AsJSON);
+    finally
+      LResp.Free;
+    end;
+  finally
+    LBody.Free;
+  end;
+end;
+
+procedure TMuseServiceHttpHandler.HandleRollbackRevision(
+  const ARequest: TFPHTTPConnectionRequest;
+  const AResponse: TFPHTTPConnectionResponse; const AModelId: String);
+var
+  LAudit: TServiceReleaseAuditEntry;
+  LBody: TJSONObject;
+  LBodyObj: TObject;
+  LCurDefault: String;
+  LError: String;
+  LExpected: String;
+  LReason: String;
+  LResp: TJSONObject;
+  LStatus: TServiceStatus;
+  LTarget: String;
+  LToken: String;
+begin
+  if not ParseBodyObject(ARequest, AResponse, LBodyObj) then
+  begin
+    Exit;
+  end;
+  LBody := TJSONObject(LBodyObj);
+  try
+    if not JsonGetString(LBody, 'target_revision', LTarget) then
+    begin
+      SendError(AResponse, ssInvalidRequest, 'target_revision is required');
+      Exit;
+    end;
+    LExpected := JsonOptString(LBody, 'expected_default', '');
+    LReason := JsonOptString(LBody, 'reason', '');
+    LToken := ExtractBearerToken(ARequest.Authorization);
+    FLock.Acquire;
+    try
+      LStatus := FService.RollbackRevision(LToken, AModelId, LExpected,
+        LTarget, LReason, LCurDefault, LAudit, LError);
+    finally
+      FLock.Release;
+    end;
+    if (LStatus <> ssOk) and (LCurDefault = '') and (LAudit.Action = '') then
+    begin
+      SendError(AResponse, LStatus, LError);
+      Exit;
+    end;
+    LResp := TJSONObject.Create;
+    try
+      LResp.Add('status', ServiceStatusName(LStatus));
+      LResp.Add('error', LError);
+      LResp.Add('current_default', LCurDefault);
+      LResp.Add('audit', ReleaseAuditToJson(LAudit));
+      SendJson(AResponse, ServiceHttpCodeForStatus(LStatus), LResp.AsJSON);
+    finally
+      LResp.Free;
+    end;
+  finally
+    LBody.Free;
+  end;
+end;
+
+procedure TMuseServiceHttpHandler.HandleCollectModelArtifacts(
+  const ARequest: TFPHTTPConnectionRequest;
+  const AResponse: TFPHTTPConnectionResponse; const AModelId: String);
+var
+  LArr: TJSONArray;
+  LError: String;
+  LIndex: Integer;
+  LProtected: TArgoRevisionIDs;
+  LRemoved: Integer;
+  LResp: TJSONObject;
+  LStatus: TServiceStatus;
+  LToken: String;
+begin
+  LToken := ExtractBearerToken(ARequest.Authorization);
+  FLock.Acquire;
+  try
+    LStatus := FService.CollectModelArtifacts(LToken, AModelId, LRemoved,
+      LProtected, LError);
+  finally
+    FLock.Release;
+  end;
+  if LStatus <> ssOk then
+  begin
+    SendError(AResponse, LStatus, LError);
+    Exit;
+  end;
+  LResp := TJSONObject.Create;
+  try
+    LResp.Add('status', ServiceStatusName(LStatus));
+    LResp.Add('error', '');
+    LResp.Add('removed_objects', LRemoved);
+    LArr := TJSONArray.Create;
+    for LIndex := 0 to High(LProtected) do
+    begin
+      LArr.Add(LProtected[LIndex]);
+    end;
+    LResp.Add('protected_revisions', LArr);
+    SendJson(AResponse, 200, LResp.AsJSON);
+  finally
+    LResp.Free;
+  end;
+end;
+
+procedure TMuseServiceHttpHandler.HandleListReleaseAudit(
+  const ARequest: TFPHTTPConnectionRequest;
+  const AResponse: TFPHTTPConnectionResponse; const AModelId: String);
+var
+  LArr: TJSONArray;
+  LEntries: TServiceReleaseAuditEntries;
+  LError: String;
+  LIndex: Integer;
+  LResp: TJSONObject;
+  LStatus: TServiceStatus;
+  LToken: String;
+begin
+  LToken := ExtractBearerToken(ARequest.Authorization);
+  FLock.Acquire;
+  try
+    LStatus := FService.ListReleaseAudit(LToken, AModelId, LEntries, LError);
+  finally
+    FLock.Release;
+  end;
+  if LStatus <> ssOk then
+  begin
+    SendError(AResponse, LStatus, LError);
+    Exit;
+  end;
+  LResp := TJSONObject.Create;
+  try
+    LResp.Add('status', ServiceStatusName(LStatus));
+    LResp.Add('error', '');
+    LArr := TJSONArray.Create;
+    for LIndex := 0 to High(LEntries) do
+    begin
+      LArr.Add(ReleaseAuditToJson(LEntries[LIndex]));
+    end;
+    LResp.Add('entries', LArr);
+    SendJson(AResponse, 200, LResp.AsJSON);
+  finally
+    LResp.Free;
+  end;
+end;
+
+procedure TMuseServiceHttpHandler.SendStaticNotFound(
+  const AResponse: TFPHTTPConnectionResponse);
+begin
+  AResponse.Code := 404;
+  AResponse.ContentType := 'text/plain; charset=utf-8';
+  AResponse.CacheControl := 'no-store';
+  AResponse.SetCustomHeader('X-Content-Type-Options', 'nosniff');
+  AResponse.Content := 'Not found';
+end;
+
+function StaticMimeType(const AFileName: String; out AMime: String): Boolean;
+var
+  LExt: String;
+begin
+  LExt := LowerCase(ExtractFileExt(AFileName));
+  if LExt = '.html' then
+  begin
+    AMime := 'text/html; charset=utf-8';
+  end
+  else if LExt = '.js' then
+  begin
+    AMime := 'application/javascript; charset=utf-8';
+  end
+  else if LExt = '.css' then
+  begin
+    AMime := 'text/css; charset=utf-8';
+  end
+  else if LExt = '.svg' then
+  begin
+    AMime := 'image/svg+xml';
+  end
+  else if (LExt = '.json') or (LExt = '.map') then
+  begin
+    AMime := 'application/json; charset=utf-8';
+  end
+  else if LExt = '.png' then
+  begin
+    AMime := 'image/png';
+  end
+  else if LExt = '.ico' then
+  begin
+    AMime := 'image/x-icon';
+  end
+  else if LExt = '.txt' then
+  begin
+    AMime := 'text/plain; charset=utf-8';
+  end
+  else
+  begin
+    AMime := '';
+    Exit(False);
+  end;
+  Result := True;
+end;
+
+function IsSafeStaticPath(const ARawUri, APathInfo: String;
+  out ARelativeSegments: TStringArray): Boolean;
+var
+  LChar: Char;
+  LIndex: Integer;
+  LLowerUri: String;
+  LPath: String;
+  LQPos: Integer;
+  LSeg: String;
+  LSegCount: Integer;
+  LStart: Integer;
+begin
+  ARelativeSegments := nil;
+  LLowerUri := LowerCase(ARawUri);
+  if (Pos('..', LLowerUri) > 0) or (Pos('\', LLowerUri) > 0) or
+      (Pos('%2e', LLowerUri) > 0) or (Pos('%5c', LLowerUri) > 0) or
+      (Pos('%2f', LLowerUri) > 0) or (Pos('%00', LLowerUri) > 0) or
+      (Pos(#0, ARawUri) > 0) then
+  begin
+    Exit(False);
+  end;
+  LPath := APathInfo;
+  LQPos := Pos('?', LPath);
+  if LQPos > 0 then
+  begin
+    LPath := Copy(LPath, 1, LQPos - 1);
+  end;
+  if (LPath = '') or (LPath = '/') then
+  begin
+    SetLength(ARelativeSegments, 1);
+    ARelativeSegments[0] := 'index.html';
+    Exit(True);
+  end;
+  if LPath[1] = '/' then
+  begin
+    Delete(LPath, 1, 1);
+  end;
+  if LPath = '' then
+  begin
+    SetLength(ARelativeSegments, 1);
+    ARelativeSegments[0] := 'index.html';
+    Exit(True);
+  end;
+  LSegCount := 0;
+  LStart := 1;
+  for LIndex := 1 to Length(LPath) + 1 do
+  begin
+    if (LIndex > Length(LPath)) or (LPath[LIndex] = '/') then
+    begin
+      LSeg := Copy(LPath, LStart, LIndex - LStart);
+      if (LSeg = '') or (LSeg = '.') or (LSeg = '..') or
+          (LSeg[1] = '.') or (Length(LSeg) > 128) then
+      begin
+        ARelativeSegments := nil;
+        Exit(False);
+      end;
+      for LChar in LSeg do
+      begin
+        if not (LChar in ['a'..'z', 'A'..'Z', '0'..'9', '.', '_', '-']) then
+        begin
+          ARelativeSegments := nil;
+          Exit(False);
+        end;
+      end;
+      SetLength(ARelativeSegments, LSegCount + 1);
+      ARelativeSegments[LSegCount] := LSeg;
+      Inc(LSegCount);
+      LStart := LIndex + 1;
+    end;
+  end;
+  Result := (LSegCount > 0) and (LSegCount <= 8);
+end;
+
+function PathIsRegularNonSymlink(const APath: String;
+  const AExpectDir: Boolean): Boolean;
+{$IFDEF MSWINDOWS}
+var
+  LAttrs: Cardinal;
+  LWide: UnicodeString;
+begin
+  LWide := UnicodeString(APath);
+  LAttrs := WinGetFileAttributesW(PWideChar(LWide));
+  if LAttrs = CWinInvalidFileAttributes then
+  begin
+    Exit(False);
+  end;
+  if (LAttrs and CWinFileAttrReparsePoint) <> 0 then
+  begin
+    Exit(False);
+  end;
+  if AExpectDir then
+  begin
+    Result := (LAttrs and CWinFileAttrDirectory) <> 0;
+  end
+  else
+  begin
+    Result := (LAttrs and CWinFileAttrDirectory) = 0;
+  end;
+end;
+{$ELSE}
+var
+  LInfo: Stat;
+begin
+  if fpLStat(PChar(APath), LInfo) <> 0 then
+  begin
+    Exit(False);
+  end;
+  if fpS_ISLNK(LInfo.st_mode) then
+  begin
+    Exit(False);
+  end;
+  if AExpectDir then
+  begin
+    Result := fpS_ISDIR(LInfo.st_mode);
+  end
+  else
+  begin
+    Result := fpS_ISREG(LInfo.st_mode);
+  end;
+end;
+{$ENDIF}
+
+procedure TMuseServiceHttpHandler.HandleStaticAsset(
+  const ARequest: TFPHTTPConnectionRequest;
+  const AResponse: TFPHTTPConnectionResponse);
+var
+  LCurPath: String;
+  LFileStream: TFileStream;
+  LFullRoot: String;
+  LFullTarget: String;
+  LIndex: Integer;
+  LMem: TMemoryStream;
+  LMime: String;
+  LRootPrefix: String;
+  LSegments: TStringArray;
+begin
+  if (FWebRoot = '') or (not PathIsRegularNonSymlink(FWebRoot, True)) then
+  begin
+    SendStaticNotFound(AResponse);
+    Exit;
+  end;
+  if not IsSafeStaticPath(ARequest.URI, ARequest.PathInfo, LSegments) then
+  begin
+    SendStaticNotFound(AResponse);
+    Exit;
+  end;
+  LFullRoot := ExcludeTrailingPathDelimiter(ExpandFileName(FWebRoot));
+  LCurPath := LFullRoot;
+  for LIndex := 0 to High(LSegments) do
+  begin
+    LCurPath := IncludeTrailingPathDelimiter(LCurPath) + LSegments[LIndex];
+    if LIndex < High(LSegments) then
+    begin
+      if not PathIsRegularNonSymlink(LCurPath, True) then
+      begin
+        SendStaticNotFound(AResponse);
+        Exit;
+      end;
+    end;
+  end;
+  LFullTarget := ExpandFileName(LCurPath);
+  LRootPrefix := IncludeTrailingPathDelimiter(LFullRoot);
+  {$IFDEF MSWINDOWS}
+  if not SameText(Copy(LFullTarget, 1, Length(LRootPrefix)), LRootPrefix) then
+  {$ELSE}
+  if Copy(LFullTarget, 1, Length(LRootPrefix)) <> LRootPrefix then
+  {$ENDIF}
+  begin
+    SendStaticNotFound(AResponse);
+    Exit;
+  end;
+  if (not PathIsRegularNonSymlink(LFullTarget, False)) or
+      (not StaticMimeType(LFullTarget, LMime)) then
+  begin
+    SendStaticNotFound(AResponse);
+    Exit;
+  end;
+  try
+    LFileStream := TFileStream.Create(LFullTarget,
+      fmOpenRead or fmShareDenyWrite);
+    try
+      if (LFileStream.Size < 0) or
+          (LFileStream.Size > MuseServiceMaxStaticBytes) then
+      begin
+        SendStaticNotFound(AResponse);
+        Exit;
+      end;
+      LMem := TMemoryStream.Create;
+      if LFileStream.Size > 0 then
+      begin
+        LMem.CopyFrom(LFileStream, LFileStream.Size);
+      end;
+      LMem.Position := 0;
+    finally
+      LFileStream.Free;
+    end;
+  except
+    on Exception do
+    begin
+      SendStaticNotFound(AResponse);
+      Exit;
+    end;
+  end;
+  AResponse.Code := 200;
+  AResponse.ContentType := LMime;
+  AResponse.CacheControl := 'no-store';
+  AResponse.SetCustomHeader('X-Content-Type-Options', 'nosniff');
+  AResponse.SetCustomHeader('Content-Security-Policy', MuseServiceStaticCsp);
+  AResponse.SetCustomHeader('Referrer-Policy', 'no-referrer');
+  AResponse.SetCustomHeader('X-Frame-Options', 'DENY');
+  AResponse.ContentStream := LMem;
+  AResponse.FreeContentStream := True;
+end;
+
 procedure TMuseServiceHttpHandler.HandleRequest(ASender: TObject;
   var ARequest: TFPHTTPConnectionRequest;
   var AResponse: TFPHTTPConnectionResponse);
 var
+  LIsApiRoute: Boolean;
   LMethod: String;
   LPath: String;
+  LQPos: Integer;
+  LSegs: TStringArray;
 begin
   if ASender = nil then
   begin
@@ -2894,14 +5331,25 @@ begin
   end;
   try
     AResponse.CacheControl := 'no-store';
+    LMethod := ARequest.Method;
+    LPath := ARequest.PathInfo;
+    LQPos := Pos('?', LPath);
+    if LQPos > 0 then
+    begin
+      LPath := Copy(LPath, 1, LQPos - 1);
+    end;
+    LIsApiRoute := (Copy(LPath, 1, 4) = '/v1/') or (LPath = '/v1');
+    if (not LIsApiRoute) and (FWebRoot <> '') and (LMethod = 'GET') then
+    begin
+      HandleStaticAsset(ARequest, AResponse);
+      Exit;
+    end;
     if ARequest.GetCustomHeader(MuseServiceHeaderProtocol) <>
         IntToStr(MuseServiceProtocolVersion) then
     begin
       SendError(AResponse, ssInvalidRequest, 'Unsupported service protocol');
       Exit;
     end;
-    LMethod := ARequest.Method;
-    LPath := ARequest.PathInfo;
     if (LMethod = 'GET') and (LPath = '/v1/health') then
     begin
       HandleHealth(AResponse);
@@ -2952,6 +5400,26 @@ begin
     begin
       HandleRecoverOrphanPin(ARequest, AResponse);
     end
+    else if (LMethod = 'POST') and (LPath = '/v1/admin/collections') then
+    begin
+      HandleCreateCollection(ARequest, AResponse);
+    end
+    else if (LMethod = 'GET') and (LPath = '/v1/admin/collections') then
+    begin
+      HandleListCollections(ARequest, AResponse);
+    end
+    else if (LMethod = 'GET') and (LPath = '/v1/admin/selections') then
+    begin
+      HandleListSelections(ARequest, AResponse);
+    end
+    else if (LMethod = 'POST') and (LPath = '/v1/admin/jobs') then
+    begin
+      HandleStartLearningJob(ARequest, AResponse);
+    end
+    else if (LMethod = 'GET') and (LPath = '/v1/admin/jobs') then
+    begin
+      HandleListLearningJobs(ARequest, AResponse);
+    end
     else if (LMethod = 'GET') and (LPath = '/v1/models') then
     begin
       HandleListModels(ARequest, AResponse);
@@ -2972,6 +5440,10 @@ begin
     begin
       HandleListBranchTurns(ARequest, AResponse);
     end
+    else if (LMethod = 'POST') and (LPath = '/v1/branches/fork') then
+    begin
+      HandleForkBranch(ARequest, AResponse);
+    end
     else if (LMethod = 'POST') and (LPath = '/v1/turns/get') then
     begin
       HandleGetTurn(ARequest, AResponse);
@@ -2990,7 +5462,129 @@ begin
     end
     else
     begin
-      SendError(AResponse, ssNotFound, 'Unknown service endpoint');
+      LSegs := SplitPathSegments(LPath);
+      if (Length(LSegs) = 4) and (LSegs[0] = 'v1') and
+          (LSegs[1] = 'branches') and (LMethod = 'POST') and
+          (LSegs[3] = 'rename') then
+      begin
+        HandleRenameBranch(ARequest, AResponse, LSegs[2]);
+      end
+      else if (Length(LSegs) = 4) and (LSegs[0] = 'v1') and
+          (LSegs[1] = 'branches') and (LMethod = 'POST') and
+          (LSegs[3] = 'archive') then
+      begin
+        HandleArchiveBranch(ARequest, AResponse, LSegs[2]);
+      end
+      else if (Length(LSegs) = 4) and (LSegs[0] = 'v1') and
+          (LSegs[1] = 'branches') and (LMethod = 'POST') and
+          (LSegs[3] = 'delete') then
+      begin
+        HandleDeleteBranch(ARequest, AResponse, LSegs[2]);
+      end
+      else if (Length(LSegs) = 4) and (LSegs[0] = 'v1') and
+          (LSegs[1] = 'turns') and (LMethod = 'GET') and
+          (LSegs[3] = 'checkpoint') then
+      begin
+        HandleExportTurnCheckpointGet(ARequest, AResponse, LSegs[2]);
+      end
+      else if (Length(LSegs) = 4) and (LSegs[0] = 'v1') and
+          (LSegs[1] = 'admin') and (LSegs[2] = 'collections') and
+          (LMethod = 'GET') then
+      begin
+        HandleGetCollection(ARequest, AResponse, LSegs[3]);
+      end
+      else if (Length(LSegs) = 5) and (LSegs[0] = 'v1') and
+          (LSegs[1] = 'admin') and (LSegs[2] = 'collections') and
+          (LMethod = 'POST') and (LSegs[4] = 'diff') then
+      begin
+        HandleDiffCollection(ARequest, AResponse, LSegs[3]);
+      end
+      else if (Length(LSegs) = 5) and (LSegs[0] = 'v1') and
+          (LSegs[1] = 'admin') and (LSegs[2] = 'collections') and
+          (LMethod = 'POST') and (LSegs[4] = 'selections') then
+      begin
+        HandleFreezeSelection(ARequest, AResponse, LSegs[3]);
+      end
+      else if (Length(LSegs) = 6) and (LSegs[0] = 'v1') and
+          (LSegs[1] = 'admin') and (LSegs[2] = 'collections') and
+          (LMethod = 'POST') and (LSegs[4] = 'uploads') and
+          (LSegs[5] = 'start') then
+      begin
+        HandleStartSourceUpload(ARequest, AResponse, LSegs[3]);
+      end
+      else if (Length(LSegs) = 6) and (LSegs[0] = 'v1') and
+          (LSegs[1] = 'admin') and (LSegs[2] = 'collections') and
+          (LMethod = 'POST') and (LSegs[4] = 'sources') and
+          (LSegs[5] = 'remove') then
+      begin
+        HandleRemoveCollectionSource(ARequest, AResponse, LSegs[3]);
+      end
+      else if (Length(LSegs) = 7) and (LSegs[0] = 'v1') and
+          (LSegs[1] = 'admin') and (LSegs[2] = 'collections') and
+          (LMethod = 'POST') and (LSegs[4] = 'uploads') and
+          (LSegs[6] = 'chunk') then
+      begin
+        HandleAppendSourceChunk(ARequest, AResponse, LSegs[3], LSegs[5]);
+      end
+      else if (Length(LSegs) = 7) and (LSegs[0] = 'v1') and
+          (LSegs[1] = 'admin') and (LSegs[2] = 'collections') and
+          (LMethod = 'POST') and (LSegs[4] = 'uploads') and
+          (LSegs[6] = 'finish') then
+      begin
+        HandleFinishSourceUpload(ARequest, AResponse, LSegs[3], LSegs[5]);
+      end
+      else if (Length(LSegs) = 4) and (LSegs[0] = 'v1') and
+          (LSegs[1] = 'admin') and (LSegs[2] = 'selections') and
+          (LMethod = 'GET') then
+      begin
+        HandleGetSelection(ARequest, AResponse, LSegs[3]);
+      end
+      else if (Length(LSegs) = 4) and (LSegs[0] = 'v1') and
+          (LSegs[1] = 'admin') and (LSegs[2] = 'jobs') and
+          (LMethod = 'GET') then
+      begin
+        HandleGetLearningJob(ARequest, AResponse, LSegs[3]);
+      end
+      else if (Length(LSegs) = 5) and (LSegs[0] = 'v1') and
+          (LSegs[1] = 'admin') and (LSegs[2] = 'jobs') and
+          (LMethod = 'POST') and (LSegs[4] = 'cancel') then
+      begin
+        HandleCancelLearningJob(ARequest, AResponse, LSegs[3]);
+      end
+      else if (Length(LSegs) = 5) and (LSegs[0] = 'v1') and
+          (LSegs[1] = 'admin') and (LSegs[2] = 'models') and
+          (LMethod = 'GET') and (LSegs[4] = 'revisions') then
+      begin
+        HandleListModelRevisions(ARequest, AResponse, LSegs[3]);
+      end
+      else if (Length(LSegs) = 5) and (LSegs[0] = 'v1') and
+          (LSegs[1] = 'admin') and (LSegs[2] = 'models') and
+          (LMethod = 'POST') and (LSegs[4] = 'publish') then
+      begin
+        HandlePublishRevision(ARequest, AResponse, LSegs[3]);
+      end
+      else if (Length(LSegs) = 5) and (LSegs[0] = 'v1') and
+          (LSegs[1] = 'admin') and (LSegs[2] = 'models') and
+          (LMethod = 'POST') and (LSegs[4] = 'rollback') then
+      begin
+        HandleRollbackRevision(ARequest, AResponse, LSegs[3]);
+      end
+      else if (Length(LSegs) = 5) and (LSegs[0] = 'v1') and
+          (LSegs[1] = 'admin') and (LSegs[2] = 'models') and
+          (LMethod = 'POST') and (LSegs[4] = 'collect') then
+      begin
+        HandleCollectModelArtifacts(ARequest, AResponse, LSegs[3]);
+      end
+      else if (Length(LSegs) = 5) and (LSegs[0] = 'v1') and
+          (LSegs[1] = 'admin') and (LSegs[2] = 'models') and
+          (LMethod = 'GET') and (LSegs[4] = 'audit') then
+      begin
+        HandleListReleaseAudit(ARequest, AResponse, LSegs[3]);
+      end
+      else
+      begin
+        SendError(AResponse, ssNotFound, 'Unknown service endpoint');
+      end;
     end;
   except
     on Exception do
@@ -3032,6 +5626,16 @@ end;
 function TMuseServiceHttpServer.GetService: TMuseService;
 begin
   Result := FHandler.Service;
+end;
+
+function TMuseServiceHttpServer.GetWebRoot: String;
+begin
+  Result := FHandler.WebRoot;
+end;
+
+procedure TMuseServiceHttpServer.SetWebRoot(const AValue: String);
+begin
+  FHandler.WebRoot := AValue;
 end;
 
 function TMuseServiceHttpServer.Start(out AError: String;
@@ -3147,6 +5751,50 @@ begin
   begin
     raise EArgumentException.Create(
       'Muse service client response limit is invalid');
+  end;
+end;
+
+function TMuseServiceHttpClient.RawGet(const APath: String;
+  out AHttpCode: Integer; out AHeaders, ABody, AError: String): Boolean;
+var
+  LClient: TFPHTTPClient;
+  LRespRaw: RawByteString;
+  LRespStream: TBoundedResponseStream;
+begin
+  Result := False;
+  AHttpCode := 0;
+  AHeaders := '';
+  ABody := '';
+  AError := '';
+  ValidateConfiguration;
+  LClient := TMuseHttpClient.Create(nil);
+  LRespStream := TBoundedResponseStream.Create;
+  LRespStream.Limit := FMaxResponseBytes;
+  try
+    LClient.ConnectTimeout := FConnectTimeout;
+    LClient.IOTimeout := FIOTimeout;
+    LClient.AllowRedirect := False;
+    try
+      LClient.HTTPMethod('GET', FBaseURL + APath, LRespStream,
+        [200, 400, 401, 403, 404, 409, 413, 422, 500, 503]);
+      AHttpCode := LClient.ResponseStatusCode;
+      AHeaders := LClient.ResponseHeaders.Text;
+      SetLength(LRespRaw, Integer(LRespStream.Size));
+      if LRespStream.Size > 0 then
+      begin
+        Move(LRespStream.Memory^, LRespRaw[1], Integer(LRespStream.Size));
+      end;
+      ABody := String(LRespRaw);
+      Result := True;
+    except
+      on LException: Exception do
+      begin
+        AError := LException.Message;
+      end;
+    end;
+  finally
+    LRespStream.Free;
+    LClient.Free;
   end;
 end;
 
@@ -3659,57 +6307,24 @@ end;
 
 function TMuseServiceHttpClient.ListBranches(const AToken: String;
   out ABranches: TServiceBranchInfos; out AError: String): TServiceStatus;
-var
-  LArr: TJSONArray;
-  LCode: Integer;
-  LIndex: Integer;
-  LObj: TJSONObject;
-  LRootObj: TObject;
 begin
-  ABranches := nil;
-  if not JsonRequest('GET', '/v1/branches', AToken, '', LCode, Result,
-      LRootObj, AError) then
-  begin
-    Exit;
-  end;
-  LObj := TJSONObject(LRootObj);
-  try
-    if Result = ssOk then
-    begin
-      LArr := JsonOptArray(LObj, 'branches');
-      if LArr <> nil then
-      begin
-        SetLength(ABranches, LArr.Count);
-        for LIndex := 0 to LArr.Count - 1 do
-        begin
-          if (LArr.Items[LIndex].JSONType <> jtObject) or
-              (not JsonToBranch(TJSONObject(LArr.Items[LIndex]),
-              ABranches[LIndex])) then
-          begin
-            ABranches := nil;
-            AError := 'Invalid branch list entry';
-            Exit(ssInternalError);
-          end;
-        end;
-      end;
-    end;
-  finally
-    LObj.Free;
-  end;
+  Result := SearchBranches(AToken, '', True, ABranches, AError);
 end;
 
 function TMuseServiceHttpClient.GetBranch(const AToken, ABranchId: String;
   out ABranch: TServiceBranchInfo; out AError: String): TServiceStatus;
 var
+  LBranchId: String;
   LCode: Integer;
   LObj: TJSONObject;
   LReq: TJSONObject;
   LRootObj: TObject;
 begin
+  LBranchId := ABranchId;
   ABranch := Default(TServiceBranchInfo);
   LReq := TJSONObject.Create;
   try
-    LReq.Add('branch_id', ABranchId);
+    LReq.Add('branch_id', LBranchId);
     if not JsonRequest('POST', '/v1/branches/get', AToken, LReq.AsJSON,
         LCode, Result, LRootObj, AError) then
     begin
@@ -3740,11 +6355,13 @@ var
   LObj: TJSONObject;
   LReq: TJSONObject;
   LRootObj: TObject;
+  LTurnId: String;
 begin
+  LTurnId := ATurnId;
   ATurn := Default(TServiceTurnInfo);
   LReq := TJSONObject.Create;
   try
-    LReq.Add('turn_id', ATurnId);
+    LReq.Add('turn_id', LTurnId);
     if not JsonRequest('POST', '/v1/turns/get', AToken, LReq.AsJSON, LCode,
         Result, LRootObj, AError) then
     begin
@@ -4027,6 +6644,1070 @@ begin
         JsonOptString(LObj, 'outcome', 'failed_before_removal'), AOutcome) then
     begin
       AOutcome := aroFailedBeforeRemoval;
+    end;
+  finally
+    LObj.Free;
+  end;
+end;
+
+function TMuseServiceHttpClient.RenameBranch(const AToken, ABranchId,
+  ATitle: String; out ABranch: TServiceBranchInfo;
+  out AError: String): TServiceStatus;
+var
+  LBranchId: String;
+  LCode: Integer;
+  LObj: TJSONObject;
+  LPath: String;
+  LReq: TJSONObject;
+  LRootObj: TObject;
+  LTitle: String;
+begin
+  LBranchId := ABranchId;
+  LTitle := ATitle;
+  ABranch := Default(TServiceBranchInfo);
+  LPath := '/v1/branches/' + PercentEncode(LBranchId) + '/rename';
+  LReq := TJSONObject.Create;
+  try
+    LReq.Add('title', LTitle);
+    if not JsonRequest('POST', LPath, AToken, LReq.AsJSON, LCode, Result,
+        LRootObj, AError) then
+    begin
+      Exit;
+    end;
+  finally
+    LReq.Free;
+  end;
+  LObj := TJSONObject(LRootObj);
+  try
+    if Result = ssOk then
+    begin
+      if not JsonToBranch(JsonOptObject(LObj, 'branch'), ABranch) then
+      begin
+        AError := 'Invalid branch payload in rename response';
+        Result := ssInternalError;
+      end;
+    end;
+  finally
+    LObj.Free;
+  end;
+end;
+
+function TMuseServiceHttpClient.ArchiveBranch(const AToken, ABranchId: String;
+  const AArchived: Boolean; out ABranch: TServiceBranchInfo;
+  out AError: String): TServiceStatus;
+var
+  LBranchId: String;
+  LCode: Integer;
+  LObj: TJSONObject;
+  LPath: String;
+  LReq: TJSONObject;
+  LRootObj: TObject;
+begin
+  LBranchId := ABranchId;
+  ABranch := Default(TServiceBranchInfo);
+  LPath := '/v1/branches/' + PercentEncode(LBranchId) + '/archive';
+  LReq := TJSONObject.Create;
+  try
+    LReq.Add('archived', AArchived);
+    if not JsonRequest('POST', LPath, AToken, LReq.AsJSON, LCode, Result,
+        LRootObj, AError) then
+    begin
+      Exit;
+    end;
+  finally
+    LReq.Free;
+  end;
+  LObj := TJSONObject(LRootObj);
+  try
+    if Result = ssOk then
+    begin
+      if not JsonToBranch(JsonOptObject(LObj, 'branch'), ABranch) then
+      begin
+        AError := 'Invalid branch payload in archive response';
+        Result := ssInternalError;
+      end;
+    end;
+  finally
+    LObj.Free;
+  end;
+end;
+
+function TMuseServiceHttpClient.DeleteBranch(const AToken, ABranchId: String;
+  out AError: String): TServiceStatus;
+var
+  LCode: Integer;
+  LPath: String;
+  LRootObj: TObject;
+begin
+  LPath := '/v1/branches/' + PercentEncode(ABranchId) + '/delete';
+  if not JsonRequest('POST', LPath, AToken, '{}', LCode, Result,
+      LRootObj, AError) then
+  begin
+    Exit;
+  end;
+  LRootObj.Free;
+end;
+
+function TMuseServiceHttpClient.SearchBranches(const AToken, AQuery: String;
+  const AIncludeArchived: Boolean; out ABranches: TServiceBranchInfos;
+  out AError: String): TServiceStatus;
+var
+  LArr: TJSONArray;
+  LCode: Integer;
+  LIndex: Integer;
+  LObj: TJSONObject;
+  LPath: String;
+  LRootObj: TObject;
+  LSep: String;
+begin
+  ABranches := nil;
+  LPath := '/v1/branches';
+  LSep := '?';
+  if AQuery <> '' then
+  begin
+    LPath := LPath + LSep + 'q=' + PercentEncode(AQuery);
+    LSep := '&';
+  end;
+  if AIncludeArchived then
+  begin
+    LPath := LPath + LSep + 'include_archived=1';
+  end;
+  if not JsonRequest('GET', LPath, AToken, '', LCode, Result,
+      LRootObj, AError) then
+  begin
+    Exit;
+  end;
+  LObj := TJSONObject(LRootObj);
+  try
+    if Result = ssOk then
+    begin
+      LArr := JsonOptArray(LObj, 'branches');
+      if LArr <> nil then
+      begin
+        SetLength(ABranches, LArr.Count);
+        for LIndex := 0 to LArr.Count - 1 do
+        begin
+          if (LArr.Items[LIndex].JSONType <> jtObject) or
+              (not JsonToBranch(TJSONObject(LArr.Items[LIndex]),
+              ABranches[LIndex])) then
+          begin
+            ABranches := nil;
+            AError := 'Invalid branch list entry';
+            Exit(ssInternalError);
+          end;
+        end;
+      end;
+    end;
+  finally
+    LObj.Free;
+  end;
+end;
+
+function TMuseServiceHttpClient.ListBranchTurnsPaged(const AToken,
+  ABranchId: String; const AOffset, ALimit: Integer;
+  out ATurns: TServiceTurnInfos; out ATotal: Integer;
+  out AError: String): TServiceStatus;
+var
+  LArr: TJSONArray;
+  LCode: Integer;
+  LIndex: Integer;
+  LObj: TJSONObject;
+  LReq: TJSONObject;
+  LRootObj: TObject;
+begin
+  ATurns := nil;
+  ATotal := 0;
+  LReq := TJSONObject.Create;
+  try
+    LReq.Add('branch_id', ABranchId);
+    LReq.Add('offset', AOffset);
+    LReq.Add('limit', ALimit);
+    if not JsonRequest('POST', '/v1/branches/turns', AToken, LReq.AsJSON,
+        LCode, Result, LRootObj, AError) then
+    begin
+      Exit;
+    end;
+  finally
+    LReq.Free;
+  end;
+  LObj := TJSONObject(LRootObj);
+  try
+    if Result = ssOk then
+    begin
+      LArr := JsonOptArray(LObj, 'turns');
+      if LArr <> nil then
+      begin
+        SetLength(ATurns, LArr.Count);
+        for LIndex := 0 to LArr.Count - 1 do
+        begin
+          if (LArr.Items[LIndex].JSONType <> jtObject) or
+              (not JsonToTurn(TJSONObject(LArr.Items[LIndex]),
+              ATurns[LIndex])) then
+          begin
+            ATurns := nil;
+            AError := 'Invalid turn list entry';
+            Exit(ssInternalError);
+          end;
+        end;
+      end;
+      ATotal := JsonOptInt(LObj, 'total', Length(ATurns));
+    end;
+  finally
+    LObj.Free;
+  end;
+end;
+
+function TMuseServiceHttpClient.ForkBranchFromTurn(const AToken: String;
+  const ARequest: TServiceForkRequest; out ABranch: TServiceBranchInfo;
+  out AResponse: TServiceGenerateResponse): TServiceStatus;
+var
+  LCode: Integer;
+  LError: String;
+  LObj: TJSONObject;
+  LReq: TJSONObject;
+  LRespObj: TJSONObject;
+  LRootObj: TObject;
+begin
+  ABranch := Default(TServiceBranchInfo);
+  AResponse := Default(TServiceGenerateResponse);
+  LReq := TJSONObject.Create;
+  try
+    LReq.Add('source_branch_id', ARequest.SourceBranchId);
+    LReq.Add('source_turn_id', ARequest.SourceTurnId);
+    LReq.Add('parent_turn_id', ARequest.SourceTurnId);
+    LReq.Add('source_graph_ref', ARequest.SourceGraphRef);
+    LReq.Add('request_id', ARequest.RequestId);
+    LReq.Add('target_model_id', ARequest.TargetModelId);
+    LReq.Add('model_id', ARequest.TargetModelId);
+    LReq.Add('target_revision_id', ARequest.TargetRevisionId);
+    LReq.Add('revision_id', ARequest.TargetRevisionId);
+    LReq.Add('title', ARequest.Title);
+    LReq.Add('byte_length', ARequest.DeclaredByteLength);
+    LReq.Add('payload_base64',
+      EncodeWireBase64(RawToBytes(ARequest.PromptBytes)));
+    LReq.Add('use_options', ARequest.UseOptions);
+    LReq.Add('rebind_only', ARequest.RebindOnly);
+    if ARequest.UseOptions then
+    begin
+      LReq.Add('options', OptionsToJson(ARequest.Options));
+    end;
+    if not JsonRequest('POST', '/v1/branches/fork', AToken, LReq.AsJSON,
+        LCode, Result, LRootObj, LError) then
+    begin
+      AResponse.ErrorMessage := LError;
+      Exit;
+    end;
+  finally
+    LReq.Free;
+  end;
+  LObj := TJSONObject(LRootObj);
+  try
+    if JsonOptObject(LObj, 'branch') <> nil then
+    begin
+      JsonToBranch(JsonOptObject(LObj, 'branch'), ABranch);
+    end;
+    LRespObj := JsonOptObject(LObj, 'response');
+    if LRespObj <> nil then
+    begin
+      if not JsonToGenerateResponse(LRespObj, AResponse) then
+      begin
+        AResponse := Default(TServiceGenerateResponse);
+        AResponse.ErrorMessage := 'Malformed fork response payload';
+        Result := ssInternalError;
+      end;
+    end;
+    if (AResponse.ErrorMessage = '') and (LError <> '') then
+    begin
+      AResponse.ErrorMessage := LError;
+    end;
+  finally
+    LObj.Free;
+  end;
+end;
+
+function TMuseServiceHttpClient.CreateCollection(const AAdminToken, AModelId,
+  AName: String; out ACollection: TServiceCollection;
+  out AError: String): TServiceStatus;
+var
+  LCode: Integer;
+  LObj: TJSONObject;
+  LReq: TJSONObject;
+  LRootObj: TObject;
+begin
+  ACollection := Default(TServiceCollection);
+  LReq := TJSONObject.Create;
+  try
+    LReq.Add('model_id', AModelId);
+    LReq.Add('name', AName);
+    if not JsonRequest('POST', '/v1/admin/collections', AAdminToken,
+        LReq.AsJSON, LCode, Result, LRootObj, AError) then
+    begin
+      Exit;
+    end;
+  finally
+    LReq.Free;
+  end;
+  LObj := TJSONObject(LRootObj);
+  try
+    if Result = ssOk then
+    begin
+      if not JsonToCollection(JsonOptObject(LObj, 'collection'),
+          ACollection) then
+      begin
+        AError := 'Invalid collection payload';
+        Result := ssInternalError;
+      end;
+    end;
+  finally
+    LObj.Free;
+  end;
+end;
+
+function TMuseServiceHttpClient.ListCollections(const AAdminToken,
+  AModelId: String; out ACollections: TServiceCollections;
+  out AError: String): TServiceStatus;
+var
+  LArr: TJSONArray;
+  LCode: Integer;
+  LIndex: Integer;
+  LObj: TJSONObject;
+  LPath: String;
+  LRootObj: TObject;
+begin
+  ACollections := nil;
+  LPath := '/v1/admin/collections';
+  if AModelId <> '' then
+  begin
+    LPath := LPath + '?model_id=' + PercentEncode(AModelId);
+  end;
+  if not JsonRequest('GET', LPath, AAdminToken, '', LCode, Result,
+      LRootObj, AError) then
+  begin
+    Exit;
+  end;
+  LObj := TJSONObject(LRootObj);
+  try
+    if Result = ssOk then
+    begin
+      LArr := JsonOptArray(LObj, 'collections');
+      if LArr <> nil then
+      begin
+        SetLength(ACollections, LArr.Count);
+        for LIndex := 0 to LArr.Count - 1 do
+        begin
+          if (LArr.Items[LIndex].JSONType <> jtObject) or
+              (not JsonToCollection(TJSONObject(LArr.Items[LIndex]),
+              ACollections[LIndex])) then
+          begin
+            ACollections := nil;
+            AError := 'Invalid collection list entry';
+            Exit(ssInternalError);
+          end;
+        end;
+      end;
+    end;
+  finally
+    LObj.Free;
+  end;
+end;
+
+function TMuseServiceHttpClient.GetCollection(const AAdminToken,
+  ACollectionId: String; out ACollection: TServiceCollection;
+  out AError: String): TServiceStatus;
+var
+  LCode: Integer;
+  LColId: String;
+  LObj: TJSONObject;
+  LPath: String;
+  LRootObj: TObject;
+begin
+  LColId := ACollectionId;
+  ACollection := Default(TServiceCollection);
+  LPath := '/v1/admin/collections/' + PercentEncode(LColId);
+  if not JsonRequest('GET', LPath, AAdminToken, '', LCode, Result,
+      LRootObj, AError) then
+  begin
+    Exit;
+  end;
+  LObj := TJSONObject(LRootObj);
+  try
+    if Result = ssOk then
+    begin
+      if not JsonToCollection(JsonOptObject(LObj, 'collection'),
+          ACollection) then
+      begin
+        AError := 'Invalid collection payload';
+        Result := ssInternalError;
+      end;
+    end;
+  finally
+    LObj.Free;
+  end;
+end;
+
+function TMuseServiceHttpClient.StartSourceUpload(const AAdminToken,
+  ACollectionId, ADisplayName, AContributionId: String;
+  const AExpectedBytes: Int64; const AReservedForEval: Boolean;
+  out AUploadId, AError: String): TServiceStatus;
+var
+  LCode: Integer;
+  LObj: TJSONObject;
+  LPath: String;
+  LReq: TJSONObject;
+  LRootObj: TObject;
+begin
+  AUploadId := '';
+  LPath := '/v1/admin/collections/' + PercentEncode(ACollectionId) +
+    '/uploads/start';
+  LReq := TJSONObject.Create;
+  try
+    LReq.Add('display_name', ADisplayName);
+    LReq.Add('contribution_id', AContributionId);
+    LReq.Add('expected_bytes', AExpectedBytes);
+    LReq.Add('reserved_for_eval', AReservedForEval);
+    if not JsonRequest('POST', LPath, AAdminToken, LReq.AsJSON, LCode,
+        Result, LRootObj, AError) then
+    begin
+      Exit;
+    end;
+  finally
+    LReq.Free;
+  end;
+  LObj := TJSONObject(LRootObj);
+  try
+    if Result = ssOk then
+    begin
+      AUploadId := JsonOptString(LObj, 'upload_id', '');
+      if AUploadId = '' then
+      begin
+        AError := 'Missing upload_id in start upload response';
+        Result := ssInternalError;
+      end;
+    end;
+  finally
+    LObj.Free;
+  end;
+end;
+
+function TMuseServiceHttpClient.AppendSourceChunk(const AAdminToken,
+  ACollectionId, AUploadId: String; const AChunkBytes: TBytes;
+  const ADeclaredLen: Int64; out AReceivedBytes: Int64;
+  out AError: String): TServiceStatus;
+var
+  LCode: Integer;
+  LObj: TJSONObject;
+  LPath: String;
+  LReq: TJSONObject;
+  LRootObj: TObject;
+begin
+  AReceivedBytes := 0;
+  LPath := '/v1/admin/collections/' + PercentEncode(ACollectionId) +
+    '/uploads/' + PercentEncode(AUploadId) + '/chunk';
+  LReq := TJSONObject.Create;
+  try
+    LReq.Add('byte_length', ADeclaredLen);
+    LReq.Add('payload_base64', EncodeWireBase64(AChunkBytes));
+    if not JsonRequest('POST', LPath, AAdminToken, LReq.AsJSON, LCode,
+        Result, LRootObj, AError) then
+    begin
+      Exit;
+    end;
+  finally
+    LReq.Free;
+  end;
+  LObj := TJSONObject(LRootObj);
+  try
+    if Result = ssOk then
+    begin
+      AReceivedBytes := JsonOptInt64(LObj, 'received_bytes', 0);
+    end;
+  finally
+    LObj.Free;
+  end;
+end;
+
+function TMuseServiceHttpClient.FinishSourceUpload(const AAdminToken,
+  ACollectionId, AUploadId: String; out AItem: TServiceSourceItem;
+  out AError: String): TServiceStatus;
+var
+  LCode: Integer;
+  LObj: TJSONObject;
+  LPath: String;
+  LRootObj: TObject;
+begin
+  AItem := Default(TServiceSourceItem);
+  LPath := '/v1/admin/collections/' + PercentEncode(ACollectionId) +
+    '/uploads/' + PercentEncode(AUploadId) + '/finish';
+  if not JsonRequest('POST', LPath, AAdminToken, '{}', LCode, Result,
+      LRootObj, AError) then
+  begin
+    Exit;
+  end;
+  LObj := TJSONObject(LRootObj);
+  try
+    if Result = ssOk then
+    begin
+      if not JsonToSourceItem(JsonOptObject(LObj, 'item'), AItem) then
+      begin
+        AError := 'Invalid source item payload';
+        Result := ssInternalError;
+      end;
+    end;
+  finally
+    LObj.Free;
+  end;
+end;
+
+function TMuseServiceHttpClient.RemoveCollectionSource(const AAdminToken,
+  ACollectionId, AContributionId: String; out AError: String): TServiceStatus;
+var
+  LCode: Integer;
+  LPath: String;
+  LReq: TJSONObject;
+  LRootObj: TObject;
+begin
+  LPath := '/v1/admin/collections/' + PercentEncode(ACollectionId) +
+    '/sources/remove';
+  LReq := TJSONObject.Create;
+  try
+    LReq.Add('contribution_id', AContributionId);
+    LReq.Add('item_id', AContributionId);
+    if not JsonRequest('POST', LPath, AAdminToken, LReq.AsJSON, LCode,
+        Result, LRootObj, AError) then
+    begin
+      Exit;
+    end;
+  finally
+    LReq.Free;
+  end;
+  LRootObj.Free;
+end;
+
+function TMuseServiceHttpClient.DiffCollection(const AAdminToken,
+  ACollectionId, ABaseRevision: String; out ADiff: TServiceCollectionDiff;
+  out AError: String): TServiceStatus;
+var
+  LCode: Integer;
+  LObj: TJSONObject;
+  LPath: String;
+  LReq: TJSONObject;
+  LRootObj: TObject;
+begin
+  ADiff := Default(TServiceCollectionDiff);
+  LPath := '/v1/admin/collections/' + PercentEncode(ACollectionId) + '/diff';
+  LReq := TJSONObject.Create;
+  try
+    LReq.Add('base_revision', ABaseRevision);
+    if not JsonRequest('POST', LPath, AAdminToken, LReq.AsJSON, LCode,
+        Result, LRootObj, AError) then
+    begin
+      Exit;
+    end;
+  finally
+    LReq.Free;
+  end;
+  LObj := TJSONObject(LRootObj);
+  try
+    if Result = ssOk then
+    begin
+      if not JsonToDiff(JsonOptObject(LObj, 'diff'), ADiff) then
+      begin
+        AError := 'Invalid collection diff payload';
+        Result := ssInternalError;
+      end;
+    end;
+  finally
+    LObj.Free;
+  end;
+end;
+
+function TMuseServiceHttpClient.FreezeSelection(const AAdminToken,
+  ACollectionId, ABaseRevision: String; out ASelection: TServiceSelection;
+  out AError: String): TServiceStatus;
+var
+  LCode: Integer;
+  LObj: TJSONObject;
+  LPath: String;
+  LReq: TJSONObject;
+  LRootObj: TObject;
+begin
+  ASelection := Default(TServiceSelection);
+  LPath := '/v1/admin/collections/' + PercentEncode(ACollectionId) +
+    '/selections';
+  LReq := TJSONObject.Create;
+  try
+    LReq.Add('base_revision', ABaseRevision);
+    if not JsonRequest('POST', LPath, AAdminToken, LReq.AsJSON, LCode,
+        Result, LRootObj, AError) then
+    begin
+      Exit;
+    end;
+  finally
+    LReq.Free;
+  end;
+  LObj := TJSONObject(LRootObj);
+  try
+    if Result = ssOk then
+    begin
+      if not JsonToSelection(JsonOptObject(LObj, 'selection'),
+          ASelection) then
+      begin
+        AError := 'Invalid selection payload';
+        Result := ssInternalError;
+      end;
+    end;
+  finally
+    LObj.Free;
+  end;
+end;
+
+function TMuseServiceHttpClient.GetSelection(const AAdminToken,
+  ASelectionId: String; out ASelection: TServiceSelection;
+  out AError: String): TServiceStatus;
+var
+  LCode: Integer;
+  LObj: TJSONObject;
+  LPath: String;
+  LRootObj: TObject;
+  LSelId: String;
+begin
+  LSelId := ASelectionId;
+  ASelection := Default(TServiceSelection);
+  LPath := '/v1/admin/selections/' + PercentEncode(LSelId);
+  if not JsonRequest('GET', LPath, AAdminToken, '', LCode, Result,
+      LRootObj, AError) then
+  begin
+    Exit;
+  end;
+  LObj := TJSONObject(LRootObj);
+  try
+    if Result = ssOk then
+    begin
+      if not JsonToSelection(JsonOptObject(LObj, 'selection'),
+          ASelection) then
+      begin
+        AError := 'Invalid selection payload';
+        Result := ssInternalError;
+      end;
+    end;
+  finally
+    LObj.Free;
+  end;
+end;
+
+function TMuseServiceHttpClient.ListSelections(const AAdminToken,
+  AModelId: String; out ASelections: TServiceSelections;
+  out AError: String): TServiceStatus;
+var
+  LArr: TJSONArray;
+  LCode: Integer;
+  LIndex: Integer;
+  LObj: TJSONObject;
+  LPath: String;
+  LRootObj: TObject;
+begin
+  ASelections := nil;
+  LPath := '/v1/admin/selections';
+  if AModelId <> '' then
+  begin
+    LPath := LPath + '?model_id=' + PercentEncode(AModelId);
+  end;
+  if not JsonRequest('GET', LPath, AAdminToken, '', LCode, Result,
+      LRootObj, AError) then
+  begin
+    Exit;
+  end;
+  LObj := TJSONObject(LRootObj);
+  try
+    if Result = ssOk then
+    begin
+      LArr := JsonOptArray(LObj, 'selections');
+      if LArr <> nil then
+      begin
+        SetLength(ASelections, LArr.Count);
+        for LIndex := 0 to LArr.Count - 1 do
+        begin
+          if (LArr.Items[LIndex].JSONType <> jtObject) or
+              (not JsonToSelection(TJSONObject(LArr.Items[LIndex]),
+              ASelections[LIndex])) then
+          begin
+            ASelections := nil;
+            AError := 'Invalid selection list entry';
+            Exit(ssInternalError);
+          end;
+        end;
+      end;
+    end;
+  finally
+    LObj.Free;
+  end;
+end;
+
+function TMuseServiceHttpClient.StartLearningJob(const AAdminToken: String;
+  const ARequest: TServiceJobRequest; out AJob: TServiceLearningJob;
+  out AError: String): TServiceStatus;
+var
+  LCode: Integer;
+  LObj: TJSONObject;
+  LReq: TJSONObject;
+  LRootObj: TObject;
+begin
+  AJob := Default(TServiceLearningJob);
+  LReq := TJSONObject.Create;
+  try
+    LReq.Add('request_id', ARequest.RequestId);
+    LReq.Add('model_id', ARequest.ModelId);
+    LReq.Add('selection_id', ARequest.SelectionId);
+    LReq.Add('collection_id', ARequest.CollectionId);
+    LReq.Add('base_revision', ARequest.BaseRevision);
+    LReq.Add('target_revision', ARequest.TargetRevision);
+    LReq.Add('mode', StageModeName(ARequest.Mode));
+    LReq.Add('enable_clouds', ARequest.EnableClouds);
+    LReq.Add('cancel_before_build', ARequest.CancelBeforeBuild);
+    LReq.Add('cancel_before_write', ARequest.CancelBeforeWrite);
+    if not JsonRequest('POST', '/v1/admin/jobs', AAdminToken, LReq.AsJSON,
+        LCode, Result, LRootObj, AError) then
+    begin
+      Exit;
+    end;
+  finally
+    LReq.Free;
+  end;
+  LObj := TJSONObject(LRootObj);
+  try
+    if Result = ssOk then
+    begin
+      if not JsonToJob(JsonOptObject(LObj, 'job'), AJob) then
+      begin
+        AError := 'Invalid learning job payload';
+        Result := ssInternalError;
+      end;
+    end;
+  finally
+    LObj.Free;
+  end;
+end;
+
+function TMuseServiceHttpClient.ListLearningJobs(const AAdminToken,
+  AModelId: String; out AJobs: TServiceLearningJobs;
+  out AError: String): TServiceStatus;
+var
+  LArr: TJSONArray;
+  LCode: Integer;
+  LIndex: Integer;
+  LObj: TJSONObject;
+  LPath: String;
+  LRootObj: TObject;
+begin
+  AJobs := nil;
+  LPath := '/v1/admin/jobs';
+  if AModelId <> '' then
+  begin
+    LPath := LPath + '?model_id=' + PercentEncode(AModelId);
+  end;
+  if not JsonRequest('GET', LPath, AAdminToken, '', LCode, Result,
+      LRootObj, AError) then
+  begin
+    Exit;
+  end;
+  LObj := TJSONObject(LRootObj);
+  try
+    if Result = ssOk then
+    begin
+      LArr := JsonOptArray(LObj, 'jobs');
+      if LArr <> nil then
+      begin
+        SetLength(AJobs, LArr.Count);
+        for LIndex := 0 to LArr.Count - 1 do
+        begin
+          if (LArr.Items[LIndex].JSONType <> jtObject) or
+              (not JsonToJob(TJSONObject(LArr.Items[LIndex]),
+              AJobs[LIndex])) then
+          begin
+            AJobs := nil;
+            AError := 'Invalid learning job list entry';
+            Exit(ssInternalError);
+          end;
+        end;
+      end;
+    end;
+  finally
+    LObj.Free;
+  end;
+end;
+
+function TMuseServiceHttpClient.GetLearningJob(const AAdminToken,
+  AJobId: String; out AJob: TServiceLearningJob;
+  out AError: String): TServiceStatus;
+var
+  LCode: Integer;
+  LJobId: String;
+  LObj: TJSONObject;
+  LPath: String;
+  LRootObj: TObject;
+begin
+  LJobId := AJobId;
+  AJob := Default(TServiceLearningJob);
+  LPath := '/v1/admin/jobs/' + PercentEncode(LJobId);
+  if not JsonRequest('GET', LPath, AAdminToken, '', LCode, Result,
+      LRootObj, AError) then
+  begin
+    Exit;
+  end;
+  LObj := TJSONObject(LRootObj);
+  try
+    if Result = ssOk then
+    begin
+      if not JsonToJob(JsonOptObject(LObj, 'job'), AJob) then
+      begin
+        AError := 'Invalid learning job payload';
+        Result := ssInternalError;
+      end;
+    end;
+  finally
+    LObj.Free;
+  end;
+end;
+
+function TMuseServiceHttpClient.CancelLearningJob(const AAdminToken,
+  AJobId: String; out AJob: TServiceLearningJob;
+  out AError: String): TServiceStatus;
+var
+  LCode: Integer;
+  LJobId: String;
+  LObj: TJSONObject;
+  LPath: String;
+  LRootObj: TObject;
+begin
+  LJobId := AJobId;
+  AJob := Default(TServiceLearningJob);
+  LPath := '/v1/admin/jobs/' + PercentEncode(LJobId) + '/cancel';
+  if not JsonRequest('POST', LPath, AAdminToken, '{}', LCode, Result,
+      LRootObj, AError) then
+  begin
+    Exit;
+  end;
+  LObj := TJSONObject(LRootObj);
+  try
+    if Result = ssOk then
+    begin
+      if not JsonToJob(JsonOptObject(LObj, 'job'), AJob) then
+      begin
+        AError := 'Invalid learning job payload';
+        Result := ssInternalError;
+      end;
+    end;
+  finally
+    LObj.Free;
+  end;
+end;
+
+function TMuseServiceHttpClient.ListModelRevisions(const AAdminToken,
+  AModelId: String; out ADefaultRevision: String;
+  out ARevisions: TServiceModelRevisionInfos;
+  out AError: String): TServiceStatus;
+var
+  LArr: TJSONArray;
+  LCode: Integer;
+  LIndex: Integer;
+  LObj: TJSONObject;
+  LPath: String;
+  LRootObj: TObject;
+begin
+  ADefaultRevision := '';
+  ARevisions := nil;
+  LPath := '/v1/admin/models/' + PercentEncode(AModelId) + '/revisions';
+  if not JsonRequest('GET', LPath, AAdminToken, '', LCode, Result,
+      LRootObj, AError) then
+  begin
+    Exit;
+  end;
+  LObj := TJSONObject(LRootObj);
+  try
+    if Result = ssOk then
+    begin
+      ADefaultRevision := JsonOptString(LObj, 'default_revision', '');
+      LArr := JsonOptArray(LObj, 'revisions');
+      if LArr <> nil then
+      begin
+        SetLength(ARevisions, LArr.Count);
+        for LIndex := 0 to LArr.Count - 1 do
+        begin
+          if (LArr.Items[LIndex].JSONType <> jtObject) or
+              (not JsonToModelRevision(TJSONObject(LArr.Items[LIndex]),
+              ARevisions[LIndex])) then
+          begin
+            ARevisions := nil;
+            AError := 'Invalid model revision entry';
+            Exit(ssInternalError);
+          end;
+        end;
+      end;
+    end;
+  finally
+    LObj.Free;
+  end;
+end;
+
+function TMuseServiceHttpClient.PublishRevision(const AAdminToken, AModelId,
+  AExpectedDefault, ATargetRevision, AReason: String;
+  out ACurrentDefault: String; out AAuditEntry: TServiceReleaseAuditEntry;
+  out AError: String): TServiceStatus;
+var
+  LCode: Integer;
+  LObj: TJSONObject;
+  LPath: String;
+  LReq: TJSONObject;
+  LRootObj: TObject;
+begin
+  ACurrentDefault := '';
+  AAuditEntry := Default(TServiceReleaseAuditEntry);
+  LPath := '/v1/admin/models/' + PercentEncode(AModelId) + '/publish';
+  LReq := TJSONObject.Create;
+  try
+    LReq.Add('expected_default', AExpectedDefault);
+    LReq.Add('target_revision', ATargetRevision);
+    LReq.Add('reason', AReason);
+    if not JsonRequest('POST', LPath, AAdminToken, LReq.AsJSON, LCode,
+        Result, LRootObj, AError) then
+    begin
+      Exit;
+    end;
+  finally
+    LReq.Free;
+  end;
+  LObj := TJSONObject(LRootObj);
+  try
+    ACurrentDefault := JsonOptString(LObj, 'current_default', '');
+    if JsonOptObject(LObj, 'audit') <> nil then
+    begin
+      JsonToReleaseAudit(JsonOptObject(LObj, 'audit'), AAuditEntry);
+    end;
+  finally
+    LObj.Free;
+  end;
+end;
+
+function TMuseServiceHttpClient.RollbackRevision(const AAdminToken, AModelId,
+  AExpectedDefault, ATargetRevision, AReason: String;
+  out ACurrentDefault: String; out AAuditEntry: TServiceReleaseAuditEntry;
+  out AError: String): TServiceStatus;
+var
+  LCode: Integer;
+  LObj: TJSONObject;
+  LPath: String;
+  LReq: TJSONObject;
+  LRootObj: TObject;
+begin
+  ACurrentDefault := '';
+  AAuditEntry := Default(TServiceReleaseAuditEntry);
+  LPath := '/v1/admin/models/' + PercentEncode(AModelId) + '/rollback';
+  LReq := TJSONObject.Create;
+  try
+    LReq.Add('expected_default', AExpectedDefault);
+    LReq.Add('target_revision', ATargetRevision);
+    LReq.Add('reason', AReason);
+    if not JsonRequest('POST', LPath, AAdminToken, LReq.AsJSON, LCode,
+        Result, LRootObj, AError) then
+    begin
+      Exit;
+    end;
+  finally
+    LReq.Free;
+  end;
+  LObj := TJSONObject(LRootObj);
+  try
+    ACurrentDefault := JsonOptString(LObj, 'current_default', '');
+    if JsonOptObject(LObj, 'audit') <> nil then
+    begin
+      JsonToReleaseAudit(JsonOptObject(LObj, 'audit'), AAuditEntry);
+    end;
+  finally
+    LObj.Free;
+  end;
+end;
+
+function TMuseServiceHttpClient.CollectModelArtifacts(const AAdminToken,
+  AModelId: String; out ARemovedObjects: Integer;
+  out AProtectedRevisions: TArgoRevisionIDs;
+  out AError: String): TServiceStatus;
+var
+  LArr: TJSONArray;
+  LCode: Integer;
+  LIndex: Integer;
+  LObj: TJSONObject;
+  LPath: String;
+  LRootObj: TObject;
+begin
+  ARemovedObjects := 0;
+  AProtectedRevisions := nil;
+  LPath := '/v1/admin/models/' + PercentEncode(AModelId) + '/collect';
+  if not JsonRequest('POST', LPath, AAdminToken, '{}', LCode, Result,
+      LRootObj, AError) then
+  begin
+    Exit;
+  end;
+  LObj := TJSONObject(LRootObj);
+  try
+    if Result = ssOk then
+    begin
+      ARemovedObjects := JsonOptInt(LObj, 'removed_objects', 0);
+      LArr := JsonOptArray(LObj, 'protected_revisions');
+      if LArr <> nil then
+      begin
+        SetLength(AProtectedRevisions, LArr.Count);
+        for LIndex := 0 to LArr.Count - 1 do
+        begin
+          if LArr.Items[LIndex].JSONType = jtString then
+          begin
+            AProtectedRevisions[LIndex] := LArr.Strings[LIndex];
+          end;
+        end;
+      end;
+    end;
+  finally
+    LObj.Free;
+  end;
+end;
+
+function TMuseServiceHttpClient.ListReleaseAudit(const AAdminToken,
+  AModelId: String; out AEntries: TServiceReleaseAuditEntries;
+  out AError: String): TServiceStatus;
+var
+  LArr: TJSONArray;
+  LCode: Integer;
+  LIndex: Integer;
+  LObj: TJSONObject;
+  LPath: String;
+  LRootObj: TObject;
+begin
+  AEntries := nil;
+  LPath := '/v1/admin/models/' + PercentEncode(AModelId) + '/audit';
+  if not JsonRequest('GET', LPath, AAdminToken, '', LCode, Result,
+      LRootObj, AError) then
+  begin
+    Exit;
+  end;
+  LObj := TJSONObject(LRootObj);
+  try
+    if Result = ssOk then
+    begin
+      LArr := JsonOptArray(LObj, 'entries');
+      if LArr <> nil then
+      begin
+        SetLength(AEntries, LArr.Count);
+        for LIndex := 0 to LArr.Count - 1 do
+        begin
+          if (LArr.Items[LIndex].JSONType <> jtObject) or
+              (not JsonToReleaseAudit(TJSONObject(LArr.Items[LIndex]),
+              AEntries[LIndex])) then
+          begin
+            AEntries := nil;
+            AError := 'Invalid release audit entry';
+            Exit(ssInternalError);
+          end;
+        end;
+      end;
     end;
   finally
     LObj.Free;

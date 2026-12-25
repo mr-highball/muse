@@ -14,7 +14,7 @@ param(
     'boundary', 'smoke', 'replay', 'benchmark', 'evidence', 'adaptive',
     'cloud', 'ranking', 'argo', 'routing', 'collapse', 'sessions', 'pipeline',
     'lifecycle', 'remote', 'nextbyte', 'propagation', 'learnedpaths',
-    'edit', 'editcompare', 'accounts'
+    'edit', 'editcompare', 'accounts', 'harness'
   )
 )
 
@@ -88,7 +88,7 @@ try {
         & $executable verify "$run/replay.txt"
       }
       { $_ -in 'argo', 'routing', 'collapse', 'benchmark', 'learnedpaths',
-          'transforms', 'edit', 'editcompare' } {
+          'transforms', 'edit', 'editcompare', 'editdiscover', 'historystop' } {
         & $executable "$run/$test"
       }
       'sessions' {
@@ -121,12 +121,12 @@ try {
         }
         & $executable "$run/remote" "./$bin/argo.peer$suffix"
       }
-      'accounts' {
+      { $_ -in 'accounts', 'harness' } {
         & $fpc.Source @options 'tools/muse.serviced.lpr'
         if ($LASTEXITCODE -ne 0) {
           throw 'Compilation of muse.serviced failed.'
         }
-        & $executable "$run/accounts" "./$bin/muse.serviced$suffix"
+        & $executable "$run/$test" "./$bin/muse.serviced$suffix"
       }
       default {
         & $executable

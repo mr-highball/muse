@@ -146,11 +146,13 @@ var
   LRoot: String;
   LServer: TFPHTTPServer;
   LService: TMuseService;
+  LWebRoot: String;
 
 begin
   LRoot := ArgumentValue('--root');
   LPortText := ArgumentValue('--port');
   LReadyFile := ArgumentValue('--ready-file');
+  LWebRoot := ArgumentValue('--web-root');
   LBootstrapUser := ArgumentValue('--bootstrap-admin');
   LBootstrapPasswordFile := ArgumentValue('--bootstrap-password-file');
 
@@ -180,6 +182,14 @@ begin
   begin
     raise EArgumentException.Create('Missing --ready-file value');
   end;
+  if HasArgument('--web-root') and (LWebRoot = '') then
+  begin
+    raise EArgumentException.Create('Missing --web-root value');
+  end;
+  if (LWebRoot <> '') and (not DirectoryExists(LWebRoot)) then
+  begin
+    raise EArgumentException.Create('Web root directory does not exist');
+  end;
 
   LPort := ParsePositiveInt('--port', LPortText, 1024, 65535, 0);
   LCacheCapacity := ParsePositiveInt('--cache-capacity',
@@ -203,6 +213,10 @@ begin
   try
     MaybeBootstrapAdmin(LService, LBootstrapUser, LBootstrapPasswordFile);
     LHandler := TMuseServiceHttpHandler.Create(LService, False);
+    if LWebRoot <> '' then
+    begin
+      LHandler.WebRoot := LWebRoot;
+    end;
     LServer := TFPHTTPServer.Create(nil);
     LServer.Address := '127.0.0.1';
     LServer.Port := Word(LPort);
