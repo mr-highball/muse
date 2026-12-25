@@ -1139,6 +1139,19 @@ begin
     (AIsland.NegSpace.SeenFollowers[3] <> 0);
 end;
 
+function IslandHasLegacyOnlyConflict(const AIsland: TMuseIsland): Boolean;
+begin
+  Result := AIsland.FluxLegacySynthesized and
+    ((AIsland.Glue.StartGlueFlux <> 0) or
+    (AIsland.Glue.MaxSingleLeakTail <> 0) or
+    (AIsland.NegSpace.TotalExposures <> 0) or
+    (AIsland.NegSpace.EofExposures <> 0) or
+    (AIsland.NegSpace.SeenFollowers[0] <> 0) or
+    (AIsland.NegSpace.SeenFollowers[1] <> 0) or
+    (AIsland.NegSpace.SeenFollowers[2] <> 0) or
+    (AIsland.NegSpace.SeenFollowers[3] <> 0));
+end;
+
 function ValidateIslandV4(const AIsland: TMuseIsland;
   out AError: String): Boolean;
 var
@@ -1247,9 +1260,11 @@ begin
     AError := 'Argo cloud stop/continuation totals must be non-negative';
     Exit(False);
   end;
-  if (ACloud.AcceptSupport < 0) or (ACloud.EmptyAcceptSupport < 0) then
+  if (ACloud.AcceptSupport < 0) or (ACloud.EmptyAcceptSupport < 0) or
+      (ACloud.AcceptSupport > ACloud.CloudStop) or
+      (ACloud.EmptyAcceptSupport > ACloud.AcceptSupport) then
   begin
-    AError := 'Argo cloud accept support must be non-negative';
+    AError := 'Argo cloud accept support disagrees with stop evidence';
     Exit(False);
   end;
   for LIndex := 0 to High(ACloud.Links) do
@@ -3128,6 +3143,11 @@ begin
           (not ValidateIslandV4(LIsland, LValError)) then
       begin
         raise EArgumentException.Create(LValError);
+      end;
+      if IslandHasLegacyOnlyConflict(LIsland) then
+      begin
+        raise EArgumentException.Create(
+          'Legacy Argo island cannot carry v4 glue or negative-space evidence');
       end;
     end;
     SetLength(LSpanEntries, LSpanIndex);

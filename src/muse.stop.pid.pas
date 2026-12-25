@@ -131,7 +131,8 @@ type
     function Reading: TPidReading;
   end;
 
-  TPidStopProvider = class(TInterfacedObject, IStopProvider, IStopConfiguration)
+  TPidStopProvider = class(TInterfacedObject, IStopProvider,
+    IStopConfiguration, IStopBoundaryProvider)
   private
     FOptions: TPidStopOptions;
   public
@@ -500,6 +501,15 @@ var
 
 begin
   Result := Default(TPidAtoms);
+  { The fixed-point accumulators store sample-weighted microbits in Int64.
+    Abstain before either the revision total or its scaled information can
+    overflow. This is far above the supported multi-gigabyte corpus range. }
+  if (ARevStop < 0) or (ARevCont < 0) or
+    (ARevStop > High(Int64) - ARevCont) or
+    (ARevStop + ARevCont > High(Int64) div CPidBitScale) then
+  begin
+    Exit;
+  end;
   LN11[1] := Int64(AC.JointStop);
   LN11[0] := Int64(AC.JointCont);
   LN10[1] := Int64(AC.LocalOnlyStop);
@@ -966,7 +976,8 @@ begin
 
   { Path A: Active clouds (VacuumPid, CondLinkPid, and unconditioned soft echoes). }
   if (AStep.RevTotalStop >= 0) and (AStep.RevTotalCont >= 0) and
-    (AStep.RevTotalStop + AStep.RevTotalCont > 0) then
+    ((AStep.RevTotalStop > 0) or (AStep.RevTotalCont > 0)) and
+    (AStep.RevTotalStop <= High(Int64) - AStep.RevTotalCont) then
   begin
     for LIndex := 0 to High(AStep.ActiveClouds) do
     begin

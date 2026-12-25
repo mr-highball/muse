@@ -71,6 +71,9 @@ type
   TWinnerWeights = array[0..4] of Double;
   TTrialConfig = record
     IslandBudget: Integer;
+    CloudBudget: Integer;
+    MaxRounds: Integer;
+    MaxBytes: Integer;
     LearnedWeight: Double;
     BiaWeight: Double;
     CloudWeight: Double;
@@ -268,7 +271,10 @@ begin
         (LArg <> '--initial-energy') and
         (LArg <> '--byte-cost') and (LArg <> '--decay') and
         (LArg <> '--trust') and (LArg <> '--island-budget') and
-        ((LEval) or (LLearn and (LArg <> '--cloud-mode') and
+        (LArg <> '--cloud-budget') and (LArg <> '--max-rounds') and
+        (LArg <> '--max-bytes') and
+        ((LEval and (LArg <> '--policy') and (LArg <> '--cloud-mode')) or
+        (LLearn and (LArg <> '--cloud-mode') and
         (LArg <> '--prompt-bytes') and (LArg <> '--lookahead') and
         (LArg <> '--stride') and (LArg <> '--examples')) or
         (LPrompt and (LArg <> '--policy') and (LArg <> '--cloud-mode') and
@@ -302,42 +308,27 @@ end;
 
 function ParseBiaVariant(const AText: String): TBiaVariant;
 var
-  LFirst: Integer;
-  LFourth: Integer;
-  LSecond: Integer;
-  LThird: Integer;
+  LFields: TStringArray;
 begin
   Result := Default(TBiaVariant);
   Result.Options := DefaultBiaOptions;
   Result.Options.Adaptive := not HasArgument('--fixed-power');
   Result.Options.UseKirchhoffObservability := HasArgument('--bia-kirchhoff');
-  LFirst := Pos(',', AText);
-  LSecond := Pos(',', Copy(AText, LFirst + 1, MaxInt));
-  if LSecond > 0 then
-  begin
-    Inc(LSecond, LFirst);
-  end;
-  LThird := Pos(',', Copy(AText, LSecond + 1, MaxInt));
-  if LThird > 0 then
-  begin
-    Inc(LThird, LSecond);
-  end;
-  LFourth := Pos(',', Copy(AText, LThird + 1, MaxInt));
-  if (LFirst < 2) or (LSecond <= LFirst + 1) or
-      (LThird <= LSecond + 1) or (LThird >= Length(AText)) or
-      (LFourth > 0) then
+  LFields := AText.Split([',']);
+  if (Length(LFields) <> 4) and (Length(LFields) <> 6) then
   begin
     raise EArgumentException.Create(
-      '--bia-variant expects INITIAL_ENERGY,BYTE_COST,DECAY,WEIGHT');
+      '--bia-variant expects INITIAL_ENERGY,BYTE_COST,DECAY,WEIGHT[,ISLAND_POWER,CLOUD_POWER]');
   end;
-  Result.Options.InitialEnergy := ParseInvariantFloat(
-    Copy(AText, 1, LFirst - 1), 'variant initial energy');
-  Result.Options.ByteCost := ParseInvariantFloat(
-    Copy(AText, LFirst + 1, LSecond - LFirst - 1), 'variant byte cost');
-  Result.Options.RechargeDecay := ParseInvariantFloat(
-    Copy(AText, LSecond + 1, LThird - LSecond - 1), 'variant decay');
-  Result.Weight := ParseInvariantFloat(Copy(AText, LThird + 1, MaxInt),
-    'variant weight');
+  Result.Options.InitialEnergy := ParseInvariantFloat(LFields[0], 'variant initial energy');
+  Result.Options.ByteCost := ParseInvariantFloat(LFields[1], 'variant byte cost');
+  Result.Options.RechargeDecay := ParseInvariantFloat(LFields[2], 'variant decay');
+  Result.Weight := ParseInvariantFloat(LFields[3], 'variant weight');
+  if Length(LFields) = 6 then
+  begin
+    Result.Options.IslandPower := ParseInvariantFloat(LFields[4], 'variant island power');
+    Result.Options.CloudPower := ParseInvariantFloat(LFields[5], 'variant cloud power');
+  end;
   if Result.Weight <= 0 then
   begin
     raise EArgumentException.Create('Variant weight must be positive');
@@ -415,6 +406,24 @@ var
 begin
   GConfig := Default(TTrialConfig);
   GConfig.IslandBudget := DefaultIslandBudget;
+  GConfig.CloudBudget := DefaultCloudLookupLimits.Clouds;
+  GConfig.MaxRounds := DefaultGenerationOptions.MaxRounds;
+  GConfig.MaxBytes := DefaultGenerationOptions.MaxBytes;
+  if HasArgument('--max-rounds') then
+  begin
+    GConfig.MaxRounds := ParseBoundedInteger(
+      ArgumentValue('--max-rounds'), '--max-rounds', 1, High(Integer));
+  end;
+  if HasArgument('--max-bytes') then
+  begin
+    GConfig.MaxBytes := ParseBoundedInteger(
+      ArgumentValue('--max-bytes'), '--max-bytes', 0, High(Integer));
+  end;
+  if HasArgument('--cloud-budget') then
+  begin
+    GConfig.CloudBudget := ParseBoundedInteger(
+      ArgumentValue('--cloud-budget'), '--cloud-budget', 1, High(Integer));
+  end;
   if HasArgument('--island-budget') then
   begin
     GConfig.IslandBudget := ParseBoundedInteger(
@@ -424,6 +433,10 @@ begin
   GConfig.SoftWinners := HasArgument('--soft-winners');
   GConfig.BiaKirchhoff := HasArgument('--bia-kirchhoff');
   GConfig.LearnedWeight := 1;
+  if GConfig.EqualEnsemble then
+  begin
+    GConfig.LearnedWeight := 0;
+  end;
   GConfig.BiaWeight := 1;
   if (ParamStr(1) = 'learn') and not HasArgument('--weights') and
       not GConfig.EqualEnsemble then
@@ -749,6 +762,8 @@ function ModeOptions(const AMode: TEvalMode): TGenerationOptions;
 begin
   Result := DefaultGenerationOptions;
   Result.Lookup.Islands := GConfig.IslandBudget;
+  Result.MaxRounds := GConfig.MaxRounds;
+  Result.MaxBytes := GConfig.MaxBytes;
   case AMode of
     emIslandsOnly:
       Result.CloudLookup := Default(TCloudLookupLimits);
@@ -780,6 +795,10 @@ begin
       Result.CloudLookup.UseInCollapse := True;
       Result.CloudLookup.UseSpatialBias := True;
     end;
+  end;
+  if Result.CloudLookup.Enabled then
+  begin
+    Result.CloudLookup.Clouds := GConfig.CloudBudget;
   end;
 end;
 
@@ -1092,7 +1111,7 @@ begin
     'energy_before'#9'cost'#9'recharge'#9'energy_after'#9'decay'#9 +
     'new_islands'#9'new_clouds'#9'vote_confidence'#9'vote_stop_chance'#9 +
     'island_scale'#9'cloud_scale'#9'applied_trust'#9'trust_trials'#9 +
-    'island_budget');
+    'island_budget'#9'cloud_budget'#9'soft_winners'#9'max_rounds'#9'max_bytes');
   if GConfig.HasWinnerFlags then
   begin
     Write(AOutput, #9'directive_path'#9'budget_void_path');
@@ -1193,7 +1212,9 @@ begin
     TraceNewCount(ATrace, True), #9, VoteValues(ATrace, 5), #9,
     VoteValues(ATrace, 6), #9, VoteValues(ATrace, 7), #9,
     VoteValues(ATrace, 8), #9, VoteValues(ATrace, 9), #9,
-    VoteTrustTrials(ATrace), #9, GConfig.IslandBudget);
+    VoteTrustTrials(ATrace), #9, GConfig.IslandBudget, #9,
+    ModeOptions(AMode).CloudLookup.Clouds, #9, Ord(GConfig.SoftWinners), #9,
+    GConfig.MaxRounds, #9, GConfig.MaxBytes);
   if GConfig.HasWinnerFlags then
   begin
     Write(AOutput, #9, TraceDirectives(ATrace), #9, TraceFlags(ATrace, 3));
@@ -1247,7 +1268,25 @@ var
   LTwoHits: array[TTrialPolicy, TEvalMode] of Integer;
   LMatched: array[TTrialPolicy, TEvalMode] of Integer;
   LPremature: array[TTrialPolicy, TEvalMode] of Integer;
+  LFirstMode: TEvalMode;
+  LLastMode: TEvalMode;
+  LFirstPolicy: TTrialPolicy;
+  LLastPolicy: TTrialPolicy;
 begin
+  LFirstMode := Low(TEvalMode);
+  LLastMode := High(TEvalMode);
+  if HasArgument('--cloud-mode') then
+  begin
+    LFirstMode := ParseMode(ArgumentValue('--cloud-mode'));
+    LLastMode := LFirstMode;
+  end;
+  LFirstPolicy := Low(TTrialPolicy);
+  LLastPolicy := High(TTrialPolicy);
+  if HasArgument('--policy') then
+  begin
+    LFirstPolicy := ParsePolicy(ArgumentValue('--policy'));
+    LLastPolicy := LFirstPolicy;
+  end;
   FillChar(LFirstHits, SizeOf(LFirstHits), 0);
   FillChar(LTwoHits, SizeOf(LTwoHits), 0);
   FillChar(LMatched, SizeOf(LMatched), 0);
@@ -1259,9 +1298,9 @@ begin
     Rewrite(LOutput);
     try
       WriteHeader(LOutput);
-      for LPolicy := Low(TTrialPolicy) to High(TTrialPolicy) do
+      for LPolicy := LFirstPolicy to LLastPolicy do
       begin
-        for LMode := Low(TEvalMode) to High(TEvalMode) do
+        for LMode := LFirstMode to LLastMode do
         begin
           LOptions := ModeOptions(LMode);
           AReader.ClearCache;
@@ -1328,9 +1367,9 @@ begin
   finally
     LInput.Free;
   end;
-  for LPolicy := Low(TTrialPolicy) to High(TTrialPolicy) do
+  for LPolicy := LFirstPolicy to LLastPolicy do
   begin
-    for LMode := Low(TEvalMode) to High(TEvalMode) do
+    for LMode := LFirstMode to LLastMode do
     begin
       WriteLn('summary policy=', PolicyName(LPolicy),
         ' stop-mode=', StopModeName(AExplore),
@@ -1465,6 +1504,7 @@ var
   LPrompt: RawByteString;
   LReader: TBoundedLineReader;
   LSnapshot: ITrustGraph;
+  LEdge: TTrustEdge;
   LSourceMode: Boolean;
 begin
   if SameFileName(ExpandFileName(AFramesPath), ExpandFileName(AGraphPath)) then
@@ -1549,6 +1589,15 @@ begin
     LSnapshot := LLearner.Snapshot;
     CheckTrustRevision(LSnapshot, AReader.ModelId, AReader.Revision);
     SaveTrustGraph(AGraphPath, LSnapshot);
+    for LIndex := 0 to LPolicy.Count - 1 do
+    begin
+      if not LSnapshot.Find(trGlobal, 0, LPolicy.ProviderName(LIndex), LEdge) then
+      begin
+        LEdge := Default(TTrustEdge);
+      end;
+      WriteLn('trust-provider key=', LPolicy.ProviderName(LIndex),
+        ' trials=', LEdge.Trials, ' loss-millionths=', LEdge.Loss);
+    end;
     WriteLn('trust-learn model=', AReader.ModelId,
       ' revision=', AReader.Revision,
       ' prior=', Ord(GTrust <> nil),
@@ -1559,6 +1608,9 @@ begin
       ' stride=', LFeedOptions.Stride,
       ' max-examples=', LFeedOptions.MaxExamples,
       ' island-budget=', GConfig.IslandBudget,
+      ' cloud-budget=', LOptions.CloudLookup.Clouds,
+      ' max-rounds=', GConfig.MaxRounds, ' max-bytes=', GConfig.MaxBytes,
+      ' soft-winners=', Ord(GConfig.SoftWinners),
       ' mode=', ModeName(AMode),
       ' learned-weight=', GConfig.LearnedWeight:0:6,
       ' bia-weight=', GConfig.BiaWeight:0:6,
@@ -1594,6 +1646,7 @@ begin
   WriteLn('    [--bia-variant INITIAL_ENERGY,BYTE_COST,DECAY,WEIGHT]...');
   WriteLn('    [--fixed-power] [--trust TRUST_GRAPH]');
   WriteLn('  muse.stoptrial eval ARGO_ROOT REVISION PREPARED_5M_SLICE OUTPUT_TSV');
+  WriteLn('    [--policy POLICY] [--cloud-mode MODE]');
   WriteLn('    [--explore] [--fixed-power] [--weights LEARNED,BIA,CLOUD]');
   WriteLn('    [--initial-energy N] [--byte-cost N] [--decay N]');
   WriteLn('    [--bia-variant INITIAL_ENERGY,BYTE_COST,DECAY,WEIGHT]...');
@@ -1606,6 +1659,9 @@ begin
   WriteLn('    [--source [--prompt-bytes N] [--lookahead N] [--stride N]');
   WriteLn('      [--examples N]]');
   WriteLn('  All commands accept [--island-budget N] (default 64),');
+  WriteLn('    [--cloud-budget N] (default 32 when clouds are enabled),');
+  WriteLn('    [--max-rounds N] [--max-bytes N].');
+  WriteLn('    Bia variants may append ,ISLAND_POWER,CLOUD_POWER after the weight.');
   WriteLn('    [--vacuum] [--kirchhoff] [--pid] [--negspace] [--petri]');
   WriteLn('    [--all-winners] [--equal-ensemble]');
   WriteLn('    [--winner-weights W_VAC,W_KIR,W_PID,W_NEG,W_PET]');

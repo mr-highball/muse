@@ -1729,6 +1729,122 @@ begin
   Result.Clouds[2].Members[1].Weight := 300000;
 end;
 
+procedure CheckArgoV4(const AScratchRoot: String);
+var
+  LBad: TMuseModel;
+  LCloud: TMuseCloud;
+  LError: String;
+  LIndex: Integer;
+  LIsland: TMuseIsland;
+  LModel: TMuseModel;
+  LReader: TArgoStore;
+  LRoot: String;
+begin
+  LRoot := IncludeTrailingPathDelimiter(AScratchRoot) + 'argo-v4';
+  LModel := Default(TMuseModel);
+  LModel.Islands := MakeIslands(2);
+  for LIndex := 0 to High(LModel.Islands) do
+  begin
+    LModel.Islands[LIndex].Flux.InFlux :=
+      LModel.Islands[LIndex].Links[0].Support + 2;
+    LModel.Islands[LIndex].Flux.OutFlux :=
+      LModel.Islands[LIndex].Links[0].Support;
+    LModel.Islands[LIndex].Flux.SinkFlux := 1;
+    LModel.Islands[LIndex].Flux.LeakFlux := 1;
+    LModel.Islands[LIndex].Glue.StartGlueFlux := LIndex + 1;
+    LModel.Islands[LIndex].Glue.MaxSingleLeakTail := LIndex + 2;
+    LModel.Islands[LIndex].NegSpace.SeenFollowers[1] := QWord(1) shl 24;
+    LModel.Islands[LIndex].NegSpace.TotalExposures := 2;
+    LModel.Islands[LIndex].NegSpace.EofExposures := 1;
+  end;
+  SetLength(LModel.Clouds, 2);
+  for LIndex := 0 to High(LModel.Clouds) do
+  begin
+    LModel.Clouds[LIndex].Id := LIndex + 1;
+    LModel.Clouds[LIndex].Level := 1;
+    LModel.Clouds[LIndex].Kind := ckSequence;
+    LModel.Clouds[LIndex].Sequence := LModel.Islands[LIndex].Spans[0];
+    LModel.Clouds[LIndex].Support := 3;
+    SetLength(LModel.Clouds[LIndex].Members, 1);
+    LModel.Clouds[LIndex].Members[0].Span :=
+      LModel.Islands[LIndex].Spans[0];
+    LModel.Clouds[LIndex].Members[0].IslandId := LIndex + 1;
+    LModel.Clouds[LIndex].Members[0].Ordinal := 0;
+    LModel.Clouds[LIndex].Members[0].Support := 3;
+    LModel.Clouds[LIndex].Members[0].Trials := 3;
+    LModel.Clouds[LIndex].Members[0].Weight := 1000000;
+    LModel.Clouds[LIndex].Flux.InFlux := 3;
+    LModel.Clouds[LIndex].Flux.OutFlux := 1;
+    LModel.Clouds[LIndex].Flux.SinkFlux := 1;
+    LModel.Clouds[LIndex].Flux.LeakFlux := 1;
+    LModel.Clouds[LIndex].CloudStop := 1;
+    LModel.Clouds[LIndex].CloudCont := 1;
+    LModel.Clouds[LIndex].AcceptSupport := 1;
+  end;
+  LModel.Clouds[0].EmptyAcceptSupport := 1;
+  SetLength(LModel.Clouds[0].Links, 1);
+  LModel.Clouds[0].Links[0].TargetKind := tkVacuum;
+  LModel.Clouds[0].Links[0].Scope := clsPrompt;
+  LModel.Clouds[0].Links[0].Support := 1;
+  LModel.Clouds[0].Links[0].Trials := 1;
+  LModel.Clouds[0].Links[0].Weight := 1000000;
+  LModel.Clouds[0].Links[0].Hard := True;
+  LModel.Clouds[0].Links[0].SinkFlux := 1;
+  LModel.Clouds[0].Links[0].Pid.JointStop := 1;
+  SetLength(LModel.Clouds[0].NegSpaces, 1);
+  LModel.Clouds[0].NegSpaces[0].TargetIsland := 1;
+  LModel.Clouds[0].NegSpaces[0].TargetSpan := LModel.Islands[0].Spans[0];
+  LModel.Clouds[0].NegSpaces[0].Scope := clsPrompt;
+  LModel.Clouds[0].NegSpaces[0].Mask := LModel.Islands[0].NegSpace;
+  SetLength(LModel.Clouds[0].Obligations, 1);
+  LModel.Clouds[0].Obligations[0].TargetCloudId := 2;
+  LModel.Clouds[0].Obligations[0].Flags := 1;
+  LModel.Clouds[0].Obligations[0].MaxDepth := 2;
+  LModel.Clouds[0].Obligations[0].MaxDelayBytes := 12;
+  LModel.Clouds[0].Obligations[0].FulfillSupport := 2;
+  LModel.Clouds[0].Obligations[0].UnfulfilledConflict := 1;
+  LModel.RevTotalStop := 4;
+  LModel.RevTotalCont := 5;
+
+  Check(TArgoWriter.WriteModel(LRoot, 'v4-model', 'good', LModel, LError),
+    LError);
+  LReader := TArgoStore.Create(LRoot, 'good', 2);
+  try
+    Check(LReader.OpenStatus = rsReady, LReader.LastError);
+    Check((LReader.RevisionStopCount = 4) and
+      (LReader.RevisionContCount = 5),
+      'Argo v4 revision totals did not round trip');
+    Check((LReader.ReadIsland(1, LIsland, LError) = rsReady) and
+      (not LIsland.FluxLegacySynthesized) and
+      (LIsland.Flux.InFlux = 4) and (LIsland.Flux.OutFlux = 2) and
+      (LIsland.Glue.StartGlueFlux = 1) and
+      (LIsland.NegSpace.EofExposures = 1),
+      'Argo v4 island evidence did not round trip: ' + LError);
+    Check((LReader.ReadCloud(1, LCloud, LError) = rsReady) and
+      (LCloud.Links[0].TargetKind = tkVacuum) and
+      (LCloud.Links[0].Pid.JointStop = 1) and
+      (Length(LCloud.NegSpaces) = 1) and
+      (Length(LCloud.Obligations) = 1) and
+      (LCloud.Obligations[0].TargetCloudId = 2),
+      'Argo v4 cloud evidence did not round trip: ' + LError);
+    Check(LReader.FullValidation(LError) = rsReady,
+      'Argo v4 full validation failed: ' + LError);
+  finally
+    LReader.Free;
+  end;
+
+  LBad := LModel;
+  LBad.Clouds := Copy(LModel.Clouds);
+  LBad.Clouds[0].AcceptSupport := 2;
+  Check(not TArgoWriter.WriteModel(LRoot, 'v4-model', 'bad-accept', LBad,
+    LError), 'Argo accepted cloud support greater than stop evidence');
+  LBad := LModel;
+  LBad.Islands := Copy(LModel.Islands);
+  LBad.Islands[0].FluxLegacySynthesized := True;
+  Check(not TArgoWriter.WriteModel(LRoot, 'v4-model', 'bad-legacy', LBad,
+    LError), 'Argo silently discarded v4 evidence from a legacy island');
+end;
+
 procedure CheckCloudsV3(const AScratchRoot: String);
 const
   COldMember: array[0..13] of Byte = (2, 0, 0, 0, Ord('c'), Ord('r'),
@@ -2349,6 +2465,7 @@ begin
   CheckPinHardeningAndRecovery(LScratchRoot);
   CheckManifestCapAndCorruptPackCache(LScratchRoot);
   CheckMultiThreadStoreCache(LScratchRoot);
+  CheckArgoV4(LScratchRoot);
   CheckCloudsV3(LScratchRoot);
   WriteLn('PASS Argo local storage');
 end.

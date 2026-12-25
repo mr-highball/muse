@@ -80,7 +80,7 @@ type
   end;
 
   TNegativeSpaceStopProvider = class(TInterfacedObject, IStopProvider,
-    IStopConfiguration)
+    IStopConfiguration, IStopBoundaryProvider)
   private
     FOptions: TNegSpaceStopOptions;
   public
@@ -472,7 +472,8 @@ begin
             AVote.Directive := sdSoft;
             AVote.StopChance := 1.0;
             AVote.Confidence := ClampUnit(Double(LIslandReading.Exposures) /
-              Double(LIslandReading.Exposures + FOptions.MinBulkEof));
+              (Double(LIslandReading.Exposures) +
+              Double(FOptions.MinBulkEof)));
             LSuppressedUnion := LIslandReading.SuppressedBytes;
           end;
         end;
@@ -482,7 +483,8 @@ begin
           AVote.StopChance := ClampUnit(Double(LIslandReading.EofExposures) /
             Double(Max(Cardinal(1), LIslandReading.Exposures)));
           AVote.Confidence := ClampUnit(Double(LIslandReading.Exposures) /
-            Double(LIslandReading.Exposures + FOptions.MinBulkEof));
+            (Double(LIslandReading.Exposures) +
+            Double(FOptions.MinBulkEof)));
           LSuppressedUnion := LIslandReading.SuppressedBytes;
         end;
       nsNeutral:
@@ -520,7 +522,7 @@ begin
     AVote.StopChance := ClampUnit(Double(LBestSoft.EofExposures) /
       Double(Max(Cardinal(1), LBestSoft.Exposures)));
     AVote.Confidence := ClampUnit(Double(LBestSoft.Exposures) /
-      Double(LBestSoft.Exposures + FOptions.MinBulkEof));
+      (Double(LBestSoft.Exposures) + Double(FOptions.MinBulkEof)));
     LReading := LBestSoft;
   end
   else

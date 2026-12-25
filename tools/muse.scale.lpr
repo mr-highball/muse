@@ -18,7 +18,10 @@ uses
   {$IFDEF WINDOWS}
   Windows,
   {$ENDIF}
-  muse.learning;
+  argo.store,
+  muse.clouds,
+  muse.learning,
+  muse.model;
 
 type
   {$IFDEF WINDOWS}
@@ -31,9 +34,11 @@ type
   {$ENDIF}
   TPrefix = class(TFileStream)
   private
-    FRemaining: Int64;
+    FLimit: Int64;
+  protected
+    function GetSize: Int64; override;
   public
-    property Remaining: Int64 read FRemaining write FRemaining;
+    property Limit: Int64 read FLimit write FLimit;
     function Read(var ABuffer; ACount: Integer): Integer; override;
   end;
 
@@ -42,14 +47,58 @@ function GetProcessMemoryInfo(const AProcess: THandle; ACounters: Pointer;
   ASize: DWORD): LongBool; stdcall; external 'psapi.dll' name 'GetProcessMemoryInfo';
 {$ENDIF}
 
-function TPrefix.Read(var ABuffer; ACount: Integer): Integer;
+function TPrefix.GetSize: Int64;
 begin
-  if FRemaining < ACount then
+  Result := FLimit;
+end;
+
+function TPrefix.Read(var ABuffer; ACount: Integer): Integer;
+var
+  LRemaining: Int64;
+begin
+  { Cloud learning revisits the stream. Every seek must see the same EOF. }
+  LRemaining := FLimit - Position;
+  if LRemaining <= 0 then
   begin
-    ACount := FRemaining;
+    Exit(0);
+  end;
+  if LRemaining < ACount then
+  begin
+    ACount := LRemaining;
   end;
   Result := inherited Read(ABuffer, ACount);
-  Dec(FRemaining, Result);
+end;
+
+procedure Publish(const ARoot, AModelId, ARevision: String; const AModel: TMuseModel);
+var
+  LCloud: TMuseCloud;
+  LError: String;
+  LObligations: Int64;
+  LReader: TArgoStore;
+  LStart: QWord;
+begin
+  LObligations := 0;
+  for LCloud in AModel.Clouds do
+  begin
+    Inc(LObligations, Length(LCloud.Obligations));
+  end;
+  LStart := GetTickCount64;
+  if not ForceDirectories(ARoot) or
+    not TArgoWriter.WriteModel(ARoot, AModelId, ARevision, AModel, LError) then
+  begin
+    raise EWriteError.Create('Atlas publication failed ' + LError);
+  end;
+  LReader := TArgoStore.Create(ARoot, ARevision, 256);
+  try
+    if LReader.FullValidation(LError) <> rsReady then
+    begin
+      raise EReadError.Create('Atlas validation failed ' + LError);
+    end;
+    WriteLn('cloud-version=', CloudLearningVersion, ' clouds=', Length(AModel.Clouds),
+      ' obligations=', LObligations, ' publish-validate-ms=', GetTickCount64 - LStart);
+  finally
+    LReader.Free;
+  end;
 end;
 
 procedure Measure(const APath: String; const ALength: Int64);
@@ -57,6 +106,9 @@ var
   LInput: TPrefix;
   LSource: TLearningSource;
   LResult: TLearningResult;
+  LCloudStats: TCloudLearnStats;
+  LModel: TMuseModel;
+  LLimits: TLearningLimits;
   LStart: QWord;
   LElapsed: QWord;
   {$IFDEF WINDOWS}
@@ -65,18 +117,28 @@ var
 begin
   LInput := TPrefix.Create(APath, fmOpenRead or fmShareDenyWrite);
   try
-    if (ALength < 1) or (ALength > LInput.Size) then
+    if ALength < 1 then
     begin
       raise ERangeError.Create('Requested prefix is outside training file');
     end;
-    LInput.Remaining := ALength;
+    LInput.Limit := ALength;
     LSource.ContentId := 'training';
     LSource.Stream := LInput;
     LSource.Selected := True;
     LStart := GetTickCount64;
-    LResult := LearnIslands([LSource], DefaultLearningLimits);
+    if ParamCount = 5 then
+    begin
+      LLimits := DefaultLearningLimits;
+      LLimits.Workers := 4;
+      LModel := LearnModel([LSource], LLimits, DefaultCloudLearnOptions,
+        LResult, LCloudStats);
+    end
+    else
+    begin
+      LResult := LearnIslands([LSource], DefaultLearningLimits);
+    end;
     LElapsed := GetTickCount64 - LStart;
-    if (LResult.SelectedBytes <> ALength) or (LInput.Remaining <> 0) or
+    if (LResult.SelectedBytes <> ALength) or (LInput.Position <> ALength) or
       (LResult.Consolidated + Length(LResult.Islands) <> Length(LResult.Evidence)) or
       (Length(LResult.Evidence) > DefaultMaximumEvidence) or
       (Length(LResult.LinkEvidence) > DefaultMaximumLinks) or
@@ -100,15 +162,19 @@ begin
     WriteLn(' sha256=', LResult.SourceDigests[0]);
     WriteLn('adaptive=', LResult.Adaptive, ' workers=', LResult.WorkersUsed,
       ' internalStops=', LResult.InternalStops, ' diskEvidenceBytes=', LResult.EvidenceBytes);
+    if ParamCount = 5 then
+    begin
+      Publish(ParamStr(3), ParamStr(4), ParamStr(5), LModel);
+    end;
   finally
     LInput.Free;
   end;
 end;
 
 begin
-  if ParamCount <> 2 then
+  if not (ParamCount in [2, 5]) then
   begin
-    raise EArgumentException.Create('Expected training file and byte count');
+    raise EArgumentException.Create('Expected FILE BYTES [ARGO_ROOT MODEL REVISION]');
   end;
   Measure(ParamStr(1), StrToInt64(ParamStr(2)));
 end.

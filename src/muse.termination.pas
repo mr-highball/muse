@@ -136,6 +136,21 @@ type
       out AChild: IStopState; out AVote: TStopVote);
   end;
 
+  { Marker for providers that evaluate prefix-boundary evidence and may emit
+    authoritative directives. Ordinary probability providers remain on the
+    original per-candidate path and never acquire boundary semantics from
+    their family name. }
+  IStopBoundaryProvider = interface(IInterface)
+    ['{A692A6BF-9908-4F45-B5BC-34631BA58D2A}']
+  end;
+
+  { Marker for a transition provider that consumes prefix-side island flux.
+    The generator preserves that evidence only when an actual consumer is
+    registered, independent of provider names or unrelated topology needs. }
+  IStopPrefixFluxProvider = interface(IInterface)
+    ['{F719280D-4440-463F-B536-C31B5A4FBCDF}']
+  end;
+
   { Providers with configurable behavior may supply a stable configuration
     key. The empty key identifies the default configuration of a family. }
   IStopConfiguration = interface(IInterface)
@@ -148,6 +163,8 @@ type
     Provider: IStopProvider;
     Key: String;
     Weight: Double;
+    BoundaryProvider: Boolean;
+    PrefixFluxProvider: Boolean;
   end;
   TStopProviders = array of TWeightedStopProvider;
   TStopPolicy = record
@@ -164,6 +181,8 @@ type
     property Count: Integer read GetCount;
     property NeedsTopology: Boolean read FNeedsTopology;
     function ProviderName(const AIndex: Integer): String;
+    function IsBoundaryProvider(const AIndex: Integer): Boolean;
+    function IsPrefixFluxProvider(const AIndex: Integer): Boolean;
   end;
 
   TStopDecision = record
@@ -191,6 +210,9 @@ type
     Proposals: Integer;
     TopologyPasses: Integer;
     Steps: TStopDecisions;
+    { Optional training evidence at the root and after each selected span.
+      An empty entry means this prefix had no unique boundary evaluation. }
+    Boundaries: TStopDecisions;
   end;
 
 function LearnedStopProvider: IStopProvider;
@@ -296,6 +318,24 @@ begin
   Result := FProviders[AIndex].Key;
 end;
 
+function TStopPolicy.IsBoundaryProvider(const AIndex: Integer): Boolean;
+begin
+  if (AIndex < 0) or (AIndex >= Count) then
+  begin
+    raise EArgumentOutOfRangeException.Create('Unknown stop provider index');
+  end;
+  Result := FProviders[AIndex].BoundaryProvider;
+end;
+
+function TStopPolicy.IsPrefixFluxProvider(const AIndex: Integer): Boolean;
+begin
+  if (AIndex < 0) or (AIndex >= Count) then
+  begin
+    raise EArgumentOutOfRangeException.Create('Unknown stop provider index');
+  end;
+  Result := FProviders[AIndex].PrefixFluxProvider;
+end;
+
 procedure CheckTrustProviders(const APolicy: TStopPolicy);
 var
   LIndex: Integer;
@@ -329,6 +369,8 @@ var
   LIndex: Integer;
   LNeedsTopology: Boolean;
   LConfiguration: IStopConfiguration;
+  LBoundaryProvider: IStopBoundaryProvider;
+  LPrefixFluxProvider: IStopPrefixFluxProvider;
   LKey: String;
   LVariant: String;
 begin
@@ -372,6 +414,10 @@ begin
   APolicy.FProviders[LIndex].Provider := AProvider;
   APolicy.FProviders[LIndex].Key := LKey;
   APolicy.FProviders[LIndex].Weight := AWeight;
+  APolicy.FProviders[LIndex].BoundaryProvider := Supports(AProvider,
+    IStopBoundaryProvider, LBoundaryProvider);
+  APolicy.FProviders[LIndex].PrefixFluxProvider := Supports(AProvider,
+    IStopPrefixFluxProvider, LPrefixFluxProvider);
   APolicy.FNeedsTopology := APolicy.FNeedsTopology or LNeedsTopology;
 end;
 

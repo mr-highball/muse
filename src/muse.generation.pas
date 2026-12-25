@@ -605,13 +605,24 @@ end;
 function PolicyHasWinnerProviders(const APolicy: TStopPolicy): Boolean;
 var
   LIndex: Integer;
-  LName: String;
 begin
   for LIndex := 0 to APolicy.Count - 1 do
   begin
-    LName := APolicy.ProviderName(LIndex);
-    if (LName <> 'learned') and (LName <> 'cloud') and
-      (LName <> 'bia') and (Pos('bia@', LName) <> 1) then
+    if APolicy.IsBoundaryProvider(LIndex) then
+    begin
+      Exit(True);
+    end;
+  end;
+  Result := False;
+end;
+
+function PolicyKeepsPrefixFlux(const APolicy: TStopPolicy): Boolean;
+var
+  LIndex: Integer;
+begin
+  for LIndex := 0 to APolicy.Count - 1 do
+  begin
+    if APolicy.IsPrefixFluxProvider(LIndex) then
     begin
       Exit(True);
     end;
@@ -749,17 +760,14 @@ begin
   end;
 end;
 
-function HasNonLearnedVacuumVote(const APolicy: TStopPolicy;
+function HasBoundaryStopVote(const APolicy: TStopPolicy;
   const ADecision: TStopDecision): Boolean;
 var
   LIndex: Integer;
-  LName: String;
 begin
   for LIndex := 0 to Min(APolicy.Count - 1, High(ADecision.Votes)) do
   begin
-    LName := APolicy.ProviderName(LIndex);
-    if (LName <> 'learned') and (LName <> 'cloud') and
-      (LName <> 'bia') and (Pos('bia@', LName) <> 1) and
+    if APolicy.IsBoundaryProvider(LIndex) and
       (ADecision.Votes[LIndex].Confidence > 0) and
       (ADecision.Votes[LIndex].StopChance > 0.5) then
     begin
@@ -1608,6 +1616,7 @@ var
   LStates: TPathStates;
   LPaths: TProposals;
   LStopPaths: array of TStopPath;
+  LBoundaries: TStopDecisions;
   LUseProviders: Boolean;
   LHasWinnerProviders: Boolean;
   LCanHardDirectives: Boolean;
@@ -2353,6 +2362,7 @@ var
     LPrevStreamLen: Integer;
     LStartCount: Integer;
     LHasEmptyChoice: Boolean;
+    LBoundarySeen: Boolean;
     LPrefixRequiresZeroByteStop: Boolean;
     LPrefixBlocksContinue: Boolean;
     LPrefixHasSuppressedBytes: Boolean;
@@ -2477,6 +2487,21 @@ var
           EvaluateStopping(APolicy, LStep, LParentStates, LStopPath.States,
             LStopPath.Decision, LResolvedTrust);
         end;
+        if Length(LBoundaries) > 0 then
+        begin
+          { The outgoing byte has a different vote from the boundary
+            preceding it. Save the actual blind evaluation once per prefix.
+            With several distinct empty proposals there is no unique vote. }
+          if LBoundarySeen then
+          begin
+            LBoundaries[AParent + 1] := Default(TStopDecision);
+          end
+          else
+          begin
+            LBoundaries[AParent + 1] := LStopPath.Decision;
+            LBoundarySeen := True;
+          end;
+        end;
         if LStopPath.Decision.HasSuppressedBytes then
         begin
           LPrefixHasSuppressedBytes := True;
@@ -2594,7 +2619,7 @@ var
         end;
         LAdmitEmpty := LHasWinnerProviders and
           ActiveCloudsHasVacuumOrAccept(LStep.ActiveClouds, False) and
-          HasNonLearnedVacuumVote(APolicy, LStopPath.Decision);
+          HasBoundaryStopVote(APolicy, LStopPath.Decision);
         if LAdmitEmpty then
         begin
           AddChoice(AParent, AChoice, LMask, True, LActive, LStep.Signal,
@@ -2644,7 +2669,8 @@ var
         LStepEval := LStep;
         if LHasWinnerProviders then
         begin
-          StripPreEmissionBoundaryEvidence(LStepEval, APolicy.NeedsTopology);
+          StripPreEmissionBoundaryEvidence(LStepEval,
+            PolicyKeepsPrefixFlux(APolicy));
         end;
         Inc(ATrace.Proposals);
         EvaluateStopping(APolicy, LStepEval, LParentStates, LStopPath.States,
@@ -2737,6 +2763,7 @@ var
     LSourceLoaded := False;
     LStartCount := LCount;
     LHasEmptyChoice := False;
+    LBoundarySeen := False;
     LPrefixRequiresZeroByteStop := False;
     LPrefixBlocksContinue := False;
     LPrefixHasSuppressedBytes := False;
@@ -2905,6 +2932,7 @@ var
 
 begin
   ATrace := Default(TStopTrace);
+  LBoundaries := nil;
   LUseProviders := APolicy.Count > 0;
   LHasWinnerProviders := LUseProviders and PolicyHasWinnerProviders(APolicy);
   LCanHardDirectives := LUseProviders and PolicyCanEmitHardDirectives(APolicy);
@@ -2933,6 +2961,10 @@ begin
     LRevTotalStop := AReader.RevisionStopCount;
     LRevTotalCont := AReader.RevisionContCount;
     SetLength(LStopPaths, MaximumPathStates);
+    if APolicy.CaptureRegions and LHasWinnerProviders then
+    begin
+      SetLength(LBoundaries, MaximumPathStates + 1);
+    end;
   end;
   LOpen := Default(TReplyNode);
   LBest := -1;
@@ -3388,12 +3420,38 @@ begin
     if LUseProviders then
     begin
       SetLength(ATrace.Steps, Length(Result.Nodes));
+      if Length(LBoundaries) > 0 then
+      begin
+        SetLength(ATrace.Boundaries, Length(Result.Nodes) + 1);
+        ATrace.Boundaries[0] := LBoundaries[0];
+        { A terminal twin is never expanded. Its live twin may have been
+          probed at exactly the same prefix before the solver selected it. }
+        if LStates[LSelected].Terminal and (LPaths[LSelected].Node.Value <> '') then
+        begin
+          for LIndex := 0 to LCount - 1 do
+          begin
+            if (Length(LBoundaries[LIndex + 1].Votes) > 0) and
+              (LStates[LIndex].Parent = LStates[LSelected].Parent) and
+              (LPaths[LIndex].Node.Source = LPaths[LSelected].Node.Source) and
+              (LPaths[LIndex].Node.Target = LPaths[LSelected].Node.Target) and
+              (LPaths[LIndex].Text = LPaths[LSelected].Text) then
+            begin
+              ATrace.Boundaries[Length(Result.Nodes)] := LBoundaries[LIndex + 1];
+              Break;
+            end;
+          end;
+        end;
+      end;
     end;
     while LSelected >= 0 do
     begin
       if LUseProviders then
       begin
         ATrace.Steps[LStates[LSelected].Layer] := LStopPaths[LSelected].Decision;
+        if (Length(LBoundaries) > 0) and (Length(LBoundaries[LSelected + 1].Votes) > 0) then
+        begin
+          ATrace.Boundaries[LStates[LSelected].Layer + 1] := LBoundaries[LSelected + 1];
+        end;
       end;
       Result.Nodes[LStates[LSelected].Layer] := LPaths[LSelected].Node;
       LNodeCloudTargets[LStates[LSelected].Layer] :=

@@ -64,7 +64,8 @@ type
     function Reading: TVacuumReading;
   end;
 
-  TVacuumStopProvider = class(TInterfacedObject, IStopProvider, IStopConfiguration)
+  TVacuumStopProvider = class(TInterfacedObject, IStopProvider,
+    IStopConfiguration, IStopBoundaryProvider)
   private
     FOptions: TVacuumStopOptions;
   public
@@ -83,6 +84,23 @@ begin
     Exit(0.0);
   end;
   Result := Max(0.0, Min(1.0, AValue));
+end;
+
+function SaturatingEvidenceTotal(const ALeft, ARight: Int64): Int64;
+begin
+  if ALeft <= 0 then
+  begin
+    Exit(Max(Int64(0), ARight));
+  end;
+  if ARight <= 0 then
+  begin
+    Exit(ALeft);
+  end;
+  if ALeft > High(Int64) - ARight then
+  begin
+    Exit(High(Int64));
+  end;
+  Result := ALeft + ARight;
 end;
 
 function EncodeDoubleHex(const AValue: Double): String;
@@ -311,7 +329,7 @@ begin
       end
       else if (LCloud.VacuumSupport > 0) and
         ((LCloud.VacuumTrials > 0) or
-        (LCloud.VacuumSupport + LCloud.VacuumConflict > 0)) then
+        (LCloud.VacuumConflict > 0)) then
       begin
         if (not LHasSoft) or BetterVacuumCandidate(LCloud, LBestSoft) then
         begin
@@ -404,7 +422,8 @@ begin
   if LHasSoft then
   begin
     LTrials := Max(LBestSoft.VacuumTrials,
-      LBestSoft.VacuumSupport + LBestSoft.VacuumConflict);
+      SaturatingEvidenceTotal(LBestSoft.VacuumSupport,
+      LBestSoft.VacuumConflict));
     AVote.Directive := sdSoft;
     AVote.StopChance := ClampUnit((Double(LBestSoft.VacuumSupport) +
       FOptions.SoftPrior * FOptions.SoftPriorStopRate) /
@@ -454,8 +473,8 @@ begin
     if (AStep.Choice.Link.Value = '') and (AStep.Choice.Link.Support > 0) and
       (AStep.Choice.Link.Stops > 0) then
     begin
-      LTrials := AStep.Choice.Link.Support +
-        Max(Int64(0), AStep.Choice.Link.Conflict);
+      LTrials := SaturatingEvidenceTotal(AStep.Choice.Link.Support,
+        AStep.Choice.Link.Conflict);
       if (AStep.Choice.Link.Conflict = 0) and
         (AStep.Choice.Link.Stops >= FOptions.MinHardSupport) and
         (AStep.SourceIslandFlux.OutFlux <= 0) then

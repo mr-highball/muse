@@ -154,7 +154,7 @@ type
   end;
 
   TPetriStopProvider = class(TInterfacedObject, IStopProvider,
-    IStopConfiguration)
+    IStopConfiguration, IStopBoundaryProvider)
   private
     FOptions: TPetriStopOptions;
   public
@@ -260,6 +260,14 @@ begin
     (AOblig.UnfulfilledConflict < 0) then
   begin
     Exit(False);
+  end;
+  if AOblig.UnfulfilledConflict > High(Int64) - AOblig.FulfillSupport then
+  begin
+    Result := (Double(AOblig.FulfillSupport) /
+      (Double(AOblig.FulfillSupport) +
+      Double(AOblig.UnfulfilledConflict))) >=
+      (Double(AMinPrecisionMillionths) / 1000000.0);
+    Exit;
   end;
   LTrials := AOblig.FulfillSupport + AOblig.UnfulfilledConflict;
   if LTrials <= 0 then
@@ -768,7 +776,7 @@ begin
       end;
       LSelfNest := (LOblig.Flags and CObligFlagAllowSelfNest) <> 0;
       if (LCloud.Cause in [ccOutput, ccTransition]) and (not LSelfNest) and
-        ContainsCloudId(LInjectedThisStep, LCloud.CloudId) then
+        ContainsCloudId(LInjectedThisStep, LOblig.TargetCloudId) then
       begin
         Continue;
       end;
@@ -807,7 +815,7 @@ begin
       end
       else
       begin
-        AddUniqueCloudId(LInjectedThisStep, LCloud.CloudId);
+        AddUniqueCloudId(LInjectedThisStep, LOblig.TargetCloudId);
       end;
     end;
   end;
@@ -945,7 +953,7 @@ begin
       begin
         AVote.Directive := sdSoft;
         AVote.StopChance := ClampUnit(Double(LMaxAccept) /
-          Double(Max(Int64(1), LMaxAccept + LAcceptCloudCont)));
+          Max(1.0, Double(LMaxAccept) + Double(LAcceptCloudCont)));
         AVote.Confidence := ClampUnit(Double(LMaxAccept) /
           Max(1.0e-12, Double(LMaxAccept) + FOptions.SoftPrior));
       end;

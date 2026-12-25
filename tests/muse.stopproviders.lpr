@@ -35,6 +35,8 @@ type
     FName: String;
     FStopAt: Integer;
     FStopChance: Double;
+    FCalls: Integer;
+    FEmptyCalls: Integer;
   public
     constructor Create(const AName: String; const AStopAt: Integer;
       const AStopChance: Double);
@@ -42,6 +44,8 @@ type
     function NeedsTopology: Boolean;
     procedure Evaluate(const AStep: TStopStep; const AParent: IStopState;
       out AChild: IStopState; out AVote: TStopVote);
+    property Calls: Integer read FCalls;
+    property EmptyCalls: Integer read FEmptyCalls;
   end;
 
   TInvalidProvider = class(TInterfacedObject, IStopProvider)
@@ -77,6 +81,11 @@ var
   LState: TProbeState;
 begin
   AVote := Default(TStopVote);
+  Inc(FCalls);
+  if AStep.Choice.Link.Value = '' then
+  begin
+    Inc(FEmptyCalls);
+  end;
   LState := TProbeState.Create;
   LState.Depth := AStep.Depth;
   if AParent <> nil then
@@ -253,6 +262,7 @@ var
   LExplored: TReplyGraph;
   LOptions: TGenerationOptions;
   LPolicy: TStopPolicy;
+  LProbe: TProbeProvider;
   LReader: TMemoryModelReader;
   LTrace: TStopTrace;
 begin
@@ -265,9 +275,16 @@ begin
 
     LPolicy := EmptyPolicy;
     LPolicy.Mode := smExplore;
-    AddStopProvider(LPolicy, TProbeProvider.Create('early', 0, 1), 32);
+    LProbe := TProbeProvider.Create('early', 0, 1);
+    AddStopProvider(LPolicy, LProbe, 32);
+    Check(not LPolicy.IsBoundaryProvider(0),
+      'Ordinary custom provider acquired boundary semantics');
+    Check(not LPolicy.IsPrefixFluxProvider(0),
+      'Ordinary custom provider acquired prefix-flux semantics');
     LExplored := GenerateWithStopping(LReader, 'A', nil, LOptions, LPolicy,
       LTrace);
+    Check((LProbe.Calls > 0) and (LProbe.EmptyCalls = 0),
+      'Ordinary custom provider evaluated an artificial empty boundary');
     Check(LExplored.Output = 'B',
       'Exploratory stop provider did not cause an early boundary');
     Check((Length(LTrace.Steps) = 1) and LTrace.Steps[0].Exploratory and
@@ -514,6 +531,9 @@ begin
     LBase := Generate(LReader, #$00, nil, DefaultGenerationOptions);
     LPolicy := EmptyPolicy;
     AddStopProvider(LPolicy, BiaProvider);
+    Check(LPolicy.IsPrefixFluxProvider(0) and
+      not LPolicy.IsBoundaryProvider(0),
+      'Bia provider capabilities were not registered explicitly');
     LReply := GenerateWithStopping(LReader, #$00, nil,
       DefaultGenerationOptions, LPolicy, LTrace);
     Check(LReply.HasCandidate and (Length(LReply.Output) > 0),

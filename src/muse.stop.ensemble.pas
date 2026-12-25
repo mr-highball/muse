@@ -20,7 +20,7 @@ procedure AddWinnerProvidersWithWeights(var APolicy: TStopPolicy;
   const AVacuumWeight, AKirchhoffWeight, APidWeight, ANegSpaceWeight,
   APetriWeight: Double);
 procedure AddEqualStoppingEnsemble(var APolicy: TStopPolicy;
-  const AIncludeLearned: Boolean = True; const AWeight: Double = 1.0;
+  const AIncludeLearned: Boolean = False; const AWeight: Double = 1.0;
   const ABiaKirchhoff: Boolean = False);
 
 implementation

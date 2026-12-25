@@ -2397,6 +2397,7 @@ var
   LGraphProse: ITrustGraph;
   LGraphRev: ITrustGraph;
   LGraphSoft: ITrustGraph;
+  LGlobal: TTrustEdge;
   LHist: RawByteString;
   LI: Integer;
   LIdx: Integer;
@@ -2603,6 +2604,18 @@ begin
         LGraphHard := LLearner.Snapshot;
         Check(LGraphHard.EdgeCount > 0,
           'S3 hard MTRUST01 calibration recorded zero edges');
+        Check(LPolicy.Count = 6, 'S3 expected six provider families');
+        for LArmIdx := 0 to LPolicy.Count - 1 do
+        begin
+          Check(LGraphHard.Find(trGlobal, 0, LPolicy.ProviderName(LArmIdx),
+            LGlobal) and (LGlobal.Trials > 0),
+            'S3 missing selected prefix votes for ' + LPolicy.ProviderName(LArmIdx));
+          Check(LGlobal.Trials <= LLearner.Decisions,
+            'S3 a provider earned multiple rewards for the same decision');
+          WriteLn('SUITE3-PROVIDER budget=', LBudget, ' key=',
+            LPolicy.ProviderName(LArmIdx), ' trials=', LGlobal.Trials,
+            ' loss-millionths=', LGlobal.Loss);
+        end;
         WriteLn('SUITE3-CALIB budget=', LBudget, ' mode=hard frames=',
           LLearner.Frames, ' decisions=', LLearner.Decisions,
           ' gaps=', LLearner.Gaps, ' skipped=', LLearner.Skipped,

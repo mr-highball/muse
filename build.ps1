@@ -18,7 +18,7 @@ param(
     'edit', 'editcompare', 'accounts', 'harness',
     'grounding', 'biapower', 'stopproviders', 'stopcontext',
     'feedback', 'trustfeed', 'trustcollapse', 'trusthistory', 'truststore',
-    'stopstack'
+    'stopstack', 'stopcounts', 'stopvotes', 'stopframes'
   )
 )
 

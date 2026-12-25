@@ -112,7 +112,8 @@ type
   end;
   TBiaCandidates = array of TBiaCandidate;
 
-  TBiaProvider = class(TInterfacedObject, IStopProvider, IStopConfiguration)
+  TBiaProvider = class(TInterfacedObject, IStopProvider, IStopConfiguration,
+    IStopPrefixFluxProvider)
   private
     FOptions: TBiaOptions;
     function PopulationScale(const ACount: Cardinal): Double;

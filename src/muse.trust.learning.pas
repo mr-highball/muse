@@ -41,6 +41,7 @@ type
     TPending = record
       Id: QWord;
       Names: array of String;
+      BoundaryProviders: array of Boolean;
       Reply: TReplyGraph;
       Trace: TStopTrace;
       Mode: TStopMode;
@@ -259,9 +260,11 @@ begin
   LPending := Default(TPending);
   LPending.Mode := LPolicy.Mode;
   SetLength(LPending.Names, LPolicy.Count);
+  SetLength(LPending.BoundaryProviders, LPolicy.Count);
   for LIndex := 0 to LPolicy.Count - 1 do
   begin
     LPending.Names[LIndex] := LPolicy.ProviderName(LIndex);
+    LPending.BoundaryProviders[LIndex] := LPolicy.IsBoundaryProvider(LIndex);
   end;
   LPending.Reply := GenerateWithStopping(FReader, APrompt, AHistory, AOptions,
     LPolicy, LPending.Trace);
@@ -314,6 +317,8 @@ var
   LIndex: Integer;
   LPast: TPending;
   LStep: TStopDecision;
+  LBoundary: TStopDecision;
+  LRegions: TTrustRegions;
   LSpan: RawByteString;
   LDepth: Integer;
   LOffset: Integer;
@@ -322,7 +327,8 @@ var
   LStop: Boolean;
   LCorrect: Boolean;
   LObserved: Boolean;
-  LIsEmptyStep: Boolean;
+  LExplicitEnd: Boolean;
+  LCanScoreStep: Boolean;
   LError: Double;
   LDelta: TAccumulator;
   LDecisions: Integer;
@@ -359,7 +365,7 @@ var
     LEdge.Provider := AProvider;
     LEdge.Trials := 1;
     LEdge.Loss := ALoss;
-    for LRegion in LStep.Regions do
+    for LRegion in LRegions do
     begin
       LEdge.Kind := LRegion.Kind;
       LEdge.Id := LRegion.Id;
@@ -378,17 +384,24 @@ begin
   LDelta := TAccumulator.Create;
   try
     if (Length(LPast.Trace.Steps) = 0) and (LPast.Reply.Reason = grBudget) and
-      (LPast.Reply.Diagnostics.Budget = gbLookup) then
+      (LPast.Reply.Diagnostics.Budget in [gbLookup, gbExtent]) then
     begin
       Inc(LBudgetSkipped);
     end;
-    for LDepth := 0 to High(LPast.Trace.Steps) do
+    { At most one observation per configuration and byte offset. A root
+      probe precedes the first byte. The transition and the next prefix
+      probe refer to the same boundary, even when the path ends in ''. }
+    for LDepth := -1 to High(LPast.Trace.Steps) do
     begin
-      LStep := LPast.Trace.Steps[LDepth];
-      LSpan := LPast.Reply.Nodes[LDepth].Value;
-      LIsEmptyStep := LSpan = '';
-      if not LIsEmptyStep then
+      LStep := Default(TStopDecision);
+      if LDepth >= 0 then
       begin
+        LStep := LPast.Trace.Steps[LDepth];
+        LSpan := LPast.Reply.Nodes[LDepth].Value;
+        if LSpan = '' then
+        begin
+          Break;
+        end;
         { A wrong byte gives no trustworthy label for an ending on that
           divergent path. A truncated lookahead is never an EOF label. }
         if (Length(LSpan) > Length(AExpected) - LOffset) or
@@ -402,29 +415,53 @@ begin
       begin
         Break;
       end;
-      if LStep.BudgetVoid then
+      LBoundary := Default(TStopDecision);
+      LExplicitEnd := (LDepth + 1 < Length(LPast.Trace.Steps)) and
+        (LPast.Reply.Nodes[LDepth + 1].Value = '');
+      if LExplicitEnd then
+      begin
+        LBoundary := LPast.Trace.Steps[LDepth + 1];
+      end
+      else if LDepth + 1 < Length(LPast.Trace.Boundaries) then
+      begin
+        LBoundary := LPast.Trace.Boundaries[LDepth + 1];
+      end;
+      if LStep.BudgetVoid or LBoundary.BudgetVoid then
       begin
         Inc(LBudgetSkipped);
-        if LIsEmptyStep then
-        begin
-          Break;
-        end;
         Continue;
       end;
-      if (not LIsEmptyStep) and (LPast.Mode = smSupported) and
-        ((LStep.Learned = 0) or (LStep.Learned = 1)) and
-        not HasHardDirectiveOrOverride(LStep) then
-      begin
-        Continue;
-      end;
+      LCanScoreStep := (LDepth >= 0) and ((LPast.Mode <> smSupported) or
+        ((LStep.Learned <> 0) and (LStep.Learned <> 1)) or
+        HasHardDirectiveOrOverride(LStep));
       LStop := LOffset = Length(AExpected);
       LCorrect := False;
       LObserved := False;
-      for LProvider := 0 to High(LStep.Votes) do
+      LRegions := nil;
+      for LProvider := 0 to High(LPast.Names) do
       begin
-        LVote := LStep.Votes[LProvider];
+        { A synthetic empty probe has a placeholder probability of one.
+          Only actual boundary providers may earn credit on that probe.
+          Prefer the observed prefix over a stripped transition vote. }
+        if (LProvider < Length(LBoundary.Votes)) and
+          (LPast.BoundaryProviders[LProvider] or
+          (LExplicitEnd and not LCanScoreStep)) and
+          (LBoundary.Votes[LProvider].Confidence > 0) then
+        begin
+          LVote := LBoundary.Votes[LProvider];
+          LRegions := LBoundary.Regions;
+        end
+        else if LCanScoreStep then
+        begin
+          LVote := LStep.Votes[LProvider];
+          LRegions := LStep.Regions;
+        end
+        else
+        begin
+          Continue;
+        end;
         if (LVote.Confidence <= 0) or
-          (LVote.Directive in [sdVoidNoEvidence, sdVoidBudget]) then
+          (LVote.Directive in [sdVoidNoEvidence, sdVoidBudget, sdConflict]) then
         begin
           Continue;
         end;
@@ -444,11 +481,15 @@ begin
         begin
           Inc(LGaps);
         end;
+        if Length(LBoundary.Regions) > 0 then
+        begin
+          LRegions := LBoundary.Regions;
+        end
+        else
+        begin
+          LRegions := LStep.Regions;
+        end;
         Observe(TrustCoverage, Int64(Ord(not LCorrect)) * TrustLossScale);
-      end;
-      if LIsEmptyStep then
-      begin
-        Break;
       end;
     end;
     FData.Merge(LDelta);

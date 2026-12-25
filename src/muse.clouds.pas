@@ -16,7 +16,7 @@ uses
   muse.learning;
 
 const
-  CloudLearningVersion = 'muse.clouds.v3';
+  CloudLearningVersion = 'muse.clouds.v3.1';
 
 type
   TCloudSpanEntry = record
@@ -4044,6 +4044,7 @@ var
     end;
     TObligCand = record
       TargetCloudIdx: Integer;
+      Estimate: Int64;
       Fulfill: Int64;
       MaxDelay: Word;
       MaxDepth: Byte;
@@ -4173,6 +4174,7 @@ var
       begin
         if ASlots[LI].TargetCloudIdx = ATargetIdx then
         begin
+          Inc(ASlots[LI].Estimate);
           Inc(ASlots[LI].Fulfill);
           if ADelay > ASlots[LI].MaxDelay then
           begin
@@ -4188,25 +4190,29 @@ var
       if ACount < CMaxObligCandSlots then
       begin
         ASlots[ACount].TargetCloudIdx := ATargetIdx;
+        ASlots[ACount].Estimate := 1;
         ASlots[ACount].Fulfill := 1;
         ASlots[ACount].MaxDelay := ADelay;
         ASlots[ACount].MaxDepth := ADepth;
         Inc(ACount);
         Exit;
       end;
-      { Space-Saving replacement of lowest-count slot (tie-break: highest idx). }
+      { The Space-Saving estimate includes evicted targets' observations.
+        Use it only for admission. A hard obligation needs actual hits for
+        this target, so restart the lower bound on every replacement. }
       LMinSlot := 0;
       for LI := 1 to CMaxObligCandSlots - 1 do
       begin
-        if (ASlots[LI].Fulfill < ASlots[LMinSlot].Fulfill) or
-          ((ASlots[LI].Fulfill = ASlots[LMinSlot].Fulfill) and
+        if (ASlots[LI].Estimate < ASlots[LMinSlot].Estimate) or
+          ((ASlots[LI].Estimate = ASlots[LMinSlot].Estimate) and
           (ASlots[LI].TargetCloudIdx > ASlots[LMinSlot].TargetCloudIdx)) then
         begin
           LMinSlot := LI;
         end;
       end;
       ASlots[LMinSlot].TargetCloudIdx := ATargetIdx;
-      Inc(ASlots[LMinSlot].Fulfill);
+      Inc(ASlots[LMinSlot].Estimate);
+      ASlots[LMinSlot].Fulfill := 1;
       ASlots[LMinSlot].MaxDelay := ADelay;
       ASlots[LMinSlot].MaxDepth := ADepth;
     end;

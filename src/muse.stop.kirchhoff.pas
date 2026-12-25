@@ -78,7 +78,8 @@ type
     function Reading: TKirchhoffReading;
   end;
 
-  TKirchhoffStopProvider = class(TInterfacedObject, IStopProvider, IStopConfiguration)
+  TKirchhoffStopProvider = class(TInterfacedObject, IStopProvider,
+    IStopConfiguration, IStopBoundaryProvider)
   private
     FOptions: TKirchhoffStopOptions;
   public
