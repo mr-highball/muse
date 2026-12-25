@@ -17,12 +17,36 @@ uses
   Math,
   SysUtils,
   muse.checks,
+  muse.clouds,
+  muse.corpus,
   muse.learning,
   muse.spatial,
   muse.training,
   muse.model;
 
 type
+  ELargeStreamProbeHit = class(Exception);
+
+  TVirtualLargeStream = class(TStream)
+  private
+    FVirtualSize: Int64;
+    FPosition: Int64;
+    FPayloadStart: Int64;
+    FPayload: RawByteString;
+    FProbeFirstRead: Boolean;
+    FObservedPos: Int64;
+    FObservedCount: Integer;
+  protected
+    function GetSize: Int64; override;
+  public
+    constructor Create(const AVirtualSize, APayloadStart: Int64;
+      const APayload: RawByteString; const AProbeFirstRead: Boolean = False);
+    function Read(var ABuffer; ACount: LongInt): LongInt; override;
+    function Seek(const AOffset: Int64; AOrigin: TSeekOrigin): Int64; override;
+    function Write(const ABuffer; ACount: LongInt): LongInt; override;
+    property ObservedPos: Int64 read FObservedPos;
+    property ObservedCount: Integer read FObservedCount;
+  end;
   TShortStream = class(TStream)
   private
     FBytes: TBytes;
@@ -34,6 +58,105 @@ type
     function Seek(const AOffset: Int64; AOrigin: TSeekOrigin): Int64; override;
     function Write(const ABuffer; ACount: Integer): Integer; override;
   end;
+
+constructor TVirtualLargeStream.Create(const AVirtualSize, APayloadStart: Int64;
+  const APayload: RawByteString; const AProbeFirstRead: Boolean);
+begin
+  inherited Create;
+  FVirtualSize := AVirtualSize;
+  FPayloadStart := APayloadStart;
+  FPayload := APayload;
+  FPosition := APayloadStart;
+  FProbeFirstRead := AProbeFirstRead;
+  FObservedPos := -1;
+  FObservedCount := -1;
+end;
+
+function TVirtualLargeStream.GetSize: Int64;
+begin
+  Result := FVirtualSize;
+end;
+
+function TVirtualLargeStream.Read(var ABuffer; ACount: LongInt): LongInt;
+var
+  LAvail: Int64;
+  LDst: PByte;
+  LI: Integer;
+  LIdx: Int64;
+  LPLen: Integer;
+begin
+  { Allow 1-byte end-of-stream seekability probes in LearnClouds; trap the
+    first real block read to verify 64-bit block sizing without scanning 4 GiB. }
+  if FProbeFirstRead and not ((ACount = 1) and (FPosition = FVirtualSize - 1)) then
+  begin
+    FObservedPos := FPosition;
+    FObservedCount := ACount;
+    raise ELargeStreamProbeHit.Create('Probe hit');
+  end;
+  LAvail := FVirtualSize - FPosition;
+  if (ACount <= 0) or (LAvail <= 0) then
+  begin
+    Exit(0);
+  end;
+  if Int64(ACount) > LAvail then
+  begin
+    Result := LongInt(LAvail);
+  end
+  else
+  begin
+    Result := ACount;
+  end;
+  LDst := @ABuffer;
+  LPLen := Length(FPayload);
+  for LI := 0 to Result - 1 do
+  begin
+    LIdx := FPosition + Int64(LI) - FPayloadStart;
+    if (LPLen > 0) and (LIdx >= 0) then
+    begin
+      LDst[LI] := Byte(FPayload[Integer(LIdx mod Int64(LPLen)) + 1]);
+    end
+    else
+    begin
+      LDst[LI] := Ord('a');
+    end;
+  end;
+  Inc(FPosition, Result);
+end;
+
+function TVirtualLargeStream.Seek(const AOffset: Int64;
+  AOrigin: TSeekOrigin): Int64;
+var
+  LNext: Int64;
+begin
+  LNext := FPosition;
+  case AOrigin of
+    soBeginning:
+      LNext := AOffset;
+    soCurrent:
+      LNext := FPosition + AOffset;
+    soEnd:
+      LNext := FVirtualSize + AOffset;
+  end;
+  if LNext < 0 then
+  begin
+    LNext := 0;
+  end;
+  if LNext > FVirtualSize then
+  begin
+    LNext := FVirtualSize;
+  end;
+  FPosition := LNext;
+  Result := FPosition;
+end;
+
+function TVirtualLargeStream.Write(const ABuffer; ACount: LongInt): LongInt;
+begin
+  Result := 0;
+  if ACount > 0 then
+  begin
+    raise EStreamError.Create('Read-only virtual stream');
+  end;
+end;
 
 constructor TShortStream.Create(const ABytes: TBytes; const AMaximum: Integer);
 begin
@@ -1026,6 +1149,153 @@ begin
     'Sibling relabeling changed separation');
 end;
 
+procedure CheckLarge64BitStreamBoundaries;
+const
+  CBlockBytes = 1048576;
+  COver4GiB = Int64(4295352205);
+  CExact4GiB = Int64(4294967296);
+  CHighStart = Int64(4294967296) + 4096;
+  CPayloadLen = 2048;
+var
+  LCloudOpts: TCloudLearnOptions;
+  LCloudStats: TCloudLearnStats;
+  LClouds: TMuseClouds;
+  LCorpus: TCorpus;
+  LData: TLearningResult;
+  LHit: Boolean;
+  LLimits: TLearningLimits;
+  LProbeIslands: TMuseIslands;
+  LSources: array[0..0] of TLearningSource;
+  LStream: TVirtualLargeStream;
+begin
+  Check(Min(Int64(CBlockBytes), COver4GiB) = Int64(CBlockBytes),
+    '64-bit Math.Min truncated >4 GiB operand');
+  Check(Max(Int64(0), COver4GiB) = COver4GiB,
+    '64-bit Math.Max truncated >4 GiB operand');
+
+  { 1. End-to-end seekable slice starting past 4 GiB through TCorpus & LearnClouds. }
+  LStream := TVirtualLargeStream.Create(CHighStart + CPayloadLen, CHighStart,
+    'alpha->beta->gamma->done.'#10, False);
+  try
+    LSources[0] := Default(TLearningSource);
+    LSources[0].ContentId := 'high-4gib-slice';
+    LSources[0].Selected := True;
+    LSources[0].Stream := LStream;
+
+    LLimits := DefaultLearningLimits;
+    LLimits.MaxSpan := 8;
+    LLimits.MaxDistance := 8;
+    LLimits.MaxEvidence := 256;
+    LLimits.MaxLinks := 256;
+    LLimits.Workers := 1;
+
+    LData := Default(TLearningResult);
+    LData.Limits := LLimits;
+    SetLength(LData.SourceLengths, 1);
+    SetLength(LData.SourceDigests, 1);
+    LData.SourceLengths[0] := CPayloadLen;
+    LData.SourceDigests[0] := 'high4gib';
+    LData.SelectedBytes := CPayloadLen;
+
+    LCorpus := TCorpus.Create;
+    try
+      LCorpus.BeginSource(0, True, CHighStart);
+      LCorpus.Recount(LData, LSources);
+    finally
+      LCorpus.Free;
+    end;
+    Check((Length(LData.Evidence) > 0) and (Length(LData.LinkEvidence) > 0),
+      'TCorpus.Recount failed on >4 GiB seekable offset');
+
+    LStream.Position := CHighStart;
+    LProbeIslands := LearnExamples(['alpha->beta->gamma->done.'#10,
+      'alpha->beta->gamma->done.'#10], LLimits).Islands;
+    LCloudOpts := DefaultCloudLearnOptions;
+    LCloudOpts.MaxClouds := 64;
+    LCloudOpts.Workers := 1;
+    LClouds := LearnClouds(LSources, LProbeIslands, LCloudOpts, LCloudStats);
+    Check((LCloudStats.SelectedBytes = CPayloadLen) and
+      (LCloudStats.ProcessedBytes = CPayloadLen) and (Length(LClouds) >= 0),
+      'LearnClouds failed on >4 GiB seekable offset');
+  finally
+    LStream.Free;
+  end;
+
+  { 2. Exact >4 GiB and exact 2^32 length probes into TCorpus.Recount. }
+  for LHit := False to True do
+  begin
+    if LHit then
+    begin
+      LStream := TVirtualLargeStream.Create(CExact4GiB, 0, 'ab', True);
+    end
+    else
+    begin
+      LStream := TVirtualLargeStream.Create(COver4GiB, 0, 'ab', True);
+    end;
+    try
+      LSources[0] := Default(TLearningSource);
+      LSources[0].ContentId := 'probe-4gib-corpus';
+      LSources[0].Selected := True;
+      LSources[0].Stream := LStream;
+
+      LData := Default(TLearningResult);
+      LData.Limits := DefaultLearningLimits;
+      LData.Limits.Workers := 1;
+      SetLength(LData.SourceLengths, 1);
+      SetLength(LData.SourceDigests, 1);
+      LData.SourceLengths[0] := LStream.Size;
+      LData.SourceDigests[0] := 'probe4gib';
+      LData.SelectedBytes := LStream.Size;
+
+      LCorpus := TCorpus.Create;
+      try
+        LCorpus.BeginSource(0, True, 0);
+        try
+          LCorpus.Recount(LData, LSources);
+          Check(False, 'Expected first-block probe hit in TCorpus.Recount');
+        except
+          on ELargeStreamProbeHit do
+          begin
+          end;
+        end;
+      finally
+        LCorpus.Free;
+      end;
+      Check((LStream.ObservedPos = 0) and
+        (LStream.ObservedCount = CBlockBytes + DefaultMaximumSpan + 1),
+        'TCorpus.Recount truncated >4 GiB block size (got ' +
+        IntToStr(LStream.ObservedCount) + ')');
+    finally
+      LStream.Free;
+    end;
+  end;
+
+  { 3. Exact >4 GiB length probe into LearnClouds block partitioning. }
+  LStream := TVirtualLargeStream.Create(COver4GiB, 0, 'ab', True);
+  try
+    LSources[0] := Default(TLearningSource);
+    LSources[0].ContentId := 'probe-4gib-clouds';
+    LSources[0].Selected := True;
+    LSources[0].Stream := LStream;
+    LCloudOpts := DefaultCloudLearnOptions;
+    LCloudOpts.MaxClouds := 64;
+    LCloudOpts.Workers := 1;
+    try
+      LearnClouds(LSources, LProbeIslands, LCloudOpts, LCloudStats);
+      Check(False, 'Expected first-block probe hit in LearnClouds');
+    except
+      on ELargeStreamProbeHit do
+      begin
+      end;
+    end;
+    Check((LStream.ObservedPos = 0) and (LStream.ObservedCount >= CBlockBytes),
+      'LearnClouds truncated >4 GiB block size (got ' +
+      IntToStr(LStream.ObservedCount) + ')');
+  finally
+    LStream.Free;
+  end;
+end;
+
 begin
   CheckRollingEvidence;
   CheckConditionalLinks;
@@ -1038,6 +1308,7 @@ begin
   CheckMultiByteCeilingAndRelabeling;
   CheckSpatialArithmetic;
   CheckSymmetricWlGeometry;
+  CheckLarge64BitStreamBoundaries;
   if ParamCount = 1 then
   begin
     MeasurePrefix(ParamStr(1));

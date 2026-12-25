@@ -394,12 +394,12 @@ function LearnGraphEditIndex(const AModelId, ARevision, AManifestDigest: String;
 implementation
 
 uses
-  Math,
   {$IFDEF WINDOWS}
   Windows,
   {$ELSE}
   BaseUnix,
   {$ENDIF}
+  Math,
   argo.hash;
 
 const

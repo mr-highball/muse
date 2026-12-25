@@ -34,16 +34,16 @@ function TrustStoreStats(const AGraph: ITrustGraph): TTrustStoreStats;
 implementation
 
 uses
+  {$IFDEF MSWINDOWS}
+  Windows,
+  {$ELSE}
+  BaseUnix,
+  {$ENDIF}
   Classes,
   Math,
   SyncObjs,
   SysUtils,
-  argo.hash,
-  {$IFDEF MSWINDOWS}
-  Windows;
-  {$ELSE}
-  BaseUnix;
-  {$ENDIF}
+  argo.hash;
 
 const
   CHeaderMagic: RawByteString = 'MTRUST01';

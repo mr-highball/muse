@@ -74,16 +74,16 @@ procedure FinalizeModelRevisionTotals(var AModel: TMuseModel);
 implementation
 
 uses
+  {$IFDEF MSWINDOWS}
+  Windows,
+  {$ELSE}
+  BaseUnix,
+  {$ENDIF}
   Classes,
   Math,
   SysUtils,
   muse.lifecycle.lock,
-  muse.spatial,
-  {$IFDEF MSWINDOWS}
-  Windows;
-  {$ELSE}
-  BaseUnix;
-  {$ENDIF}
+  muse.spatial;
 
 const
   CCloudBlockSize = 1048576;

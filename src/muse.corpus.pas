@@ -41,15 +41,15 @@ type
 implementation
 
 uses
+  {$IFDEF MSWINDOWS}
+  Windows,
+  {$ELSE}
+  BaseUnix,
+  {$ENDIF}
   SysUtils,
   Math,
   muse.model,
-  muse.lifecycle.lock,
-  {$IFDEF MSWINDOWS}
-  Windows;
-  {$ELSE}
-  BaseUnix;
-  {$ENDIF}
+  muse.lifecycle.lock;
 
 const
   CBlockSize = 1048576;
