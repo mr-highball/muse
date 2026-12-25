@@ -1709,6 +1709,8 @@ begin
     if (ADaemonPath <> '') and FileExists(ADaemonPath) then
     begin
       LServer.Stop;
+      LServer.Free;
+      LServer := nil;
       LDaemonPort := ServiceTestPort(3);
       LDaemon := StartDaemonProcess(ADaemonPath, LServiceRoot, LDaemonPort);
       try

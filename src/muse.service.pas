@@ -224,6 +224,7 @@ type
   private
     FArgoCacheCapacity: Integer;
     FHasher: IMusePasswordHasher;
+    FOwnerLease: TObject;
     FReaderProvider: IMuseServiceReaderProvider;
     FStore: TMuseServiceStore;
     FWorkers: array of TThread;
@@ -1484,11 +1485,33 @@ end;
 
 constructor TMuseService.Create(const AServiceRoot: String;
   const AHasher: IMusePasswordHasher; const AArgoCacheCapacity: Integer);
+var
+  LError: String;
+  LOwnerLease: TLifecycleLease;
+  LReconciledJobs: Integer;
 begin
   inherited Create;
   FStore := TMuseServiceStore.Create(AServiceRoot);
   FWorkers := nil;
   FWorkersLock := SyncObjs.TCriticalSection.Create;
+  FOwnerLease := nil;
+  if not ForceDirectories(NativePath(FStore.ServiceRoot)) then
+  begin
+    raise Exception.Create('Could not initialize service storage');
+  end;
+  if not TryAcquireLifecycleLease(NativePath(IncludeTrailingPathDelimiter(
+      FStore.ServiceRoot) + 'service.owner.lease'), lmExclusive, LOwnerLease,
+      LError) then
+  begin
+    raise Exception.Create('Service root already has an active owner');
+  end;
+  FOwnerLease := LOwnerLease;
+  if FStore.ReconcileInterruptedLearningJobs(LReconciledJobs, LError) <>
+      sssOk then
+  begin
+    raise Exception.Create(
+      'Could not reconcile interrupted learning jobs');
+  end;
   if Assigned(AHasher) then
   begin
     FHasher := AHasher;
@@ -1526,6 +1549,7 @@ begin
     LSnapshot[LIndex].Free;
   end;
   FWorkersLock.Free;
+  FOwnerLease.Free;
   FStore.Free;
   inherited Destroy;
 end;
@@ -4025,6 +4049,7 @@ var
   LExisting: TServiceLearningJob;
   LModel: TServiceModel;
   LSelection: TServiceSelection;
+  LEffectiveBaseRevision: String;
   LSignature: String;
   LStoreStatus: TServiceStoreStatus;
   LWorker: TServiceLearningWorker;
@@ -4124,6 +4149,22 @@ begin
     end;
   end;
 
+  if ARequest.BaseRevision <> '' then
+  begin
+    LEffectiveBaseRevision := ARequest.BaseRevision;
+  end
+  else
+  begin
+    LEffectiveBaseRevision := LSelection.BaseRevision;
+  end;
+  if (LEffectiveBaseRevision <> '') and
+      (not TArgoWriter.RevisionExists(LModel.ArgoRoot,
+      LEffectiveBaseRevision)) then
+  begin
+    AError := 'Base revision was not found';
+    Exit(ssNotFound);
+  end;
+
   AJob := Default(TServiceLearningJob);
   AJob.RequestId := ARequest.RequestId;
   AJob.RequestSignature := LSignature;
@@ -4131,14 +4172,7 @@ begin
   AJob.RequesterUsername := LAdmin.Username;
   AJob.ModelId := ARequest.ModelId;
   AJob.SelectionId := LSelection.SelectionId;
-  if ARequest.BaseRevision <> '' then
-  begin
-    AJob.BaseRevision := ARequest.BaseRevision;
-  end
-  else
-  begin
-    AJob.BaseRevision := LSelection.BaseRevision;
-  end;
+  AJob.BaseRevision := LEffectiveBaseRevision;
   AJob.TargetRevision := ARequest.TargetRevision;
   AJob.Mode := ARequest.Mode;
   AJob.EnableClouds := ARequest.EnableClouds;
@@ -4764,7 +4798,12 @@ begin
   LAudit.TargetRevision := '';
   LAudit.Result := 'collected';
   LAudit.Reason := 'removed=' + IntToStr(ARemovedObjects);
-  FStore.AppendReleaseAudit(LAudit, LError);
+  LStoreStatus := FStore.AppendReleaseAudit(LAudit, LError);
+  if LStoreStatus <> sssOk then
+  begin
+    AError := 'Artifacts were collected but the release audit was not saved';
+    Exit(MapStoreError(LStoreStatus));
+  end;
   Result := ssOk;
 end;
 

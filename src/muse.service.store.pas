@@ -371,6 +371,8 @@ type
       out AError: String): TServiceStoreStatus;
     function UpdateLearningJob(const AJob: TServiceLearningJob;
       out AError: String): TServiceStoreStatus;
+    function ReconcileInterruptedLearningJobs(out ACount: Integer;
+      out AError: String): TServiceStoreStatus;
     function RequestCancelLearningJob(const AJobId: String;
       const AHasActiveWorker: Boolean; out AJob: TServiceLearningJob;
       out AError: String): TServiceStoreStatus;
@@ -2700,6 +2702,12 @@ begin
       if (LState.Turns[LIndex].OwnerUserId = AOwnerUserId) and
           (LState.Turns[LIndex].RequestId = ARequestId) then
       begin
+        if not IsBranchActiveOwned(LState.Branches, AOwnerUserId,
+            LState.Turns[LIndex].BranchId) then
+        begin
+          AError := 'Request ID belongs to a deleted conversation';
+          Exit(sssConflict);
+        end;
         Result := CheckReplay(LState.Turns[LIndex], ASignature, AError);
         if Result = sssOk then
         begin
@@ -3127,6 +3135,12 @@ begin
         if (LState.Turns[LIndex].OwnerUserId = ATurn.OwnerUserId) and
             (LState.Turns[LIndex].RequestId = ATurn.RequestId) then
         begin
+          if not IsBranchActiveOwned(LState.Branches, ATurn.OwnerUserId,
+              LState.Turns[LIndex].BranchId) then
+          begin
+            AError := 'Request ID belongs to a deleted conversation';
+            Exit(sssConflict);
+          end;
           Result := CheckReplay(LState.Turns[LIndex], ATurn.RequestSignature,
             AError);
           if Result <> sssOk then
@@ -3151,8 +3165,8 @@ begin
 
     { Replay wins over an intervening tip change. A new child can only
       extend the observed tip or start a separate branch. }
-    if (LBranchIndex >= 0) and (LState.Branches[LBranchIndex].TipTurnId <> '')
-        and (LState.Branches[LBranchIndex].TipTurnId <> ATurn.ParentTurnId) then
+    if (LBranchIndex >= 0) and
+        (LState.Branches[LBranchIndex].TipTurnId <> ATurn.ParentTurnId) then
     begin
       AError := 'Branch tip changed. Refresh the branch or create a new branch';
       Exit(sssConflict);
@@ -3245,6 +3259,12 @@ begin
         if (LState.Turns[LIndex].OwnerUserId = ATurn.OwnerUserId) and
             (LState.Turns[LIndex].RequestId = ATurn.RequestId) then
         begin
+          if not IsBranchActiveOwned(LState.Branches, ATurn.OwnerUserId,
+              LState.Turns[LIndex].BranchId) then
+          begin
+            AError := 'Request ID belongs to a deleted conversation';
+            Exit(sssConflict);
+          end;
           Result := CheckReplay(LState.Turns[LIndex], ATurn.RequestSignature,
             AError);
           if Result <> sssOk then
@@ -4074,6 +4094,69 @@ begin
     end;
     AError := 'Learning job not found';
     Result := sssNotFound;
+  finally
+    LLease.Free;
+  end;
+end;
+
+function TMuseServiceStore.ReconcileInterruptedLearningJobs(
+  out ACount: Integer; out AError: String): TServiceStoreStatus;
+var
+  LIndex: Integer;
+  LLease: TLifecycleLease;
+  LNow: Int64;
+  LState: TStateData;
+begin
+  ACount := 0;
+  AError := '';
+  if not AcquireStoreLease(FServiceRoot, LeasePath, lmExclusive, LLease,
+      AError) then
+  begin
+    Exit(sssUnavailable);
+  end;
+  try
+    Result := LoadStateUnlocked(LState, AError);
+    if Result <> sssOk then
+    begin
+      Exit;
+    end;
+    LNow := NowUtcSeconds;
+    for LIndex := 0 to High(LState.Jobs) do
+    begin
+      case LState.Jobs[LIndex].Status of
+        sjQueued,
+        sjRunning:
+          begin
+            LState.Jobs[LIndex].Status := sjFailed;
+            LState.Jobs[LIndex].Phase := 'failed';
+            LState.Jobs[LIndex].ErrorMessage :=
+              'Learning job was interrupted by service restart';
+            LState.Jobs[LIndex].FinishedUtc := LNow;
+            Inc(ACount);
+          end;
+        sjCancelRequested:
+          begin
+            LState.Jobs[LIndex].Status := sjCancelled;
+            LState.Jobs[LIndex].Phase := 'cancelled';
+            LState.Jobs[LIndex].ErrorMessage := 'Learning job cancelled';
+            LState.Jobs[LIndex].FinishedUtc := LNow;
+            Inc(ACount);
+          end;
+      else
+        begin
+          { Terminal jobs are already durable and remain unchanged. }
+        end;
+      end;
+    end;
+    if ACount = 0 then
+    begin
+      Exit(sssOk);
+    end;
+    Result := SaveStateUnlocked(LState, AError);
+    if Result <> sssOk then
+    begin
+      ACount := 0;
+    end;
   finally
     LLease.Free;
   end;

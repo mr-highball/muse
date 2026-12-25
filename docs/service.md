@@ -187,8 +187,10 @@ Generation outcomes follow the
   options. Explicit defaults and omitted defaults agree. A changed request
   returns `409 Conflict`. Lookup happens before inferring a mutable tip and
   again under the commit lease. An empty request ID disables replay.
-- **Branch concurrency.** On a populated branch, only the current tip can
-  receive a new child. Pass its turn ID to detect intervening writes.
+  Deleting the original conversation retires its turn and fork request IDs.
+  Replaying one returns `409` even when a child still needs the inherited turn.
+- **Branch concurrency.** A parent on an existing branch must match its tip.
+  An empty branch has no parent. Pass the exact tip to detect intervening writes.
   Refresh on conflict. To fork from an earlier turn, omit `branch_id` and
   send the owned parent turn ID. An import into a populated branch must
   reference its tip's snapshot. Import into a new branch to preserve a
@@ -246,6 +248,25 @@ Generation outcomes follow the
   `collect` prunes unreferenced candidates while protecting the default, live
   chats, archived chats, surviving child ancestor lineages, active jobs and
   active Argo pins.
+
+### Ownership and interrupted jobs
+
+One service owns each storage root through `service.owner.lease` for its
+lifetime, including worker shutdown. The shorter transaction lease still
+protects individual store operations. A second service cannot claim the root
+and reconcile jobs belonging to a live owner. On startup, a single durable
+transaction marks interrupted queued and running jobs failed with a restart
+reason. Jobs already awaiting cancellation become cancelled. Terminal jobs
+retain their original results and timestamps. Startup stops if this state
+cannot be persisted.
+
+A frozen selection supplies the base revision unless the request names one.
+The service verifies that effective revision before admitting the job. Check
+the candidate and the published default before resubmitting interrupted work
+under a new request ID. This recovery does not resume computation or infer
+success from the presence of files. If collection succeeds but its audit
+write fails, the operation reports an error and the removed files may already
+be gone. Inspect the current retention state before trying again.
 
 ### Service state compatibility
 

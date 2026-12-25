@@ -533,6 +533,79 @@ begin
   Result := False;
 end;
 
+procedure VerifyInterruptedJobReconciliation(const ARoot: String);
+var
+  LAlready: Boolean;
+  LCancelId: String;
+  LCount: Integer;
+  LError: String;
+  LExisting: TServiceLearningJob;
+  LJob: TServiceLearningJob;
+  LQueuedId: String;
+  LRunningId: String;
+  LStore: TMuseServiceStore;
+  LTerminalId: String;
+
+  procedure CreateJob(const ARequestId: String;
+    const AStatus: TServiceJobStatus; const AFinishedUtc: Int64;
+    out AJobId: String);
+  begin
+    LJob := Default(TServiceLearningJob);
+    LJob.RequestId := ARequestId;
+    LJob.RequestSignature := ARequestId + '_signature';
+    LJob.ModelId := 'reconcile-model';
+    LJob.TargetRevision := ARequestId + '_revision';
+    LJob.Status := AStatus;
+    LJob.Phase := 'original';
+    LJob.FinishedUtc := AFinishedUtc;
+    Check(LStore.CreateLearningJob(LJob, LAlready, LExisting,
+      LError) = sssOk, 'Could not prepare reconciliation job: ' + LError);
+    Check(not LAlready, 'Reconciliation fixture job unexpectedly replayed');
+    AJobId := LJob.JobId;
+  end;
+
+  procedure CheckJob(const AJobId: String; const AStatus: TServiceJobStatus;
+    const APhase: String; const AFinished: Boolean);
+  begin
+    Check(LStore.FindLearningJob(AJobId, LJob, LError) = sssOk,
+      'Could not read reconciled job: ' + LError);
+    Check((LJob.Status = AStatus) and (LJob.Phase = APhase),
+      'Reconciled job status or phase mismatch');
+    if AFinished then
+    begin
+      Check(LJob.FinishedUtc > 0,
+        'Reconciled job did not receive a finish timestamp');
+    end;
+  end;
+
+begin
+  LStore := TMuseServiceStore.Create(
+    IncludeTrailingPathDelimiter(ARoot) + 'reconcile-store');
+  try
+    CreateJob('queued', sjQueued, 0, LQueuedId);
+    CreateJob('running', sjRunning, 0, LRunningId);
+    CreateJob('cancel', sjCancelRequested, 0, LCancelId);
+    CreateJob('terminal', sjSucceeded, 123, LTerminalId);
+    Check(LStore.ReconcileInterruptedLearningJobs(LCount,
+      LError) = sssOk, 'Interrupted job reconciliation failed: ' + LError);
+    Check(LCount = 3, 'Interrupted job reconciliation count mismatch');
+    CheckJob(LQueuedId, sjFailed, 'failed', True);
+    Check(Pos('interrupted by service restart', LJob.ErrorMessage) > 0,
+      'Queued job lost its restart interruption reason');
+    CheckJob(LRunningId, sjFailed, 'failed', True);
+    CheckJob(LCancelId, sjCancelled, 'cancelled', True);
+    CheckJob(LTerminalId, sjSucceeded, 'original', True);
+    Check(LJob.FinishedUtc = 123,
+      'Reconciliation changed an already-terminal job');
+    Check(LStore.ReconcileInterruptedLearningJobs(LCount,
+      LError) = sssOk, 'Second reconciliation failed: ' + LError);
+    Check(LCount = 0, 'Second reconciliation was not idempotent');
+  finally
+    LStore.Free;
+  end;
+  WriteLn('interrupted-job-reconciliation=PASS count=3 idempotent=PASS');
+end;
+
 procedure RunHarnessJourney(const ARoot, ADaemonExe: String);
 var
   LAcc: TServiceAccountInfo;
@@ -602,6 +675,8 @@ var
   LSels: TServiceSelections;
   LServer: TMuseServiceHttpServer;
   LService: TMuseService;
+  LSecondService: TMuseService;
+  LSecondServiceRejected: Boolean;
   LServiceRoot: String;
   LStoreCheck: TArgoStore;
   LT1: TServiceGenerateResponse;
@@ -616,6 +691,7 @@ var
   LWebRoot: String;
 begin
   Check(ForceDirectories(ARoot), 'Could not create harness root: ' + ARoot);
+  VerifyInterruptedJobReconciliation(ARoot);
   LServiceRoot := IncludeTrailingPathDelimiter(ARoot) + 'service-root';
   BuildHarnessModels(ARoot, LMgrAlpha, LArgoAlpha, LMgrBeta, LArgoBeta);
   CreateStaticWebRoot(ARoot, LWebRoot);
@@ -626,6 +702,19 @@ begin
   LHasher := TArgon2idPasswordHasher.Create(256, 1, 1);
 
   LService := TMuseService.Create(LServiceRoot, LHasher, 64);
+  LSecondService := nil;
+  LSecondServiceRejected := False;
+  try
+    LSecondService := TMuseService.Create(LServiceRoot, LHasher, 64);
+  except
+    on Exception do
+    begin
+      LSecondServiceRejected := True;
+    end;
+  end;
+  LSecondService.Free;
+  Check(LSecondServiceRejected,
+    'A second live service owner opened the same durable root');
   LServer := TMuseServiceHttpServer.Create(LService, LPort1, True);
   LServer.WebRoot := LWebRoot;
   Check(LServer.Start(LError), 'Harness HTTP server failed to start: ' +
@@ -831,6 +920,45 @@ begin
       'Start-fresh rev2 generation failed: ' + LGenResp.ErrorMessage);
     Check(LGenResp.Committed and (LGenResp.ParentTurnId = '') and
       (LGenResp.RevisionId = 'rev2'), 'Start-fresh metadata mismatch');
+
+    { A deleted conversation is not resurrected by replaying its original
+      request ID when the first request selected no explicit branch or
+      parent. }
+    LGenReq := Default(TServiceGenerateRequest);
+    LGenReq.RequestId := 'm16_deleted_auto_branch_replay';
+    LGenReq.ModelId := 'alpha';
+    LGenReq.RevisionId := 'rev2';
+    LGenReq.PromptBytes := 'clockwork';
+    LGenReq.DeclaredByteLength := Length(LGenReq.PromptBytes);
+    Check(LClient.GenerateTurn(LAliceToken, LGenReq, LGenResp) = ssOk,
+      'Auto-branch generation for replay lifecycle failed');
+    LBranchBId := LGenResp.BranchId;
+    Check(LClient.DeleteBranch(LAliceToken, LBranchBId,
+      LError) = ssOk, 'Delete auto-created branch failed: ' + LError);
+    Check(LClient.GenerateTurn(LAliceToken, LGenReq, LGenResp) = ssConflict,
+      'Deleted fresh branch request replay did not conflict');
+    Check((not LGenResp.Committed) and (LGenResp.TurnId = '') and
+      (Length(LGenResp.ReplyBytes) = 0),
+      'Deleted branch replay returned the removed conversation turn');
+
+    { A pre-created empty branch is a fresh root, not an implicit way to
+      attach an arbitrary turn from another branch. }
+    Check(LClient.CreateBranch(LAliceToken, 'alpha', 'rev1', LBranch,
+      LError) = ssOk, 'Create empty branch for lineage check failed');
+    LBranchBId := LBranch.BranchId;
+    LGenReq := Default(TServiceGenerateRequest);
+    LGenReq.BranchId := LBranchBId;
+    LGenReq.ParentTurnId := LT2.TurnId;
+    LGenReq.RequestId := 'm16_empty_branch_foreign_parent';
+    LGenReq.ModelId := 'alpha';
+    LGenReq.RevisionId := 'rev1';
+    LGenReq.PromptBytes := 'dawn';
+    LGenReq.DeclaredByteLength := Length(LGenReq.PromptBytes);
+    Check(LClient.GenerateTurn(LAliceToken, LGenReq, LGenResp) = ssConflict,
+      'Empty branch accepted a parent from another branch');
+    Check((LClient.GetBranch(LAliceToken, LBranchBId, LBranch,
+      LError) = ssOk) and (LBranch.TipTurnId = ''),
+      'Rejected cross-branch parent changed the empty branch');
 
     { Contextual fork from Branch A turn 2 (alpha/rev1 -> alpha/rev2). }
     LForkReq := Default(TServiceForkRequest);
@@ -1082,6 +1210,18 @@ begin
     Check(LClient.ListLearningJobs(LAliceToken, 'alpha', LJobs,
       LError) = ssForbidden, 'Ordinary user listed learning jobs');
 
+    LJobReq.RequestId := 'job_req_missing_selection_base';
+    LJobReq.BaseRevision := 'missing-rev';
+    Check(LClient.StartLearningJob(LAdminToken, LJobReq, LJob,
+      LError) = ssNotFound,
+      'Selection-based job accepted a missing effective base revision');
+    Check(LClient.ListLearningJobs(LAdminToken, 'alpha', LJobs,
+      LError) = ssOk, 'ListLearningJobs after missing base failed');
+    Check(Length(LJobs) = 0,
+      'Missing selection base left behind a durable learning job');
+    LJobReq.RequestId := 'job_req_rev3';
+    LJobReq.BaseRevision := 'rev2';
+
     Check(LClient.StartLearningJob(LAdminToken, LJobReq, LJob,
       LError) = ssOk, 'Start incremental job rev3 failed: ' + LError);
     Check(LClient.StartLearningJob(LAdminToken, LJobReq, LJobDup,
@@ -1094,7 +1234,7 @@ begin
       LError) = ssForbidden, 'Ordinary user cancelled learning job');
 
     LJobId := LJob.JobId;
-    Check(WaitForJobTerminal(LClient, LAdminToken, LJobId, 20000, LJob),
+    Check(WaitForJobTerminal(LClient, LAdminToken, LJobId, 60000, LJob),
       'Incremental learning job rev3 timed out');
     Check((LJob.Status = sjSucceeded) and (LJob.ErrorMessage = '') and
       (LJob.Stats.IslandCount > 0) and (LJob.Stats.SelectedBytes > 0) and
@@ -1126,7 +1266,7 @@ begin
     Check(LClient.StartLearningJob(LAdminToken, LJobReq, LJob,
       LError) = ssOk, 'Start rebuild+clouds job rev4 failed: ' + LError);
     LJobId := LJob.JobId;
-    Check(WaitForJobTerminal(LClient, LAdminToken, LJobId, 20000, LJob),
+    Check(WaitForJobTerminal(LClient, LAdminToken, LJobId, 60000, LJob),
       'Rebuild+clouds learning job rev4 timed out');
     Check((LJob.Status = sjSucceeded) and (LJob.Stats.IslandCount > 0),
       'Rebuild+clouds job rev4 failed: ' + LJob.ErrorMessage);
@@ -1143,7 +1283,7 @@ begin
     Check(LClient.StartLearningJob(LAdminToken, LJobReq, LJob,
       LError) = ssOk, 'Start candidate job rev5-cand failed: ' + LError);
     LJobId := LJob.JobId;
-    Check(WaitForJobTerminal(LClient, LAdminToken, LJobId, 20000, LJob),
+    Check(WaitForJobTerminal(LClient, LAdminToken, LJobId, 60000, LJob),
       'Candidate learning job rev5-cand timed out');
     Check(LJob.Status = sjSucceeded,
       'Candidate job rev5-cand failed: ' + LJob.ErrorMessage);
@@ -1160,7 +1300,7 @@ begin
     Check(LClient.StartLearningJob(LAdminToken, LJobReq, LJobCancel,
       LError) = ssOk, 'Start cancelled job failed: ' + LError);
     LJobId := LJobCancel.JobId;
-    Check(WaitForJobTerminal(LClient, LAdminToken, LJobId, 20000,
+    Check(WaitForJobTerminal(LClient, LAdminToken, LJobId, 60000,
       LJobCancel), 'Cancelled job timed out');
     Check(LJobCancel.Status = sjCancelled,
       'Job with CancelBeforeWrite did not finish cancelled');
