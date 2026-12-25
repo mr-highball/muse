@@ -103,11 +103,14 @@ type
 
   TMuseBrowserApi = class
   private
+    FSessionEpoch: NativeInt;
+    FBranchQuery: NativeInt;
     procedure RequestJson(const AMethod, APath, AToken: String;
       const ABody: TJSObject; const AOnResult: TJsonResultCallback);
     function EncodePathSegment(const AValue: String): String;
     function StatusFromHttpCode(const ACode: Integer): String;
   public
+    procedure InvalidateSession;
     procedure Health(const AOnDone: TApiHealthCallback);
     procedure BootstrapAdmin(const AUsername, APassword: String;
       const AOnDone: TApiAccountCallback);
@@ -948,9 +951,16 @@ begin
   end;
 end;
 
+procedure TMuseBrowserApi.InvalidateSession;
+begin
+  { A fetch may resolve after another account has signed in on the same page. }
+  Inc(FSessionEpoch);
+end;
+
 procedure TMuseBrowserApi.RequestJson(const AMethod, APath, AToken: String;
   const ABody: TJSObject; const AOnResult: TJsonResultCallback);
 var
+  LEpoch: NativeInt;
   LHeaders: TJSObject;
   LInit: TJSObject;
   LPromise: TJSPromise;
@@ -969,6 +979,10 @@ var
       LText: String;
     begin
       Result := nil;
+      if LEpoch <> FSessionEpoch then
+      begin
+        Exit;
+      end;
       LText := String(ATextVal);
       LObj := nil;
       try
@@ -996,6 +1010,10 @@ var
     function OnTextErr(AErrVal: JSValue): JSValue;
     begin
       Result := nil;
+      if LEpoch <> FSessionEpoch then
+      begin
+        Exit;
+      end;
       if AErrVal = nil then
       begin
         { Keep parameter referenced. }
@@ -1006,6 +1024,10 @@ var
 
   begin
     Result := nil;
+    if LEpoch <> FSessionEpoch then
+    begin
+      Exit;
+    end;
     LResp := TJSFetchResponse(ARespVal);
     LHttpCode := Integer(LResp.Status);
     LResp.TextPromise._then(@OnText, @OnTextErr);
@@ -1016,6 +1038,10 @@ var
     LMsg: String;
   begin
     Result := nil;
+    if LEpoch <> FSessionEpoch then
+    begin
+      Exit;
+    end;
     LMsg := 'Service unreachable. Check that muse.serviced is running.';
     if isObject(AErrVal) and (AErrVal <> nil) then
     begin
@@ -1029,6 +1055,7 @@ var
   end;
 
 begin
+  LEpoch := FSessionEpoch;
   LHeaders := TJSObject.new;
   LHeaders[MuseProtocolVersionHeader] := MuseProtocolVersionValue;
   LHeaders['Accept'] := 'application/json';
@@ -1262,6 +1289,7 @@ end;
 procedure TMuseBrowserApi.ListBranches(const AToken, AQuery: String;
   const AIncludeArchived: Boolean; const AOnDone: TApiBranchesCallback);
 var
+  LBranchQuery: NativeInt;
   LPath: String;
   LSep: String;
 
@@ -1272,6 +1300,10 @@ var
     LArr: TJSArray;
     LBranches: TBrowserBranches;
   begin
+    if LBranchQuery <> FBranchQuery then
+    begin
+      Exit;
+    end;
     SetLength(LBranches, 0);
     if ATransportOk and (AHttpCode = 200) and (AStatus = 'ok') then
     begin
@@ -1296,6 +1328,8 @@ var
   end;
 
 begin
+  Inc(FBranchQuery);
+  LBranchQuery := FBranchQuery;
   LPath := '/v1/branches';
   LSep := '?';
   if Trim(AQuery) <> '' then

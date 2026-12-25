@@ -371,6 +371,8 @@ type
     FRevisions: TBrowserRevisions;
     FAuditEntries: TBrowserReleaseAuditEntries;
     FRequestCounter: Integer;
+    procedure SetAdminModelId(const AModelId: String);
+    procedure SetSelectedCollectionId(const ACollectionId: String);
   public
     constructor Create;
     procedure ClearAllPrivateState;
@@ -437,13 +439,13 @@ type
     property AdminAccounts: TBrowserAccounts read FAdminAccounts;
     property Collections: TBrowserCollections read FCollections;
     property SelectedCollectionId: String read FSelectedCollectionId
-      write FSelectedCollectionId;
+      write SetSelectedCollectionId;
     property HasDiff: Boolean read FHasDiff;
     property LastDiff: TBrowserCollectionDiff read FLastDiff;
     property HasSelection: Boolean read FHasSelection;
     property LastSelection: TBrowserSelectionInfo read FLastSelection;
     property Jobs: TBrowserLearningJobs read FJobs;
-    property AdminModelId: String read FAdminModelId write FAdminModelId;
+    property AdminModelId: String read FAdminModelId write SetAdminModelId;
     property ModelDefaultRevision: String read FModelDefaultRevision;
     property Revisions: TBrowserRevisions read FRevisions;
     property AuditEntries: TBrowserReleaseAuditEntries read FAuditEntries;
@@ -1233,11 +1235,11 @@ begin
     Result.BadgeCssClass := 'muse-badge muse-badge-err';
     if ADiag.Generation.Budget = 'lookup' then
     begin
-      Result.SummaryText := 'Search limit reached. Retry with a larger budget.';
+      Result.SummaryText := 'Search limit reached. Raise the limit in Options and press Send.';
     end
     else
     begin
-      Result.SummaryText := 'Reply limit reached. Retry with a larger budget.';
+      Result.SummaryText := 'Reply limit reached. Raise the limit in Options and press Send.';
     end;
     Result.SuggestRetry := True;
     Exit;
@@ -1540,7 +1542,7 @@ begin
   begin
     FSelectedModelId := '';
     FSelectedRevisionId := '';
-    FAdminModelId := '';
+    SetAdminModelId('');
     Exit;
   end;
 
@@ -1578,7 +1580,7 @@ begin
 
   if (FAdminModelId = '') or (not FindModel(FAdminModelId, LCurrentModel)) then
   begin
-    FAdminModelId := FModels[0].ModelId;
+    SetAdminModelId(FModels[0].ModelId);
   end;
 end;
 
@@ -1603,6 +1605,15 @@ procedure TMuseBrowserState.SelectModel(const AModelId, ARevisionId: String);
 var
   LModel: TBrowserModelInfo;
 begin
+  { An empty persisted branch is still pinned to its original model. }
+  if (FSelectedModelId <> AModelId) or (FSelectedRevisionId <> ARevisionId) then
+  begin
+    ClearPendingRetry;
+    if (FActiveBranch.BranchId <> '') and (FActiveBranch.TipTurnId = '') then
+    begin
+      StartFreshBranchLocal(Default(TBrowserBranchInfo));
+    end;
+  end;
   FSelectedModelId := AModelId;
   if ARevisionId <> '' then
   begin
@@ -1901,6 +1912,41 @@ begin
   end;
 end;
 
+procedure TMuseBrowserState.SetAdminModelId(const AModelId: String);
+begin
+  if FAdminModelId = AModelId then
+  begin
+    Exit;
+  end;
+  FAdminModelId := AModelId;
+  SetLength(FCollections, 0);
+  FSelectedCollectionId := '';
+  FHasDiff := False;
+  FLastDiff := Default(TBrowserCollectionDiff);
+  FHasSelection := False;
+  FLastSelection := Default(TBrowserSelectionInfo);
+  FModelDefaultRevision := '';
+  SetLength(FRevisions, 0);
+  SetLength(FAuditEntries, 0);
+end;
+
+procedure TMuseBrowserState.SetSelectedCollectionId(
+  const ACollectionId: String);
+begin
+  if FSelectedCollectionId = ACollectionId then
+  begin
+    Exit;
+  end;
+  FSelectedCollectionId := ACollectionId;
+  FHasDiff := False;
+  FLastDiff := Default(TBrowserCollectionDiff);
+  if FHasSelection and (FLastSelection.CollectionId <> ACollectionId) then
+  begin
+    FHasSelection := False;
+    FLastSelection := Default(TBrowserSelectionInfo);
+  end;
+end;
+
 procedure TMuseBrowserState.SetCollections(
   const ACollections: TBrowserCollections);
 var
@@ -1931,11 +1977,11 @@ begin
   begin
     if Length(FCollections) > 0 then
     begin
-      FSelectedCollectionId := FCollections[0].CollectionId;
+      SetSelectedCollectionId(FCollections[0].CollectionId);
     end
     else
     begin
-      FSelectedCollectionId := '';
+      SetSelectedCollectionId('');
     end;
   end;
 end;
@@ -1944,6 +1990,10 @@ procedure TMuseBrowserState.SetDiff(const ADiff: TBrowserCollectionDiff);
 var
   I: Integer;
 begin
+  if (FSelectedCollectionId = '') or (FSelectedCollectionId <> ADiff.CollectionId) then
+  begin
+    Exit;
+  end;
   FHasDiff := True;
   FLastDiff := ADiff;
   SetLength(FLastDiff.Entries, Length(ADiff.Entries));
@@ -1956,6 +2006,11 @@ end;
 procedure TMuseBrowserState.SetSelection(
   const ASelection: TBrowserSelectionInfo);
 begin
+  if (FSelectedCollectionId = '') or (FSelectedCollectionId <> ASelection.CollectionId) or
+      (FAdminModelId <> ASelection.ModelId) then
+  begin
+    Exit;
+  end;
   FHasSelection := True;
   FLastSelection := ASelection;
 end;
@@ -1976,7 +2031,10 @@ procedure TMuseBrowserState.SetModelRevisions(const AModelId,
 var
   I: Integer;
 begin
-  FAdminModelId := AModelId;
+  if FAdminModelId <> AModelId then
+  begin
+    Exit;
+  end;
   FModelDefaultRevision := ADefaultRevision;
   SetLength(FRevisions, Length(ARevisions));
   for I := 0 to Length(ARevisions) - 1 do

@@ -1,7 +1,10 @@
+.gitattributes text eol=lf
 *.pas text eol=lf
 *.lpr text eol=lf
 *.inc text eol=lf
 *.ps1 text eol=lf
+*.css text eol=lf
+*.html text eol=lf
 *.md text eol=lf
 *.bin binary
 /LICENSE text eol=lf

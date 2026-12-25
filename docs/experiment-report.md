@@ -6,8 +6,8 @@ Commercial use requires written permission. See LICENSE and NOTICE.md.
 -->
 # M20 · Draft Integrated Experiment Report
 
-**Status:** Draft (native verification and experimental controls through Round
-006; release gates and the sealed final 5 MB `enwik8` evaluation remain open).
+**Draft through Round 007.** The final 5 MB evaluation and the release
+checks below remain open.
 
 This report consolidates verified **positive**, **negative**, and
 **inconclusive** results across Muse's native learning (`muse.learn.v6.1` +
@@ -20,7 +20,7 @@ unproven boundary.
 
 ## Summary of Findings and Verification Status
 
-| Area / Hypothesis | Verdict | Headline Receipt (Win64 & Win32 Identical) |
+| Area / Hypothesis | Verdict | Result (90 MB sweep on Win64 only) |
 | --- | --- | --- |
 | P01: Next-byte parity ([doc][pred]) | **Negative** | 64/32: 47.82% vs 65.04% (-17.22 pp) |
 | G01: Fixed-path WFC ([doc][prop]) | **Positive (scoped)** | 249/256 joint vs 128/256 ctrl |
@@ -231,10 +231,14 @@ the 90 MB validation slice.
 ### 3.1 Strict Reserved Holdout Integrity (`[95,000,000, 100,000,000)`)
 
 The final 5 MB `[95,000,000, 100,000,000)` of `enwik8` is sealed for a single
-final M20 evaluation. One historical integrity-hash read exception was recorded
-in Round 005 (no training, prompt, evaluation or tuning used those bytes). In
-both Round 005 (`R05-A/B`) and Round 006 (`results-006`), **zero reads touched
-`enwik8` or bytes `>= 95,000,000`**. All Round 006 validation ran strictly on
+final M20 evaluation. Round 005 recorded one earlier full-file integrity
+hash. Those bytes were excluded from training, prompting, tuning and
+evaluation. Neon used the prepared validation slice for its R05 and R06
+comparisons. For R07 we reviewed the evaluator inputs and used only the same
+prepared slice and the published model. The TSVs establish result parity.
+The access statement comes from the evaluator and its invocation.
+
+The validation input was
 the pre-sliced `enwik8_val_5m.bin` (`5,000,000 B`, SHA-256
 `16b8b889f05ebeb5684d497d49383e8e55eb3634cee2f9a023dcab68cbf64f17`) against the
 published `argo-v61-90m` Argo v3 revision (`v6-90000000`: `36,059` islands,
@@ -343,6 +347,38 @@ on both Win64 and Win32 alongside a clean isolated `pas2js 3.3.1` browser build:
     via a temporary build-time 2-line `GetSize`/`SetSize` `protected` staging
     copy deleted in `finally`.
 
+### Round 007 independent review
+
+- Both Windows targets passed 22 default tests and built all eight tools.
+  The five opt-in suites passed on each target. All 2,541 existing experiment
+  records matched R06 on both builds after excluding timing and the new
+  control line. The original 1,400 transformation rows still hash to
+  `88C01542E168FD08D6DBDA12016F77CFA47C593C0EE6803E14448AE7997F44B7`.
+  On the 90 MB revision the independent Win64 rerun matched all 190
+  validation rows and 160 reference rows in every non-timing field.
+- **History** now lets a conditioned next-byte link match a longer proposal.
+  A broader version changed four native outputs on adjacent-neighbor cases.
+  Restricting the match to conditioned history restored all four. The
+  `skew93` score stays 11/12. Seeing the cue alone does not ensure WFC
+  chooses the right termination. The learner still emits no EOF link.
+- **Learning and storage** now reject incomplete explicit edit provenance
+  and consider all bounded anchor families before selection. Rule aggregation
+  can still discard evidence under pressure. Deleted conversations cannot
+  be replayed by request ID. Service ownership protects restart reconciliation.
+  The restart logic records a terminal state and cannot resume a worker.
+- **Live browser checks** used Chromium headless at 1280×800 and 420×844,
+  private synthetic users, the native daemon and a test-only Pascal DOM driver.
+  We verified a 53-turn history, model switching with and without context,
+  byte inspection, partial and empty outputs, hard exhaustion, and sign-out.
+  A separate test held Alice’s successful reply until Bob had signed in.
+  Bob’s chat and history stayed empty when the response arrived.
+  Dropping a successful response after the commit left the prompt intact.
+  Retry sent identical request JSON and rendered one idempotent turn.
+  A 267-byte upload went through diff, freeze and learning. A cancellation
+  finished as cancelled. A disposable fixture published rev2, rolled back to
+  rev1 and collected unreferenced objects. The driver accepted only the
+  expected fixture confirmations. No production model was published.
+
 ## 5. Reproduction Commands
 
 ```powershell
@@ -356,7 +392,7 @@ on both Win64 and Win32 alongside a clean isolated `pas2js 3.3.1` browser build:
 ./build.ps1 -Rebuild -Tests transforms,composition,stopping,editdiscover,historystop
 
 # 3. Isolated Nyx browser harness build + same-origin loopback hosting
-./build-browser.ps1 -Clean
+./build-browser.ps1 -Clean -TestState
 ./build/native/3.3.1/x86_64-win64/bin/muse.serviced.exe `
   --root E:\muse-service-data --port 45101 --web-root build/browser
 ```
@@ -371,16 +407,13 @@ unopened until final M20 sign-off.
 M20 (along with M13–M19 and G02) remains **Draft** until the following open
 gates are resolved and verified:
 
-1. **Live visual Chromium E2E test:** Interactive/visual browser testing
-   against a live `muse.serviced --web-root build/browser` instance across
-   `1280x800` and `420x844` viewports was blocked in this session only because
-   host Chrome remote debugging (`DevToolsActivePort`) was not enabled; current
-   coverage is `pas2js` clean build + `node --check` + compiled-bundle mock-DOM
-   smoke + separate-process native HTTP harness (`tests/muse.harness.lpr`).
-2. **Upstream 2-line `vendor/nyx` compatibility fix:** Upstream moving
-   `GetSize`/`SetSize` from `strict private` to `protected` in
-   `mr-highball/nyx` (`src/nyx.element.pas`) and advance the submodule pin so
-   `build-browser.ps1` no longer requires its temporary staging shim.
+1. **Interactive sign-off** still needs the remaining manual browser
+   checks in [browser.md](browser.md). A simulated lost reply does not
+   cover an actual daemon disconnect. Damaged packs and orphan-pin recovery
+   have separate native HTTP tests.
+2. **Nyx compatibility** requires upstream visibility and CSP changes
+   before the temporary build overlay can be removed. Verify the new pin
+   with the same Chromium console and two viewport checks.
 3. **64-bit POSIX builds and tests:** All Round 006 runs were Windows
    `x86_64-win64` and `i386-win32`; Linux/POSIX native builds, file-lease
    locking, `/dev/urandom` CSPRNG paths, and test suites remain unverified.

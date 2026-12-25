@@ -47,6 +47,7 @@ type
     FAuthSubmitBtn: INyxElementButton;
     FAuthBanner: INyxElementStaticText;
     FAuthBootstrapMode: Boolean;
+    FAuthPending: Boolean;
 
     { Main authenticated workspace shell }
     FAppShell: INyxContainer;
@@ -137,6 +138,19 @@ type
     FLastUploadStatus: String;
     FLastJobRequestId: String;
     FReleaseReasonInput: String;
+    FJobModelInput: TJSHTMLSelectElement;
+    FJobSelectionInput: TJSHTMLInputElement;
+    FJobBaseInput: TJSHTMLInputElement;
+    FJobTargetInput: TJSHTMLInputElement;
+    FJobModeInput: TJSHTMLSelectElement;
+    FJobRequestInput: TJSHTMLInputElement;
+    FJobCloudInput: TJSHTMLInputElement;
+    FJobDraftModel: String;
+    FJobDraftSelection: String;
+    FJobDraftBase: String;
+    FJobDraftTarget: String;
+    FJobDraftMode: String;
+    FJobDraftClouds: Boolean;
     FChatNoticeActive: Boolean;
     FChatNoticeTitle: String;
     FChatNoticeDetail: String;
@@ -152,6 +166,8 @@ type
     procedure PopulateSelect(const ASelect: TJSHTMLSelectElement;
       const AItems: TStringListArray; const ASelected: String);
     function ReadOptionsFromInputs: TBrowserGenOptions;
+    procedure ResetGenerationOptions;
+    procedure SetAuthPending(const APending: Boolean);
     procedure TriggerBinaryDownload(const AFileName: String;
       const ABytes: TByteArray);
 
@@ -182,6 +198,7 @@ type
     procedure ShowChatNotice(const ATitle, ADetail: String);
     procedure ClearChatNotice;
     procedure StopJobPolling;
+    procedure CaptureAdminJobDraft;
 
     { Auth handlers }
     procedure OnModeSignInClick(const AElement: INyxElement;
@@ -226,7 +243,7 @@ type
     procedure OnLoadMoreTurnsClick(const AElement: INyxElement;
       const AEvent: TElementEvent);
     procedure LoadBranchTranscript(const ABranch: TBrowserBranchInfo;
-      const AOffset: Integer);
+      const ALoadOlder: Boolean = False);
 
     { History & Checkpoint handlers }
     procedure OnHistoryOpenClick(const AElement: INyxElement;
@@ -353,6 +370,8 @@ begin
   FLastUploadStatus := '';
   FLastJobRequestId := '';
   FReleaseReasonInput := 'admin release update';
+  FJobDraftMode := 'rebuild';
+  FJobDraftClouds := True;
   FChatNoticeActive := False;
   FChatNoticeTitle := '';
   FChatNoticeDetail := '';
@@ -458,6 +477,31 @@ begin
   end;
 end;
 
+procedure TMuseBrowserUi.SetAuthPending(const APending: Boolean);
+begin
+  FAuthPending := APending;
+  FAuthSubmitBtn.UpdateEnabled(not APending);
+  FBtnModeSignIn.UpdateEnabled(not APending);
+  FBtnModeBootstrap.UpdateEnabled(not APending);
+end;
+
+procedure TMuseBrowserUi.ResetGenerationOptions;
+var
+  LDefaults: TBrowserGenOptions;
+begin
+  LDefaults := DefaultBrowserGenOptions;
+  FOptSeed.UpdateText(IntToStr(LDefaults.Seed));
+  FOptMaxRounds.UpdateText(IntToStr(LDefaults.MaxRounds));
+  FOptMaxBytes.UpdateText(IntToStr(LDefaults.MaxBytes));
+  FOptMaxBacktracks.UpdateText(IntToStr(LDefaults.MaxBacktracks));
+  FOptCloudMaxStates.UpdateText(IntToStr(LDefaults.CloudMaxActiveStates));
+  FOptCloudEnabled.UpdateChecked(LDefaults.CloudEnabled);
+  FOptCloudScoring.UpdateChecked(LDefaults.CloudUseScoring);
+  FOptCloudCollapse.UpdateChecked(LDefaults.CloudUseInCollapse);
+  FOptCloudSpatial.UpdateChecked(LDefaults.CloudUseSpatialBias);
+  FChkRawHex.UpdateChecked(False);
+end;
+
 function TMuseBrowserUi.ReadOptionsFromInputs: TBrowserGenOptions;
 begin
   Result := DefaultBrowserGenOptions;
@@ -543,8 +587,7 @@ begin
   NyxEl(FAuthTitle).className := 'muse-auth-title';
 
   FAuthSubtitle := NewNyxStaticText;
-  FAuthSubtitle.UpdateText(
-    'Sign in to the local Muse service over same-origin Protocol 1.');
+  FAuthSubtitle.UpdateText('Sign in to continue your conversations.');
   NyxEl(FAuthSubtitle).className := 'muse-auth-subtitle';
 
   LTabs := NewNyxContainer;
@@ -558,7 +601,7 @@ begin
 
   FBtnModeBootstrap := NewNyxButton;
   FBtnModeBootstrap
-    .UpdateText('Bootstrap Admin')
+    .UpdateText('First-time setup')
     .Observe(evClick, @OnModeBootstrapClick, LId);
   NyxEl(FBtnModeBootstrap).className := 'muse-btn';
 
@@ -573,6 +616,7 @@ begin
   FAuthUserInput.UpdateTextPrompt('Enter username');
   NyxEl(FAuthUserInput).className := 'muse-input';
   NyxEl(FAuthUserInput).setAttribute('autocomplete', 'username');
+  NyxEl(FAuthUserInput).setAttribute('aria-label', 'Username');
   NyxEl(FAuthUserInput).addEventListener('keydown', @OnAuthKeyDown);
   LFieldUser.Add(LLblUser).Add(FAuthUserInput);
 
@@ -585,6 +629,7 @@ begin
   FAuthPassInput.UpdateTextPrompt('Enter password');
   NyxEl(FAuthPassInput).className := 'muse-input';
   NyxEl(FAuthPassInput).setAttribute('type', 'password');
+  NyxEl(FAuthPassInput).setAttribute('aria-label', 'Password');
   NyxEl(FAuthPassInput).setAttribute('autocomplete', 'current-password');
   NyxEl(FAuthPassInput).addEventListener('keydown', @OnAuthKeyDown);
   LFieldPass.Add(LLblPass).Add(FAuthPassInput);
@@ -637,6 +682,7 @@ var
     LLbl.UpdateText(ALabel);
     NyxEl(LLbl).className := 'muse-label';
     NyxEl(AInput).className := 'muse-input';
+    NyxEl(AInput).setAttribute('aria-label', ALabel);
     Result.Add(LLbl).Add(AInput);
   end;
 
@@ -724,6 +770,8 @@ begin
   NyxEl(FTranscriptScroll).className := 'muse-transcript-scroll';
   FTranscriptInner := NewNyxContainer;
   NyxEl(FTranscriptInner).className := 'muse-transcript-inner';
+  NyxEl(FTranscriptInner).setAttribute('role', 'log');
+  NyxEl(FTranscriptInner).setAttribute('aria-label', 'Conversation');
   FTranscriptScroll.Add(FTranscriptInner);
 
   { Composer dock }
@@ -769,8 +817,8 @@ begin
   NyxEl(LComposerRow).className := 'muse-composer-row';
   FComposerInput := NewNyxInputMulti;
   NyxEl(FComposerInput).className := 'muse-textarea';
-  NyxEl(FComposerInput).setAttribute('placeholder',
-    'Message Muse... (Enter or Ctrl+Enter to send, Shift+Enter for newline)');
+  NyxEl(FComposerInput).setAttribute('placeholder', 'Message Muse…');
+  NyxEl(FComposerInput).setAttribute('title', 'Enter to send, Shift+Enter for a new line');
   NyxEl(FComposerInput).setAttribute('aria-label', 'Prompt composer');
   NyxEl(FComposerInput).addEventListener('keydown', @OnComposerKeyDown);
 
@@ -786,7 +834,7 @@ begin
   NyxEl(LComposerTools).className := 'muse-composer-tools';
 
   FChkRawHex := NewNyxCheckbox;
-  FChkRawHex.UpdateText('Raw Hex Prompt (binary / 0-byte frames)');
+  FChkRawHex.UpdateText('Raw hex prompt');
   NyxEl(FChkRawHex).className := 'muse-checkbox-wrap';
 
   FBtnToggleAdv := NewNyxButton;
@@ -800,19 +848,20 @@ begin
   { Collapsible advanced generation options (collapsed by default) }
   FAdvPanel := NewNyxContainer;
   NyxEl(FAdvPanel).className := 'muse-adv-grid muse-hidden';
-  FOptSeed := NewNyxInput.UpdateText('1');
-  FOptMaxRounds := NewNyxInput.UpdateText('16');
-  FOptMaxBytes := NewNyxInput.UpdateText('256');
-  FOptMaxBacktracks := NewNyxInput.UpdateText('64');
+  FOptSeed := NewNyxInput;
+  FOptMaxRounds := NewNyxInput;
+  FOptMaxBytes := NewNyxInput;
+  FOptMaxBacktracks := NewNyxInput;
   FOptCloudEnabled := NewNyxCheckbox.UpdateText('Enable Clouds');
   NyxEl(FOptCloudEnabled).className := 'muse-checkbox-wrap';
-  FOptCloudMaxStates := NewNyxInput.UpdateText('32');
+  FOptCloudMaxStates := NewNyxInput;
   FOptCloudScoring := NewNyxCheckbox.UpdateText('Cloud Scoring');
   NyxEl(FOptCloudScoring).className := 'muse-checkbox-wrap';
   FOptCloudCollapse := NewNyxCheckbox.UpdateText('Cloud in Collapse');
   NyxEl(FOptCloudCollapse).className := 'muse-checkbox-wrap';
   FOptCloudSpatial := NewNyxCheckbox.UpdateText('Cloud Spatial Bias');
   NyxEl(FOptCloudSpatial).className := 'muse-checkbox-wrap';
+  ResetGenerationOptions;
 
   FAdvPanel
     .Add(MakeOptField('Seed', FOptSeed))
@@ -1131,6 +1180,38 @@ begin
     FJobPollTimerId := 0;
   end;
   FAutoPollJobs := False;
+end;
+
+procedure TMuseBrowserUi.CaptureAdminJobDraft;
+begin
+  if FJobModelInput <> nil then
+  begin
+    FJobDraftModel := FJobModelInput.value;
+  end;
+  if FJobSelectionInput <> nil then
+  begin
+    FJobDraftSelection := Trim(FJobSelectionInput.value);
+  end;
+  if FJobBaseInput <> nil then
+  begin
+    FJobDraftBase := Trim(FJobBaseInput.value);
+  end;
+  if FJobTargetInput <> nil then
+  begin
+    FJobDraftTarget := Trim(FJobTargetInput.value);
+  end;
+  if FJobModeInput <> nil then
+  begin
+    FJobDraftMode := FJobModeInput.value;
+  end;
+  if FJobRequestInput <> nil then
+  begin
+    FLastJobRequestId := Trim(FJobRequestInput.value);
+  end;
+  if FJobCloudInput <> nil then
+  begin
+    FJobDraftClouds := FJobCloudInput.checked;
+  end;
 end;
 
 procedure TMuseBrowserUi.SetAuthNotice(const AMessage: String;
@@ -1500,7 +1581,7 @@ var
     LMeta := CreateTag('div', 'muse-turn-meta');
     LMeta.appendChild(CreateTextTag('span', 'muse-meta-code',
       LTurn.ModelId + '@' + LTurn.RevisionId + ' · ' +
-      FormatByteCount(LTurn.ReplyByteLength) + ' · ' + LTurn.SnapshotRef));
+      FormatByteCount(LTurn.ReplyByteLength)));
 
     LActions := CreateTag('div', 'muse-turn-actions');
     if LTurn.ShowRawHex then
@@ -1563,10 +1644,16 @@ begin
   ClearDomChildren(LHost);
   if Length(FState.Turns) = 0 then
   begin
-    LHost.appendChild(CreateTextTag('div', 'muse-empty-state',
-      'Pick a published model and revision above, then send a message below. ' +
-      'All prompts and replies are rendered strictly as plain text with ' +
-      'lossless raw byte inspection.'));
+    if FState.SelectedModelId <> '' then
+    begin
+      LHost.appendChild(CreateTextTag('h1', 'muse-empty-state',
+        'What would you like to explore?'));
+    end
+    else
+    begin
+      LHost.appendChild(CreateTextTag('p', 'muse-empty-state',
+        'A published model is needed to start chatting.'));
+    end;
     Exit;
   end;
   for I := 0 to Length(FState.Turns) - 1 do
@@ -1617,7 +1704,13 @@ begin
     SetHidden(NyxEl(FPendingBar), True);
   end;
 
+  FModelSelect.disabled := FState.Busy;
+  FRevisionSelect.disabled := FState.Busy;
+  FBtnNewChat.UpdateEnabled((not FState.Busy) and (FState.SelectedModelId <> ''));
+  FBtnHistory.UpdateEnabled(not FState.Busy);
+  FBtnLoadMoreTurns.UpdateEnabled(not FState.Busy);
   FBtnSend.UpdateEnabled(not FState.Busy);
+  TJSHTMLTextAreaElement(NyxEl(FComposerInput)).readOnly := FState.Busy;
 end;
 
 procedure TMuseBrowserUi.RenderHistoryList;
@@ -1644,7 +1737,7 @@ var
       begin
         AEvent.preventDefault;
       end;
-      LoadBranchTranscript(LBranch, 0);
+      LoadBranchTranscript(LBranch);
     end;
 
     procedure OnRename(AEvent: TJSEvent);
@@ -1793,10 +1886,10 @@ begin
 
   LNav := CreateTag('div', 'muse-admin-nav');
   LTabBar := CreateTag('div', 'muse-tab-bar');
-  AddTabBtn('accounts', 'Accounts (M14)');
-  AddTabBtn('collections', 'Collections (M17)');
-  AddTabBtn('jobs', 'Learning Jobs (M18)');
-  AddTabBtn('releases', 'Releases (M19)');
+  AddTabBtn('accounts', 'Accounts');
+  AddTabBtn('collections', 'Collections');
+  AddTabBtn('jobs', 'Learning Jobs');
+  AddTabBtn('releases', 'Releases');
   LNav.appendChild(LTabBar);
   LNav.appendChild(CreateTextTag('p', 'muse-muted',
     'Administrator workspace · isolated from private user conversations'));
@@ -1913,6 +2006,7 @@ var
     LBtnEnable: TJSHTMLButtonElement;
     LBtnReset: TJSHTMLButtonElement;
     LBtnRole: TJSHTMLButtonElement;
+    LPassword: TJSHTMLInputElement;
     LRow: TJSElement;
 
     procedure OnResetPwd(AEvent: TJSEvent);
@@ -1939,12 +2033,21 @@ var
       begin
         AEvent.preventDefault;
       end;
-      LNewPwd := window.prompt('New password for ' + AAcc.Username + ':', '');
-      if LNewPwd = '' then
+      if LPassword.classList.contains('muse-hidden') then
       begin
+        SetHidden(LPassword, False);
+        LBtnReset.textContent := 'Apply password';
+        LPassword.focus;
         Exit;
       end;
-      FApi.ResetPassword(FState.SessionToken, AAcc.Username, LNewPwd, @Done);
+      LNewPwd := LPassword.value;
+      LPassword.value := '';
+      SetHidden(LPassword, True);
+      LBtnReset.textContent := 'Reset Password';
+      if LNewPwd <> '' then
+      begin
+        FApi.ResetPassword(FState.SessionToken, AAcc.Username, LNewPwd, @Done);
+      end;
     end;
 
     procedure OnToggleRole(AEvent: TJSEvent);
@@ -2051,6 +2154,13 @@ var
       LBtnEnable := CreateDomButton('Enable', 'muse-btn muse-btn-sm');
     end;
     LBtnEnable.addEventListener('click', @OnToggleEnabled);
+    LPassword := TJSHTMLInputElement(document.createElement('input'));
+    LPassword.className := 'muse-input muse-hidden';
+    LPassword.setAttribute('type', 'password');
+    LPassword.setAttribute('autocomplete', 'new-password');
+    LPassword.setAttribute('aria-label', 'New password for ' + AAcc.Username);
+    LPassword.placeholder := 'Leave blank to cancel';
+    LActRow.appendChild(LPassword);
     LActRow.appendChild(LBtnReset);
     LActRow.appendChild(LBtnRole);
     LActRow.appendChild(LBtnEnable);
@@ -2186,6 +2296,8 @@ var
       { Keep parameter referenced. }
     end;
     FState.AdminModelId := LModelSel.value;
+    FLastUploadStatus := '';
+    RenderAdminWorkspace;
     RefreshAdminCollections;
   end;
 
@@ -2215,6 +2327,10 @@ var
     begin
       if AOk then
       begin
+        if ACol.ModelId <> FState.AdminModelId then
+        begin
+          Exit;
+        end;
         FState.SelectedCollectionId := ACol.CollectionId;
         SetAdminNotice('Created collection ' + ACol.CollectionId + '.', False);
         RefreshAdminCollections;
@@ -2266,10 +2382,16 @@ var
   end;
 
   procedure OnDiffClick(AEvent: TJSEvent);
+  var
+    LCollectionId: String;
 
     procedure Done(const AOk: Boolean; const AStatus, AError: String;
       const ADiff: TBrowserCollectionDiff);
     begin
+      if FState.SelectedCollectionId <> LCollectionId then
+      begin
+        Exit;
+      end;
       if AOk then
       begin
         FState.SetDiff(ADiff);
@@ -2293,18 +2415,31 @@ var
       SetAdminNotice('Select a collection first.', True);
       Exit;
     end;
-    FApi.DiffCollection(FState.SessionToken, FState.SelectedCollectionId,
+    LCollectionId := FState.SelectedCollectionId;
+    FApi.DiffCollection(FState.SessionToken, LCollectionId,
       Trim(LBaseRevInput.value), @Done);
   end;
 
   procedure OnFreezeClick(AEvent: TJSEvent);
+  var
+    LCollectionId: String;
 
     procedure Done(const AOk: Boolean; const AStatus, AError: String;
       const ASel: TBrowserSelectionInfo);
     begin
+      if FState.SelectedCollectionId <> LCollectionId then
+      begin
+        Exit;
+      end;
       if AOk then
       begin
         FState.SetSelection(ASel);
+        { A fresh immutable input gets a fresh job identity. }
+        FJobDraftModel := ASel.ModelId;
+        FJobDraftSelection := ASel.SelectionId;
+        FJobDraftBase := ASel.BaseRevision;
+        FJobDraftTarget := '';
+        FLastJobRequestId := '';
         SetAdminNotice('Frozen immutable selection ' + ASel.SelectionId +
           ' (' + IntToStr(ASel.ItemCount) + ' items, ' +
           FormatByteCount(ASel.TotalBytes) +
@@ -2328,7 +2463,8 @@ var
       SetAdminNotice('Select a collection first.', True);
       Exit;
     end;
-    FApi.FreezeSelection(FState.SessionToken, FState.SelectedCollectionId,
+    LCollectionId := FState.SelectedCollectionId;
+    FApi.FreezeSelection(FState.SessionToken, LCollectionId,
       Trim(LBaseRevInput.value), @Done);
   end;
 
@@ -2358,8 +2494,12 @@ var
       begin
         AEvent.preventDefault;
       end;
+      if LActiveCol.CollectionId <> FState.SelectedCollectionId then
+      begin
+        Exit;
+      end;
       FApi.RemoveCollectionSource(FState.SessionToken,
-        FState.SelectedCollectionId, AItem.ItemId, AItem.ContributionId, @Done);
+        LActiveCol.CollectionId, AItem.ItemId, AItem.ContributionId, @Done);
     end;
 
   begin
@@ -2510,7 +2650,15 @@ begin
   LDiffGrid := CreateTag('div', 'muse-form-grid');
   LBaseRevInput := TJSHTMLInputElement(document.createElement('input'));
   LBaseRevInput.className := 'muse-input';
-  LBaseRevInput.placeholder := 'base_revision (empty for clean base)';
+  LBaseRevInput.placeholder := 'Base revision (optional)';
+  if FState.HasDiff then
+  begin
+    LBaseRevInput.value := FState.LastDiff.BaseRevision;
+  end
+  else if FState.HasSelection then
+  begin
+    LBaseRevInput.value := FState.LastSelection.BaseRevision;
+  end;
   LBtnDiff := CreateDomButton('Compare Diff', 'muse-btn');
   LBtnDiff.addEventListener('click', @OnDiffClick);
   LBtnFreeze := CreateDomButton('Freeze Selection (No Learning)',
@@ -2614,6 +2762,19 @@ var
     LStatsGrid.appendChild(LTile);
   end;
 
+  procedure OnJobModelChange(AEvent: TJSEvent);
+  begin
+    if (AEvent.target <> LModelSel) or (LModelSel.value = FJobDraftModel) then
+    begin
+      Exit;
+    end;
+    LSelInput.value := '';
+    LBaseInput.value := '';
+    LTargetInput.value := '';
+    LReqInput.value := FState.NextRequestId('job');
+    CaptureAdminJobDraft;
+  end;
+
   procedure OnNewReqId(AEvent: TJSEvent);
   begin
     if AEvent <> nil then
@@ -2647,10 +2808,10 @@ var
     begin
       AEvent.preventDefault;
     end;
-    FLastJobRequestId := Trim(LReqInput.value);
+    CaptureAdminJobDraft;
     FApi.StartLearningJob(FState.SessionToken, FLastJobRequestId,
-      LModelSel.value, Trim(LSelInput.value), Trim(LBaseInput.value),
-      Trim(LTargetInput.value), LModeSel.value, LCloudChk.checked, @Done);
+      FJobDraftModel, FJobDraftSelection, FJobDraftBase,
+      FJobDraftTarget, FJobDraftMode, FJobDraftClouds, @Done);
   end;
 
   procedure OnRefresh(AEvent: TJSEvent);
@@ -2659,6 +2820,7 @@ var
     begin
       AEvent.preventDefault;
     end;
+    CaptureAdminJobDraft;
     RefreshAdminJobs;
   end;
 
@@ -2768,29 +2930,38 @@ begin
     LModelNames[I] := FState.Models[I].ModelId;
   end;
   LModelSel := CreateSelect('muse-select');
-  PopulateSelect(LModelSel, LModelNames, FState.AdminModelId);
+  if FJobDraftModel = '' then
+  begin
+    FJobDraftModel := FState.AdminModelId;
+  end;
+  PopulateSelect(LModelSel, LModelNames, FJobDraftModel);
+  LModelSel.addEventListener('change', @OnJobModelChange);
 
   LSelInput := TJSHTMLInputElement(document.createElement('input'));
   LSelInput.className := 'muse-input';
   LSelInput.placeholder := 'selection_id';
-  if FState.HasSelection then
+  if (FJobDraftSelection = '') and FState.HasSelection and
+      (FState.LastSelection.ModelId = LModelSel.value) then
   begin
-    LSelInput.value := FState.LastSelection.SelectionId;
+    FJobDraftSelection := FState.LastSelection.SelectionId;
   end;
+  LSelInput.value := FJobDraftSelection;
 
   LBaseInput := TJSHTMLInputElement(document.createElement('input'));
   LBaseInput.className := 'muse-input';
   LBaseInput.placeholder := 'base_revision (optional)';
+  LBaseInput.value := FJobDraftBase;
 
   LTargetInput := TJSHTMLInputElement(document.createElement('input'));
   LTargetInput.className := 'muse-input';
   LTargetInput.placeholder := 'target_revision';
+  LTargetInput.value := FJobDraftTarget;
 
   LModeSel := CreateSelect('muse-select');
   SetLength(LModeItems, 2);
   LModeItems[0] := 'rebuild';
   LModeItems[1] := 'incremental';
-  PopulateSelect(LModeSel, LModeItems, 'rebuild');
+  PopulateSelect(LModeSel, LModeItems, FJobDraftMode);
 
   LReqInput := TJSHTMLInputElement(document.createElement('input'));
   LReqInput.className := 'muse-input';
@@ -2800,7 +2971,7 @@ begin
   LCloudLbl := CreateTag('label', 'muse-checkbox-wrap');
   LCloudChk := TJSHTMLInputElement(document.createElement('input'));
   LCloudChk.setAttribute('type', 'checkbox');
-  LCloudChk.checked := True;
+  LCloudChk.checked := FJobDraftClouds;
   LCloudLbl.appendChild(LCloudChk);
   LCloudLbl.appendChild(CreateTextTag('span', '', 'Enable clouds (Argo v3)'));
 
@@ -2820,6 +2991,14 @@ begin
   LStartGrid.appendChild(LBtnStart);
   LStartCard.appendChild(LStartGrid);
   AHost.appendChild(LStartCard);
+
+  FJobModelInput := LModelSel;
+  FJobSelectionInput := LSelInput;
+  FJobBaseInput := LBaseInput;
+  FJobTargetInput := LTargetInput;
+  FJobModeInput := LModeSel;
+  FJobRequestInput := LReqInput;
+  FJobCloudInput := LCloudChk;
 
   LListCard := CreateTag('div', 'muse-card');
   LHead := CreateTag('div', 'muse-row');
@@ -2941,6 +3120,8 @@ var
   LPinReason: TJSHTMLInputElement;
   LPinToken: TJSHTMLInputElement;
   LReasonInput: TJSHTMLInputElement;
+  LRenderedDefault: String;
+  LRenderedModel: String;
   LRevCard: TJSElement;
   LRevGrid: TJSElement;
   LRevTbl: TJSElement;
@@ -2955,6 +3136,7 @@ var
       { Keep parameter referenced. }
     end;
     FState.AdminModelId := LModelSel.value;
+    RenderAdminWorkspace;
     RefreshAdminReleases;
   end;
 
@@ -2990,7 +3172,18 @@ var
     begin
       AEvent.preventDefault;
     end;
-    FApi.CollectModelArtifacts(FState.SessionToken, FState.AdminModelId, @Done);
+    if (FState.AdminModelId <> LRenderedModel) or
+        (FState.ModelDefaultRevision <> LRenderedDefault) then
+    begin
+      SetAdminNotice('Release state changed. Refresh before collecting.', True);
+      Exit;
+    end;
+    if not window.confirm('Collect unreferenced artifacts for model "' +
+        LRenderedModel + '"? This cleanup cannot be undone.') then
+    begin
+      Exit;
+    end;
+    FApi.CollectModelArtifacts(FState.SessionToken, LRenderedModel, @Done);
   end;
 
   procedure OnRecoverPin(AEvent: TJSEvent);
@@ -3014,7 +3207,13 @@ var
     begin
       AEvent.preventDefault;
     end;
-    FApi.RecoverOrphanPin(FState.SessionToken, FState.AdminModelId,
+    if (LRenderedModel = '') or (FState.AdminModelId <> LRenderedModel) or
+        (FState.ModelDefaultRevision <> LRenderedDefault) then
+    begin
+      SetAdminNotice('Release state changed. Refresh before recovery.', True);
+      Exit;
+    end;
+    FApi.RecoverOrphanPin(FState.SessionToken, LRenderedModel,
       Trim(LPinToken.value), Trim(LPinReason.value), @Done);
   end;
 
@@ -3062,8 +3261,19 @@ var
         AEvent.preventDefault;
       end;
       FReleaseReasonInput := Trim(LReasonInput.value);
-      FApi.PublishRevision(FState.SessionToken, FState.AdminModelId,
-        FState.ModelDefaultRevision, ARev.RevisionId, FReleaseReasonInput,
+      if (FState.AdminModelId <> LRenderedModel) or
+          (FState.ModelDefaultRevision <> LRenderedDefault) then
+      begin
+        SetAdminNotice('Release state changed. Refresh before publishing.', True);
+        Exit;
+      end;
+      if not window.confirm('Publish revision "' + ARev.RevisionId +
+          '" as the default for model "' + LRenderedModel + '"?') then
+      begin
+        Exit;
+      end;
+      FApi.PublishRevision(FState.SessionToken, LRenderedModel,
+        LRenderedDefault, ARev.RevisionId, FReleaseReasonInput,
         @Done);
     end;
 
@@ -3102,8 +3312,19 @@ var
         AEvent.preventDefault;
       end;
       FReleaseReasonInput := Trim(LReasonInput.value);
-      FApi.RollbackRevision(FState.SessionToken, FState.AdminModelId,
-        FState.ModelDefaultRevision, ARev.RevisionId, FReleaseReasonInput,
+      if (FState.AdminModelId <> LRenderedModel) or
+          (FState.ModelDefaultRevision <> LRenderedDefault) then
+      begin
+        SetAdminNotice('Release state changed. Refresh before rollback.', True);
+        Exit;
+      end;
+      if not window.confirm('Roll back model "' + LRenderedModel +
+          '" to revision "' + ARev.RevisionId + '"?') then
+      begin
+        Exit;
+      end;
+      FApi.RollbackRevision(FState.SessionToken, LRenderedModel,
+        LRenderedDefault, ARev.RevisionId, FReleaseReasonInput,
         @Done);
     end;
 
@@ -3151,10 +3372,10 @@ var
     LActRow := CreateTag('div', 'muse-row');
     LBtnPublish := CreateDomButton('Publish (CAS)',
       'muse-btn muse-btn-sm muse-btn-primary');
-    LBtnPublish.disabled := ARev.IsDefault;
+    LBtnPublish.disabled := ARev.IsDefault or (not ARev.Validated);
     LBtnPublish.addEventListener('click', @OnPublish);
     LBtnRollback := CreateDomButton('Rollback', 'muse-btn muse-btn-sm');
-    LBtnRollback.disabled := ARev.IsDefault;
+    LBtnRollback.disabled := ARev.IsDefault or (not ARev.Validated);
     LBtnRollback.addEventListener('click', @OnRollback);
     LActRow.appendChild(LBtnPublish);
     LActRow.appendChild(LBtnRollback);
@@ -3164,6 +3385,8 @@ var
   end;
 
 begin
+  LRenderedModel := FState.AdminModelId;
+  LRenderedDefault := FState.ModelDefaultRevision;
   LRevCard := CreateTag('div', 'muse-card');
   LRevCard.appendChild(CreateTextTag('h3', 'muse-card-title',
     'Release Controls (Guarded CAS Publish, Rollback & Retention)'));
@@ -3186,6 +3409,7 @@ begin
   LBtnRefresh.addEventListener('click', @OnRefresh);
 
   LBtnCollect := CreateDomButton('Collect Unreferenced', 'muse-btn');
+  LBtnCollect.disabled := (LRenderedModel = '') or (LRenderedDefault = '');
   LBtnCollect.addEventListener('click', @OnCollect);
 
   LRevGrid.appendChild(LModelSel);
@@ -3306,7 +3530,7 @@ var
   LKeyEv: TJSKeyboardEvent;
 begin
   LKeyEv := TJSKeyboardEvent(AEvent);
-  if LKeyEv.Key = 'Enter' then
+  if (LKeyEv.Key = 'Enter') and not LKeyEv.isComposing then
   begin
     LKeyEv.preventDefault;
     OnAuthSubmitClick(nil, evClick);
@@ -3323,6 +3547,10 @@ begin
   begin
     { Keep parameters referenced. }
   end;
+  if FAuthPending or FState.IsSignedIn then
+  begin
+    Exit;
+  end;
   LUser := Trim(FAuthUserInput.Text);
   LPass := FAuthPassInput.Text;
   if (LUser = '') or (LPass = '') then
@@ -3330,7 +3558,7 @@ begin
     SetAuthNotice('Username and password are required.', True);
     Exit;
   end;
-  FAuthSubmitBtn.UpdateEnabled(False);
+  SetAuthPending(True);
   if FAuthBootstrapMode then
   begin
     SetAuthNotice('Creating initial administrator...', False);
@@ -3356,7 +3584,7 @@ end;
 procedure TMuseBrowserUi.OnBootstrapDone(const AOk: Boolean;
   const AStatus, AError: String; const AAccount: TBrowserAccount);
 begin
-  FAuthSubmitBtn.UpdateEnabled(True);
+  SetAuthPending(False);
   if AOk then
   begin
     FAuthBootstrapMode := False;
@@ -3373,11 +3601,12 @@ end;
 procedure TMuseBrowserUi.OnSignInDone(const AOk: Boolean;
   const AStatus, AError, AToken: String; const AAccount: TBrowserAccount);
 begin
-  FAuthSubmitBtn.UpdateEnabled(True);
+  SetAuthPending(False);
   if AOk then
   begin
     FAuthPassInput.UpdateText('');
     SetAuthNotice('', False);
+    FApi.InvalidateSession;
     FState.SetSession(AToken, AAccount);
     RenderAll;
     RefreshModelsAndBranches;
@@ -3398,8 +3627,34 @@ begin
     { Keep parameters referenced. }
   end;
   LToken := FState.SessionToken;
+  FApi.InvalidateSession;
   StopJobPolling;
   FState.ClearAllPrivateState;
+  FJobModelInput := nil;
+  FJobSelectionInput := nil;
+  FJobBaseInput := nil;
+  FJobTargetInput := nil;
+  FJobModeInput := nil;
+  FJobRequestInput := nil;
+  FJobCloudInput := nil;
+  FJobDraftModel := '';
+  FJobDraftSelection := '';
+  FJobDraftBase := '';
+  FJobDraftTarget := '';
+  FJobDraftMode := 'rebuild';
+  FJobDraftClouds := True;
+  FUserPill.UpdateText('');
+  FBranchStripText.UpdateText('');
+  FSwitchSummary.UpdateText('');
+  FDeleteSummary.UpdateText('');
+  FRetryTitle.UpdateText('');
+  FRetryDetail.UpdateText('');
+  FPendingBar.UpdateText('');
+  ClearDomChildren(FModelSelect);
+  ClearDomChildren(FRevisionSelect);
+  FSwitchFreshBtn.UpdateEnabled(True);
+  FSwitchForkBtn.UpdateEnabled(True);
+  FSwitchCancelBtn.UpdateEnabled(True);
   FSelectedJobId := '';
   FLastUploadStatus := '';
   FLastJobRequestId := '';
@@ -3418,14 +3673,13 @@ begin
   FSwitchErrorText.UpdateText('');
   FRenameInput.UpdateText('');
   FCheckpointFileInput.value := '';
-  FChkRawHex.UpdateChecked(False);
+  ResetGenerationOptions;
   FHistoryArchivedChk.UpdateChecked(False);
   SetHistoryNotice('', False);
   SetAdminNotice('', False);
   UnmountAdminControls;
   RenderAll;
-  SetAuthNotice('Signed out. All session data cleared from browser memory.',
-    False);
+  SetAuthNotice('Signed out.', False);
   if LToken <> '' then
   begin
     FApi.SignOut(LToken, @OnSignOutDone);
@@ -3531,8 +3785,8 @@ begin
   else
   begin
     FState.SelectModel(LTargetModel, LTargetRev);
-    RenderHeaderPickers;
-    RenderBranchStrip;
+    ClearChatNotice;
+    RenderAll;
   end;
 end;
 
@@ -3554,7 +3808,8 @@ begin
   else
   begin
     FState.SelectModel(LTargetModel, LTargetRev);
-    RenderBranchStrip;
+    ClearChatNotice;
+    RenderAll;
   end;
 end;
 
@@ -3603,7 +3858,8 @@ var
   LKeyEv: TJSKeyboardEvent;
 begin
   LKeyEv := TJSKeyboardEvent(AEvent);
-  if (LKeyEv.Key = 'Enter') and (not LKeyEv.shiftKey) then
+  if (LKeyEv.Key = 'Enter') and (not LKeyEv.shiftKey) and
+      not LKeyEv.isComposing then
   begin
     LKeyEv.preventDefault;
     OnSendClick(nil, evClick);
@@ -3753,60 +4009,131 @@ begin
   begin
     Exit;
   end;
-  LoadBranchTranscript(FState.ActiveBranch, Length(FState.Turns));
+  LoadBranchTranscript(FState.ActiveBranch, True);
 end;
 
 procedure TMuseBrowserUi.LoadBranchTranscript(
-  const ABranch: TBrowserBranchInfo; const AOffset: Integer);
+  const ABranch: TBrowserBranchInfo; const ALoadOlder: Boolean);
+var
+  LLimit: Integer;
+  LOffset: Integer;
+
+  procedure StalePage;
+  begin
+    FState.Busy := False;
+    if FState.HistoryOpen then
+    begin
+      SetHistoryNotice('Conversation changed. Refresh history and open it again.', True);
+    end
+    else
+    begin
+      ShowChatNotice('Conversation changed', 'Open it again from History.');
+    end;
+    RenderRetryAndPending;
+  end;
 
   procedure Done(const AOk: Boolean; const AStatus, AError: String;
     const ATurns: TBrowserTurns; const ATotal: Integer);
   var
-    I: Integer;
     LCombined: TBrowserTurns;
-    LOldLen: Integer;
+    LIndex: Integer;
+    LPageSize: Integer;
+    LScroll: TJSElement;
+    LVisibleHeight: Double;
   begin
-    if not FState.IsSignedIn then
-    begin
-      Exit;
-    end;
-    FState.Busy := False;
     if not AOk then
     begin
-      SetHistoryNotice('Failed opening branch [' + AStatus + ']: ' + AError,
-        True);
+      FState.Busy := False;
+      if FState.HistoryOpen then
+      begin
+        SetHistoryNotice('Failed opening branch [' + AStatus + '] ' + AError, True);
+      end
+      else
+      begin
+        ShowChatNotice('Could not load conversation', AError);
+      end;
       RenderRetryAndPending;
       Exit;
     end;
-    if AOffset > 0 then
+
+    { The service counts from the root. The initial page supplies the total.
+      Fetch the tail once for long branches before allowing a continuation. }
+    LPageSize := Length(ATurns);
+    if (not ALoadOlder) and (LOffset = 0) and (ATotal > CDefaultPageLimit) then
     begin
-      LOldLen := Length(FState.Turns);
-      SetLength(LCombined, LOldLen + Length(ATurns));
-      for I := 0 to LOldLen - 1 do
+      LOffset := ATotal - CDefaultPageLimit;
+      FApi.ListBranchTurns(FState.SessionToken, ABranch.BranchId, LOffset,
+        CDefaultPageLimit, @Done);
+      Exit;
+    end;
+    LScroll := NyxEl(FTranscriptScroll);
+    LVisibleHeight := LScroll.scrollHeight - LScroll.scrollTop;
+    if ALoadOlder then
+    begin
+      if (FState.TurnsTotal <> ATotal) or (LPageSize <> LLimit) or
+          (LPageSize = 0) or (Length(FState.Turns) = 0) or
+          (ATurns[LPageSize - 1].TurnId <> FState.Turns[0].ParentTurnId) then
       begin
-        LCombined[I] := FState.Turns[I];
+        StalePage;
+        Exit;
       end;
-      for I := 0 to Length(ATurns) - 1 do
+      SetLength(LCombined, LPageSize + Length(FState.Turns));
+      for LIndex := 0 to LPageSize - 1 do
       begin
-        LCombined[LOldLen + I] := ATurns[I];
+        LCombined[LIndex] := ATurns[LIndex];
+      end;
+      for LIndex := 0 to Length(FState.Turns) - 1 do
+      begin
+        LCombined[LPageSize + LIndex] := FState.Turns[LIndex];
       end;
       FState.SetActiveBranchTurns(ABranch, LCombined, ATotal);
     end
     else
     begin
+      if (LOffset + LPageSize <> ATotal) or
+          ((LPageSize = 0) and (ABranch.TipTurnId <> '')) or
+          ((LPageSize > 0) and (ATurns[LPageSize - 1].TurnId <> ABranch.TipTurnId)) then
+      begin
+        StalePage;
+        Exit;
+      end;
       FState.SetActiveBranchTurns(ABranch, ATurns, ATotal);
     end;
+    ClearChatNotice;
+    FState.Busy := False;
     FState.HistoryOpen := False;
     FState.AdminOpen := False;
     RenderAll;
+    if ALoadOlder then
+    begin
+      LScroll.scrollTop := Round(LScroll.scrollHeight - LVisibleHeight);
+    end;
   end;
 
 begin
+  if FState.Busy or (not FState.IsSignedIn) then
+  begin
+    Exit;
+  end;
+  LOffset := 0;
+  LLimit := CDefaultPageLimit;
+  if ALoadOlder then
+  begin
+    LOffset := FState.TurnsTotal - Length(FState.Turns);
+    if LOffset <= 0 then
+    begin
+      Exit;
+    end;
+    if LLimit > LOffset then
+    begin
+      LLimit := LOffset;
+    end;
+    Dec(LOffset, LLimit);
+  end;
   FState.Busy := True;
-  FState.BusyLabel := 'Loading transcript...';
+  FState.BusyLabel := 'Loading conversation…';
   RenderRetryAndPending;
-  FApi.ListBranchTurns(FState.SessionToken, ABranch.BranchId, AOffset,
-    CDefaultPageLimit, @Done);
+  FApi.ListBranchTurns(FState.SessionToken, ABranch.BranchId, LOffset, LLimit, @Done);
 end;
 
 procedure TMuseBrowserUi.OnHistoryOpenClick(const AElement: INyxElement;
@@ -3857,6 +4184,8 @@ procedure TMuseBrowserUi.OnCheckpointImportClick(const AElement: INyxElement;
 var
   LBlob: TJsBlobFile;
   LFile: TJSFile;
+  LModelId: String;
+  LToken: String;
 
   function OnBuf(AVal: JSValue): JSValue;
   var
@@ -3864,11 +4193,15 @@ var
     LView: TJSUint8Array;
   begin
     Result := nil;
+    if (LToken <> FState.SessionToken) or (LModelId <> FState.SelectedModelId) then
+    begin
+      Exit;
+    end;
     LView := TJSUint8Array.new(TJSArrayBuffer(AVal));
     LBytes := Uint8ArrayToBytes(LView);
     SetHistoryNotice('Importing checkpoint (' +
       FormatByteCount(Length(LBytes)) + ')...', False);
-    FApi.ImportCheckpoint(FState.SessionToken, FState.SelectedModelId, '',
+    FApi.ImportCheckpoint(LToken, LModelId, '',
       LBytes, @OnCheckpointImportDone);
   end;
 
@@ -3879,7 +4212,10 @@ var
     begin
       { Keep parameter referenced. }
     end;
-    SetHistoryNotice('Could not read checkpoint file.', True);
+    if LToken = FState.SessionToken then
+    begin
+      SetHistoryNotice('Could not read checkpoint file.', True);
+    end;
   end;
 
 begin
@@ -3893,6 +4229,8 @@ begin
     SetHistoryNotice('Select a .ctx checkpoint file first.', True);
     Exit;
   end;
+  LToken := FState.SessionToken;
+  LModelId := FState.SelectedModelId;
   LFile := FCheckpointFileInput.files[0];
   LBlob := TJsBlobFile(LFile);
   LBlob.ArrayBufferPromise._then(@OnBuf, @OnErr);
@@ -3914,7 +4252,7 @@ begin
     LBranch.TipTurnId := ATurn.TurnId;
     FApi.ListBranches(FState.SessionToken, FState.HistoryQuery,
       FState.IncludeArchived, @OnBranchesDone);
-    LoadBranchTranscript(LBranch, 0);
+    LoadBranchTranscript(LBranch);
   end
   else
   begin
@@ -4098,6 +4436,11 @@ end;
 procedure TMuseBrowserUi.OpenSwitchModal(const ATargetModel, ATargetRev,
   AParentTurnId: String);
 begin
+  if FState.Busy then
+  begin
+    RenderHeaderPickers;
+    Exit;
+  end;
   FSwitchTargetModel := ATargetModel;
   FSwitchTargetRev := ATargetRev;
   FSwitchParentTurnId := AParentTurnId;
@@ -4139,8 +4482,11 @@ begin
   begin
     { Keep parameters referenced. }
   end;
-  FState.SelectModel(FSwitchTargetModel, FSwitchTargetRev);
-  CloseSwitchModal(False);
+  { Keep the previous branch and picker together until the service commits. }
+  FState.Busy := True;
+  FState.BusyLabel := 'Starting a new conversation…';
+  CloseSwitchModal(True);
+  RenderRetryAndPending;
   FApi.CreateBranch(FState.SessionToken, FSwitchTargetModel, FSwitchTargetRev,
     Trim(FSwitchTitleInput.Text), @OnCreateBranchDone);
 end;
@@ -4159,6 +4505,7 @@ begin
   SetLength(LEmptyBytes, 0);
   LOpts := ReadOptionsFromInputs;
   LReqId := FState.NextRequestId('fork');
+  FSwitchCancelBtn.UpdateEnabled(False);
   FSwitchForkBtn.UpdateEnabled(False);
   FSwitchFreshBtn.UpdateEnabled(False);
   FApi.ForkBranch(FState.SessionToken, FState.ActiveBranch.BranchId,
@@ -4171,6 +4518,7 @@ procedure TMuseBrowserUi.OnForkBranchDone(const AOk: Boolean;
   const AStatus, AError: String; const ABranch: TBrowserBranchInfo;
   const AHasResponse: Boolean; const AResponse: TBrowserGenerateResponse);
 begin
+  FSwitchCancelBtn.UpdateEnabled(True);
   FSwitchForkBtn.UpdateEnabled(True);
   FSwitchFreshBtn.UpdateEnabled(True);
   if AHasResponse and (AResponse.TurnId <> '') then
@@ -4182,7 +4530,7 @@ begin
     CloseSwitchModal(False);
     FApi.ListBranches(FState.SessionToken, FState.HistoryQuery,
       FState.IncludeArchived, @OnBranchesDone);
-    LoadBranchTranscript(ABranch, 0);
+    LoadBranchTranscript(ABranch);
   end
   else
   begin
@@ -4221,6 +4569,10 @@ begin
   if not FState.IsAdmin then
   begin
     Exit;
+  end;
+  if FState.AdminTab = 'jobs' then
+  begin
+    CaptureAdminJobDraft;
   end;
   if ATab <> 'jobs' then
   begin
@@ -4265,7 +4617,10 @@ begin
   if AOk then
   begin
     FState.SetAdminAccounts(AAccounts);
-    RenderAdminWorkspace;
+    if FState.AdminTab = 'accounts' then
+    begin
+      RenderAdminWorkspace;
+    end;
   end
   else
   begin
@@ -4275,13 +4630,26 @@ begin
 end;
 
 procedure TMuseBrowserUi.RefreshAdminCollections;
+var
+  LModelId: String;
+
+  procedure Done(const AOk: Boolean; const AStatus, AError: String;
+    const ACollections: TBrowserCollections);
+  begin
+    if (not FState.IsAdmin) or (FState.AdminModelId <> LModelId) then
+    begin
+      Exit;
+    end;
+    OnAdminCollectionsDone(AOk, AStatus, AError, ACollections);
+  end;
+
 begin
   if not FState.IsAdmin then
   begin
     Exit;
   end;
-  FApi.ListCollections(FState.SessionToken, FState.AdminModelId,
-    @OnAdminCollectionsDone);
+  LModelId := FState.AdminModelId;
+  FApi.ListCollections(FState.SessionToken, LModelId, @Done);
 end;
 
 procedure TMuseBrowserUi.OnAdminCollectionsDone(const AOk: Boolean;
@@ -4294,7 +4662,10 @@ begin
   if AOk then
   begin
     FState.SetCollections(ACollections);
-    RenderAdminWorkspace;
+    if FState.AdminTab = 'collections' then
+    begin
+      RenderAdminWorkspace;
+    end;
   end
   else
   begin
@@ -4308,6 +4679,7 @@ procedure TMuseBrowserUi.StartChunkedFileUpload(const ACollectionId,
   const AReservedForEval: Boolean; const AFile: TJSFile);
 var
   LBlob: TJsBlobFile;
+  LSessionToken: String;
   LTotalBytes: NativeInt;
   LUploadId: String;
 
@@ -4316,6 +4688,10 @@ var
     procedure OnFinish(const AOk: Boolean; const AStatus, AError: String;
       const AItem: TBrowserSourceItem);
     begin
+      if FState.SessionToken <> LSessionToken then
+      begin
+        Exit;
+      end;
       if AOk then
       begin
         FLastUploadStatus := 'Uploaded ' + AItem.DisplayName + ' (' +
@@ -4334,7 +4710,7 @@ var
     end;
 
   begin
-    FApi.FinishSourceUpload(FState.SessionToken, ACollectionId, LUploadId,
+    FApi.FinishSourceUpload(LSessionToken, ACollectionId, LUploadId,
       @OnFinish);
   end;
 
@@ -4350,9 +4726,21 @@ var
       procedure OnChunkDone(const AOk: Boolean; const AStatus, AError: String;
         const AReceived: NativeInt);
       begin
+        if FState.SessionToken <> LSessionToken then
+        begin
+          Exit;
+        end;
         if not AOk then
         begin
           FLastUploadStatus := 'Chunk failed [' + AStatus + ']: ' + AError;
+          SetAdminNotice(FLastUploadStatus, True);
+          RenderAdminWorkspace;
+          Exit;
+        end;
+        if AReceived <> LEnd then
+        begin
+          FLastUploadStatus := 'Chunk offset mismatch: service received ' +
+            IntToStr(AReceived) + ', expected ' + IntToStr(LEnd) + '.';
           SetAdminNotice(FLastUploadStatus, True);
           RenderAdminWorkspace;
           Exit;
@@ -4364,14 +4752,22 @@ var
 
     begin
       Result := nil;
+      if FState.SessionToken <> LSessionToken then
+      begin
+        Exit;
+      end;
       LBytes := Uint8ArrayToBytes(TJSUint8Array.new(TJSArrayBuffer(AVal)));
-      FApi.AppendSourceChunk(FState.SessionToken, ACollectionId, LUploadId,
+      FApi.AppendSourceChunk(LSessionToken, ACollectionId, LUploadId,
         LBytes, @OnChunkDone);
     end;
 
     function OnBufErr(AVal: JSValue): JSValue;
     begin
       Result := nil;
+      if FState.SessionToken <> LSessionToken then
+      begin
+        Exit;
+      end;
       if AVal = nil then
       begin
         { Keep parameter referenced. }
@@ -4382,6 +4778,10 @@ var
     end;
 
   begin
+    if FState.SessionToken <> LSessionToken then
+    begin
+      Exit;
+    end;
     if AOffset >= LTotalBytes then
     begin
       FinishUpload;
@@ -4399,6 +4799,10 @@ var
   procedure OnStartDone(const AOk: Boolean;
     const AStatus, AError, AUploadId: String);
   begin
+    if FState.SessionToken <> LSessionToken then
+    begin
+      Exit;
+    end;
     if not AOk then
     begin
       FLastUploadStatus := 'Upload start failed [' + AStatus + ']: ' + AError;
@@ -4411,12 +4815,13 @@ var
   end;
 
 begin
+  LSessionToken := FState.SessionToken;
   LBlob := TJsBlobFile(AFile);
   LTotalBytes := LBlob.Size;
   FLastUploadStatus := 'Starting chunked upload of ' + AFile.Name + ' (' +
     FormatByteCount(LTotalBytes) + ')...';
   RenderAdminWorkspace;
-  FApi.StartSourceUpload(FState.SessionToken, ACollectionId, AFile.Name,
+  FApi.StartSourceUpload(LSessionToken, ACollectionId, AFile.Name,
     AContribId, LTotalBytes, AReservedForEval, @OnStartDone);
 end;
 
@@ -4439,7 +4844,11 @@ begin
   if AOk then
   begin
     FState.SetJobs(AJobs);
-    RenderAdminWorkspace;
+    if FState.AdminTab = 'jobs' then
+    begin
+      CaptureAdminJobDraft;
+      RenderAdminWorkspace;
+    end;
   end
   else
   begin
@@ -4451,6 +4860,7 @@ procedure TMuseBrowserUi.PollJobsTick;
 begin
   if FState.IsAdmin and FState.AdminOpen and (FState.AdminTab = 'jobs') then
   begin
+    CaptureAdminJobDraft;
     RefreshAdminJobs;
   end
   else
@@ -4460,15 +4870,37 @@ begin
 end;
 
 procedure TMuseBrowserUi.RefreshAdminReleases;
+var
+  LModelId: String;
+
+  procedure RevisionsDone(const AOk: Boolean; const AStatus, AError,
+    ADefaultRevision: String; const ARevisions: TBrowserRevisions);
+  begin
+    if (not FState.IsAdmin) or (FState.AdminModelId <> LModelId) then
+    begin
+      Exit;
+    end;
+    OnAdminRevisionsDone(AOk, AStatus, AError, ADefaultRevision, ARevisions);
+  end;
+
+  procedure AuditDone(const AOk: Boolean; const AStatus, AError: String;
+    const AEntries: TBrowserReleaseAuditEntries);
+  begin
+    if (not FState.IsAdmin) or (FState.AdminModelId <> LModelId) then
+    begin
+      Exit;
+    end;
+    OnAdminAuditDone(AOk, AStatus, AError, AEntries);
+  end;
+
 begin
   if (not FState.IsAdmin) or (FState.AdminModelId = '') then
   begin
     Exit;
   end;
-  FApi.ListModelRevisions(FState.SessionToken, FState.AdminModelId,
-    @OnAdminRevisionsDone);
-  FApi.ListReleaseAudit(FState.SessionToken, FState.AdminModelId,
-    @OnAdminAuditDone);
+  LModelId := FState.AdminModelId;
+  FApi.ListModelRevisions(FState.SessionToken, LModelId, @RevisionsDone);
+  FApi.ListReleaseAudit(FState.SessionToken, LModelId, @AuditDone);
 end;
 
 procedure TMuseBrowserUi.OnAdminRevisionsDone(const AOk: Boolean;
@@ -4483,7 +4915,10 @@ begin
   begin
     FState.SetModelRevisions(FState.AdminModelId, ADefaultRevision,
       ARevisions);
-    RenderAdminWorkspace;
+    if FState.AdminTab = 'releases' then
+    begin
+      RenderAdminWorkspace;
+    end;
   end
   else
   begin
@@ -4503,7 +4938,10 @@ begin
   if AOk then
   begin
     FState.SetAuditEntries(AEntries);
-    RenderAdminWorkspace;
+    if FState.AdminTab = 'releases' then
+    begin
+      RenderAdminWorkspace;
+    end;
   end
   else
   begin

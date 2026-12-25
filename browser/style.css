@@ -33,9 +33,9 @@ Commercial use requires written permission. See LICENSE and NOTICE.md.
   --err-fg: #fca5a5;
   --err-border: #782732;
   --shadow-modal: 0 18px 48px rgba(0, 0, 0, 0.45);
-  --radius-sm: 6px;
-  --radius-md: 10px;
-  --radius-lg: 14px;
+  --radius-sm: 9px;
+  --radius-md: 14px;
+  --radius-lg: 20px;
   --font-sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
@@ -114,11 +114,11 @@ body.muse-body {
 
 .muse-btn {
   appearance: none;
-  border: 1px solid var(--border-strong);
-  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
   color: var(--text-primary);
   border-radius: var(--radius-sm);
-  padding: 7px 12px;
+  padding: 8px 13px;
   font-family: var(--font-sans);
   font-size: 14px;
   font-weight: 500;
@@ -193,6 +193,7 @@ body.muse-body {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
   font-size: 13px;
   color: var(--text-secondary);
   cursor: pointer;
@@ -307,7 +308,7 @@ body.muse-body {
   justify-content: space-between;
   gap: 10px;
   flex-wrap: wrap;
-  padding: 10px 16px;
+  padding: 14px clamp(16px, 3vw, 48px);
   background: var(--bg-surface);
   border-bottom: 1px solid var(--border-subtle);
   flex-shrink: 0;
@@ -322,11 +323,48 @@ body.muse-body {
   flex-wrap: wrap;
 }
 
-.muse-brand {
+.muse-brand,
+.muse-auth-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
   margin: 0;
-  font-size: 17px;
+  font-size: 21px;
+  font-weight: 650;
+  letter-spacing: -0.04em;
+}
+
+/* Three curved ridges form the same island mark on sign-in and chat. */
+.muse-brand::before,
+.muse-auth-title::before,
+h1.muse-empty-state::before {
+  content: "";
+  display: block;
+  width: 1.55em;
+  height: 1.55em;
+  border-radius: 36%;
+  background:
+    radial-gradient(ellipse 61% 55% at 100% 105%, #70d9cd 98%, transparent),
+    radial-gradient(ellipse 70% 70% at 18% 108%, #5896ff 98%, transparent),
+    radial-gradient(circle at 65% 29%, #ffdd97 12%, transparent 13%),
+    linear-gradient(145deg, #243075, #395bce);
+}
+
+.muse-header-right .muse-btn:not(.muse-btn-primary) {
+  border-color: transparent;
+  color: var(--text-secondary);
+}
+
+.muse-header-right .muse-btn:hover:not(:disabled) {
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+}
+
+.muse-header-right .muse-btn:first-child::before {
+  content: "+";
+  margin-right: 6px;
+  color: var(--accent);
   font-weight: 700;
-  letter-spacing: 0.01em;
 }
 
 .muse-user-pill {
@@ -347,9 +385,10 @@ body.muse-body {
 
 .muse-picker-select {
   width: auto;
-  min-width: 145px;
+  min-width: 130px;
   max-width: 240px;
-  padding: 6px 8px;
+  padding: 8px 10px;
+  background: var(--bg-page);
   font-size: 13px;
 }
 
@@ -398,13 +437,39 @@ body.muse-body {
 }
 
 .muse-empty-state {
-  margin: 40px auto;
-  max-width: 520px;
+  margin: 0 auto;
+  max-width: 620px;
   text-align: center;
-  padding: 24px;
-  border: 1px dashed var(--border-subtle);
-  border-radius: var(--radius-lg);
+  padding: 12px;
   color: var(--text-secondary);
+}
+
+h1.muse-empty-state {
+  font-weight: 550;
+  font-size: clamp(25px, 3vw, 36px);
+  line-height: 1.2;
+  letter-spacing: -0.035em;
+  color: var(--text-primary);
+}
+
+h1.muse-empty-state::before {
+  margin: 0 auto 22px;
+  width: 62px;
+  height: 62px;
+  box-shadow: 0 9px 24px rgb(41 70 156 / 14%);
+}
+
+.muse-chat-view:has(.muse-empty-state) {
+  justify-content: center;
+  padding-bottom: 6vh;
+}
+
+.muse-chat-view:has(.muse-empty-state) .muse-branch-strip {
+  display: none;
+}
+
+.muse-transcript-scroll:has(.muse-empty-state) {
+  flex: 0 1 auto;
 }
 
 .muse-turn-pair {
@@ -564,15 +629,20 @@ body.muse-body {
 
 .muse-composer-dock {
   flex-shrink: 0;
-  background: var(--bg-surface);
-  border-top: 1px solid var(--border-subtle);
-  padding: 12px 16px;
+  max-height: 75dvh;
+  overflow-y: auto;
+  padding: 12px 16px 24px;
 }
 
 .muse-composer-inner {
   width: 100%;
-  max-width: 860px;
+  max-width: 800px;
   margin: 0 auto;
+  padding: 12px 16px;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  box-shadow: 0 5px 18px rgb(36 54 92 / 7%);
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -606,6 +676,7 @@ body.muse-body {
 
 .muse-retry-detail {
   margin: 0;
+  overflow-wrap: anywhere;
   font-size: 12px;
 }
 
@@ -633,6 +704,26 @@ body.muse-body {
 
 .muse-composer-row .muse-textarea {
   flex: 1 1 auto;
+  min-width: 0;
+  font-size: 16px;
+  padding: 8px 4px;
+  border: none;
+  background: transparent;
+  outline: none;
+}
+
+.muse-composer-inner:focus-within {
+  border-color: var(--accent);
+}
+
+.muse-composer-row .muse-btn {
+  padding: 10px 20px;
+  align-self: center;
+}
+
+.muse-composer-tools {
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
 }
 
 .muse-composer-tools {
@@ -834,6 +925,8 @@ body.muse-body {
 }
 
 .muse-card {
+  min-width: 0;
+  overflow-wrap: anywhere;
   background: var(--bg-surface);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
@@ -863,7 +956,11 @@ body.muse-body {
   flex-wrap: wrap;
 }
 
+.muse-card > .muse-table,
 .muse-table-wrap {
+  display: block;
+  max-width: 100%;
+  overflow-wrap: normal;
   width: 100%;
   overflow-x: auto;
 }
@@ -949,9 +1046,36 @@ body.muse-body {
     padding: 10px;
   }
 
-  .muse-composer-row {
-    flex-direction: column;
-    align-items: stretch;
+  .muse-header-right .muse-btn {
+    padding: 7px 6px;
+    font-size: 13px;
+  }
+
+  .muse-composer-inner {
+    padding: 10px 12px;
+  }
+
+  .muse-composer-row .muse-btn {
+    padding: 10px 16px;
+  }
+
+  .muse-admin-nav .muse-tab-bar {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    width: 100%;
+  }
+
+  .muse-chat-view:has(.muse-empty-state) {
+    padding-bottom: 0;
+  }
+
+  .muse-turn-actions {
+    gap: 4px;
+  }
+
+  .muse-turn-actions .muse-btn {
+    padding: 6px;
+    font-size: 12px;
   }
 
   .muse-admin-view {

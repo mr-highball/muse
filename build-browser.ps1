@@ -10,6 +10,7 @@ param(
   [string] $Config = $(if ($env:PAS2JS_CFG) { $env:PAS2JS_CFG } else { '' }),
   [string] $OutputDir = 'build/browser',
   [switch] $Clean,
+  [switch] $TestState,
   [switch] $SkipSyntaxCheck
 )
 
@@ -114,108 +115,132 @@ try {
     Write-Host "Config $cfgPath"
   }
 
-  if ($Clean -and (Test-Path -LiteralPath $OutputDir)) {
-    Remove-Item -LiteralPath $OutputDir -Recurse -Force
-  }
   New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
-
-  $outJs = Join-Path $OutputDir 'muse.harness.js'
-  $autorunSnippet = Join-Path $OutputDir '.muse-autorun.js'
-  $compatDir = Join-Path $OutputDir '.nyx-compat'
-  $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-  $autorunCode = @(
-    'if (typeof document !== "undefined") {'
-    '  if (document.readyState === "loading") {'
-    '    document.addEventListener("DOMContentLoaded", function () { rtl.run(); });'
-    '  } else {'
-    '    rtl.run();'
-    '  }'
-    '}'
-  ) -join "`n"
-  [System.IO.File]::WriteAllText($autorunSnippet, $autorunCode + "`n", $utf8NoBom)
-
-  $nyxUnitPath = '-Fuvendor/nyx/src'
-  $nyxElementPath = 'vendor/nyx/src/nyx.element.pas'
-  $nyxElementText = [System.IO.File]::ReadAllText($nyxElementPath)
-  $strictSizePattern =
-    '(?m)^    function GetSize: INyxSize;\r?\n' +
-    '    procedure SetSize\(const AValue: INyxSize\);\r?\n'
-  if ($nyxElementText -match $strictSizePattern) {
-    # Pinned vendor/nyx (7b84cbf) declares GetSize/SetSize under strict private,
-    # which pas2js 3.3.1 rejects in derived INyxElement interface classes.
-    # Stage a temporary build-time copy under build/browser without touching vendor/nyx.
-    if (Test-Path -LiteralPath $compatDir) {
-      Remove-Item -LiteralPath $compatDir -Recurse -Force
-    }
-    Copy-Item -LiteralPath 'vendor/nyx/src' -Destination $compatDir -Recurse -Force
-    $patched = [System.Text.RegularExpressions.Regex]::Replace(
-      $nyxElementText, $strictSizePattern, ''
-    )
-    $protDecl =
-      "  protected`n" +
-      "    function GetSize: INyxSize;`n" +
-      "    procedure SetSize(const AValue: INyxSize);`n"
-    $patched = [System.Text.RegularExpressions.Regex]::Replace(
-      $patched, '(?m)^  protected\r?\n', $protDecl, 1
-    )
-    [System.IO.File]::WriteAllText(
-      (Join-Path $compatDir 'nyx.element.pas'), $patched, $utf8NoBom
-    )
-    $nyxUnitPath = "-Fu$compatDir"
+  $OutputDir = (Resolve-Path -LiteralPath $OutputDir).Path
+  if ($OutputDir -eq (Resolve-Path -LiteralPath 'browser').Path) {
+    throw 'The browser source directory cannot be used for build output.'
   }
-
-  $args = @()
-  if ($cfgPath) {
-    $args += "@$cfgPath"
-  }
-  $args += @(
-    '-Tbrowser',
-    '-Mdelphi',
-    '-dBROWSER',
-    '-Jeutf-8',
-    '-Jirtl.js',
-    '-Jc',
-    "-Ja$autorunSnippet",
-    '-Fubrowser',
-    $nyxUnitPath,
-    "-FE$OutputDir",
-    "-o$outJs",
-    'browser/muse.harness.lpr'
-  )
-
+  $assets = @('index.html', 'style.css', 'muse.harness.js')
+  # Build and check a private bundle before replacing any served assets.
+  # -Clean requests a compiler rebuild. OutputDir may contain unrelated files.
+  $compatDir = Join-Path $OutputDir ('.nyx-compat-' + [guid]::NewGuid().ToString('N'))
+  New-Item -ItemType Directory -Path $compatDir | Out-Null
   try {
+    $outJs = Join-Path $compatDir 'muse.harness.js'
+    $autorunSnippet = Join-Path $compatDir '.muse-autorun.js'
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    $autorunCode = @(
+      'if (typeof document !== "undefined") {'
+      '  if (document.readyState === "loading") {'
+      '    document.addEventListener("DOMContentLoaded", function () { rtl.run(); });'
+      '  } else {'
+      '    rtl.run();'
+      '  }'
+      '}'
+    ) -join "`n"
+    [System.IO.File]::WriteAllText($autorunSnippet, $autorunCode + "`n", $utf8NoBom)
+
+    # pas2js resolves sibling units before -Fu paths, so stage the flat unit set.
+    Get-ChildItem -LiteralPath 'vendor/nyx/src' -File | Copy-Item -Destination $compatDir
+    $nyxElementPath = 'vendor/nyx/src/nyx.element.pas'
+    $nyxElementText = [System.IO.File]::ReadAllText($nyxElementPath)
+    $strictSizePattern =
+      '(?ms)(^  strict private\r?\n(?:(?!^  \S).)*?)' +
+      '(^    function GetSize: INyxSize;\r?\n' +
+      '    procedure SetSize\(const AValue: INyxSize\);\r?\n)' +
+      '(.*?^  protected\r?\n)'
+    if ($nyxElementText -match $strictSizePattern) {
+      # Pinned vendor/nyx (7b84cbf) declares GetSize/SetSize under strict private,
+      # which pas2js 3.3.1 rejects in derived INyxElement interface classes.
+      $patched = $nyxElementText -creplace $strictSizePattern, '$1$3$2'
+      [System.IO.File]::WriteAllText(
+        (Join-Path $compatDir 'nyx.element.pas'), $patched, $utf8NoBom
+      )
+    }
+    # Nyx emits a style attribute even for unchanged CSS. Use individual DOM
+    # properties for the checkbox and skip redundant initialization under CSP.
+    $element = [System.IO.File]::ReadAllText('vendor/nyx/src/nyx.element.browser.pas')
+    $element = $element.Replace("    FElement.setAttribute('style', LCSS.CSS);",
+      "    if LStyle <> LCSS.CSS then`n      TJSHTMLElement(FElement).style.cssText := LCSS.CSS;")
+    $checkbox = [System.IO.File]::ReadAllText('vendor/nyx/src/nyx.element.checkbox.browser.pas')
+    $checkbox = $checkbox.Replace("  Lbl.setAttribute('style', 'height:100%;width:100%;');",
+      "  Lbl.style.setProperty('height', '100%');`n  Lbl.style.setProperty('width', '100%');")
+    [System.IO.File]::WriteAllText((Join-Path $compatDir 'nyx.element.browser.pas'),
+      $element, $utf8NoBom)
+    [System.IO.File]::WriteAllText((Join-Path $compatDir 'nyx.element.checkbox.browser.pas'),
+      $checkbox, $utf8NoBom)
+
+    $args = @()
+    if ($Clean) {
+      $args += '-B'
+    }
+    if ($cfgPath) {
+      $args += "@$cfgPath"
+    }
+    $args += @(
+      '-Tbrowser',
+      '-Mdelphi',
+      '-dBROWSER',
+      '-Jeutf-8',
+      '-Jirtl.js',
+      '-Jc',
+      "-Ja$autorunSnippet",
+      '-Fubrowser',
+      "-Fu$compatDir",
+      "-FE$compatDir",
+      "-o$outJs",
+      'browser/muse.harness.lpr'
+    )
+
     & $pas2js @args
     if ($LASTEXITCODE -ne 0) {
       throw "Browser compilation failed with exit code $LASTEXITCODE."
     }
-  }
-  finally {
-    if (Test-Path -LiteralPath $autorunSnippet -PathType Leaf) {
-      Remove-Item -LiteralPath $autorunSnippet -Force
-    }
-    if (Test-Path -LiteralPath $compatDir -PathType Container) {
-      Remove-Item -LiteralPath $compatDir -Recurse -Force
-    }
-  }
 
-  $indexDest = Join-Path $OutputDir 'index.html'
-  $cssDest = Join-Path $OutputDir 'style.css'
-  Copy-Item -LiteralPath 'browser/index.html' -Destination $indexDest -Force
-  Copy-Item -LiteralPath 'browser/style.css' -Destination $cssDest -Force
-
-  if (-not $SkipSyntaxCheck) {
     $node = Get-Command -Name 'node' -CommandType Application -ErrorAction SilentlyContinue |
       Select-Object -First 1
-    if ($node) {
-      & $node.Source --check $outJs
-      if ($LASTEXITCODE -ne 0) {
-        throw "JavaScript syntax check failed for $outJs."
+    if (-not $SkipSyntaxCheck) {
+      if ($node) {
+        & $node.Source --check $outJs
+        if ($LASTEXITCODE -ne 0) {
+          throw "JavaScript syntax check failed for $outJs."
+        }
+        Write-Host "Syntax verified with node $(& $node.Source --version)"
       }
-      Write-Host "Syntax verified with node $(& $node.Source --version)"
     }
+
+    if ($TestState) {
+      if (-not $node) {
+        throw 'Browser state tests require Node on PATH.'
+      }
+      $stateJs = Join-Path $compatDir 'muse.browserstate.js'
+      $stateArgs = @()
+      if ($cfgPath) {
+        $stateArgs += "@$cfgPath"
+      }
+      $stateArgs += @(
+        '-Tnodejs', '-Mdelphi', '-Jeutf-8', '-Jc', '-Fubrowser',
+        "-FE$compatDir", "-o$stateJs", 'tests/browser/muse.browserstate.lpr'
+      )
+      & $pas2js @stateArgs
+      if ($LASTEXITCODE -ne 0) {
+        throw "Browser state test compilation failed with exit code $LASTEXITCODE."
+      }
+      & $node.Source $stateJs
+      if ($LASTEXITCODE -ne 0) {
+        throw "Browser state tests failed with exit code $LASTEXITCODE."
+      }
+    }
+
+    Copy-Item -LiteralPath 'browser/index.html', 'browser/style.css', $outJs `
+      -Destination $OutputDir -Force
+  }
+  finally {
+    Get-ChildItem -LiteralPath $compatDir -File -Force | Remove-Item
+    [System.IO.Directory]::Delete($compatDir)
   }
 
-  foreach ($asset in 'index.html', 'style.css', 'muse.harness.js') {
+  foreach ($asset in $assets) {
     $path = Join-Path $OutputDir $asset
     $item = Get-Item -LiteralPath $path
     Write-Host ("Built {0} ({1} bytes)" -f $path, $item.Length)

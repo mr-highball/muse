@@ -63,6 +63,14 @@ native compiler outputs under `build/native/<version>/<cpu>-<os>/`:
 Then open `http://127.0.0.1:45101/` in a local browser. No Node, Python, or
 external dev proxy is required to host the application.
 
+Use `./build-browser.ps1 -Clean -TestState` for the optional Node test.
+It compiles [the Pascal state tests](../tests/browser/muse.browserstate.lpr)
+separately from the browser application. They check byte-preserving retries,
+replay, switching away from an empty branch, switching accounts, and stale
+collection and release responses. The build checks its staged output before
+copying assets. `-Clean` asks the compiler to rebuild and preserves unrelated
+files in the destination.
+
 ## What `vendor/nyx` Provides vs Harness Additions
 
 ### Provided by pinned `vendor/nyx` (`7b84cbf`)
@@ -107,10 +115,35 @@ external dev proxy is required to host the application.
   `nyx_web_socket.lpr`) to reject derived classes implementing `INyxElement`
   sub-interfaces (`INyxContainer`, `INyxElementBrowser`). Without modifying the
   pinned `vendor/nyx` submodule, `build-browser.ps1` stages a build-time
-  compatibility copy of `nyx.element.pas` inside `build/browser/` with those two
-  declarations in `protected` and deletes the temporary staging folder once
-  compilation completes. This should be fixed upstream in `mr-highball/nyx` and
-  adopted via the submodule workflow when advancing the pin.
+  copy of the units and moves those declarations to `protected` there. The
+  pinned browser backend also writes style attributes during initialization,
+  including empty declarations. Chromium reported 114 CSP violations on the
+  initial mount. The staged units skip unchanged styles and use DOM style
+  properties for the remaining writes. Keep the policy unchanged. Retire
+  the staging changes after both fixes land in Nyx and the new pin passes
+  compilation and a real browser console check.
+
+## Session and learning behavior
+
+- Every response belongs to the browser session that started the request.
+  Signing out invalidates outstanding callbacks and clears hidden controls,
+  including drafts, file inputs, retry details and model selectors. A pending
+  file read cannot continue under the next account.
+- The service pages from the earliest turn. For long histories Muse fetches
+  the last 50 turns using the reported total, checks the branch tip, and
+  prepends older pages only when their parent links and counts still agree.
+  A changed conversation requires a refresh.
+- A failed send keeps the prompt. **Retry** replays the original bytes and
+  options. To use a different budget, change **Options** and press **Send**.
+  During a send the branch and model selectors stay fixed. A model switch
+  on an empty chat drops the old branch binding.
+- Collection, diff, and release data follow the selected model. Comparing
+  a revision keeps its identifier in the freeze form. Freezing supplies
+  the model, selection and base to the job form with a new request ID.
+  **Publish**, **Rollback** and **Collect** ask for confirmation.
+- The upload client checks the cumulative byte offset after each append.
+  If an acknowledgement is lost, inspect the collection before restarting.
+  The append endpoint still lacks idempotent chunk replay.
 
 ## Security, XSS, Raw-Byte, and Outcome Contracts
 
@@ -148,8 +181,8 @@ external dev proxy is required to host the application.
      bytes.
    - On network failure, service unavailability, damaged storage, stale-tip
      conflict, or `no_candidate`, the harness **never appends a bubble or
-     advances the branch tip**. It keeps the composer unchanged and shows a
-     retry banner whose **Retry** button replays the exact original `RequestId`,
+     advances the branch tip**. It keeps the composer unchanged. When offered,
+     **Retry** replays the exact original `RequestId`,
      branch/parent selectors, model/revision, prompt bytes, and options.
 
 ## Manual & Live Browser Verification Checklist
@@ -164,7 +197,7 @@ external dev proxy is required to host the application.
 3. **Auth, role boundary & sign-out:** Bootstrap admin or sign in as `alice`
    (`user`) — confirm **Admin** button is absent from DOM. Send a real turn on
    published Argo v2 and v3 models via keyboard (`Enter` / `Ctrl+Enter`). Sign
-   out, sign in as `bob` (`user`) in the same browser tab, and verify zero
+   out during a request, sign in as `bob` in the same tab, and verify zero
    transcript, history, or account state from `alice` remains visible.
 4. **Raw bytes & XSS:** Send `<script>alert(1)</script>` and verify inert plain
    text. Enable **Raw Hex Prompt**, submit `bytes.bin` hex bytes and an empty

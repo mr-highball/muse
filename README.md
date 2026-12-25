@@ -117,7 +117,12 @@ git submodule update --init --recursive -- vendor/nyx
   --root E:\muse-service-data --port 45101 --web-root build/browser
 ```
 
-See [docs/browser.md](docs/browser.md) for the Nyx vs harness module layout,
+Use `./build-browser.ps1 -Clean -TestState` to run the Pascal browser-state
+regressions with Node. Only the three application assets are served.
+One daemon owns each service root. On restart, inspect interrupted jobs before
+submitting a new request. See [service recovery](docs/service.md#ownership-and-interrupted-jobs).
+
+See [docs/browser.md](docs/browser.md) for the Nyx and harness module layout,
 strict CSP (`script-src 'self'`, zero inline scripts or `innerHTML`), the
 temporary build-time `pas2js 3.3.1` compatibility note for pinned
 `vendor/nyx`, and the live browser verification checklist.
