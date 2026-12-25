@@ -990,6 +990,7 @@ var
   LManifest: String;
   LWrongDigest: String;
   LColsSingle: array of String;
+  LColsInvalid: array of String;
   LOpts: TGraphEditOptions;
   LIdx: TGraphEditIndex;
   LIdxPath: String;
@@ -1085,6 +1086,23 @@ begin
   end;
   LOpts := DefaultGraphEditOptions;
   LOpts.MinDistinctCollections := 2;
+  SetLength(LColsInvalid, Length(LRefFolds[0].Training) - 1);
+  for LI := 0 to High(LColsInvalid) do
+  begin
+    LColsInvalid[LI] := 'collection-' + IntToStr(LI);
+  end;
+  Check(not LearnGraphEditIndex('edits-prov', 'r1', LManifest,
+    LRefFolds[0].Training, LColsInvalid, LModel.Islands, LOpts, LIdx),
+    'Partial explicit collection identities were silently synthesized');
+  SetLength(LColsInvalid, Length(LRefFolds[0].Training));
+  for LI := 0 to High(LColsInvalid) do
+  begin
+    LColsInvalid[LI] := 'collection-' + IntToStr(LI);
+  end;
+  LColsInvalid[High(LColsInvalid)] := '';
+  Check(not LearnGraphEditIndex('edits-prov', 'r1', LManifest,
+    LRefFolds[0].Training, LColsInvalid, LModel.Islands, LOpts, LIdx),
+    'Blank explicit collection identity was silently synthesized');
   Check(LearnGraphEditIndex('edits-prov', 'r1', LManifest,
     LRefFolds[0].Training, LColsSingle, LModel.Islands, LOpts, LIdx),
     'Single-collection learn failed');

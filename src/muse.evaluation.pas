@@ -448,9 +448,21 @@ var
 begin
   if ALink.TargetSpan <> '' then
   begin
-    Result := (ALink.TargetIsland > 0) and
-      (ALink.TargetIsland = ATargetIsland) and
-      (ALink.TargetSpan = AValue);
+    if ALink.TargetSpan = AValue then
+    begin
+      Result := (ALink.TargetIsland > 0) and
+        (ALink.TargetIsland = ATargetIsland);
+    end
+    else
+    begin
+      { Framed history predicts a byte at the current boundary. Its owner
+        can differ from the island proposing a longer continuation. Keep
+        ordinary prompt and transition evidence tied to the learned span. }
+      Result := (ALink.Scope = clsHistory) and (ALink.ConditionCloud <> 0) and
+        (ALink.TargetIsland <> 0) and (ATargetIsland <> 0) and
+        (Length(ALink.TargetSpan) = 1) and (Length(AValue) > 1) and
+        (AValue[1] = ALink.TargetSpan[1]);
+    end;
     Exit;
   end;
   if ALink.TargetIsland > 0 then

@@ -2358,6 +2358,7 @@ type
   TFamRank = record
     Signature: RawByteString;
     RecordCount: Integer;
+    Next: Integer;
   end;
 var
   LOpts: TGraphEditOptions;
@@ -2370,8 +2371,11 @@ var
   LPre3: TSubCountMap;
   LPre4: TSubCountMap;
   LFamRanks: array of TFamRank;
+  LFamRankHeads: array of Integer;
   LSwapRank: TFamRank;
-  LMaxRankCands: Integer;
+  LFamRankBucket: Integer;
+  LFamRankSlot: Integer;
+  LFamRankKeep: Integer;
   LFamilies: array of TFamilyBuilder;
   LFamSamples: array of TMuseSpans;
   LFamSampleKeys: array of array of QWord;
@@ -2568,6 +2572,20 @@ begin
   begin
     Exit;
   end;
+  if Length(ACollectionIds) > 0 then
+  begin
+    if Length(ACollectionIds) <> LRecordCount then
+    begin
+      Exit;
+    end;
+    for I := 0 to High(ACollectionIds) do
+    begin
+      if Trim(ACollectionIds[I]) = '' then
+      begin
+        Exit;
+      end;
+    end;
+  end;
   LOwners.Init(AIslands);
   if LOwners.Count = 0 then
   begin
@@ -2640,7 +2658,9 @@ begin
     MaxAnchors eviction is 100% order-invariant and spends zero scratch on
     pruned families. }
   LFamRanks := nil;
-  LMaxRankCands := Max(256, LOpts.MaxAnchors * 8);
+  SetLength(LFamRankHeads, NextPow2(Max(64,
+    Min(MaximumDistinctEditRecords, LRecordCount) * 2)));
+  FillChar(LFamRankHeads[0], Length(LFamRankHeads) * SizeOf(Integer), 0);
   LSeenRecs.Init(Max(64, Min(MaximumDistinctEditRecords, LRecordCount)));
   for LRecIdx := 0 to LRecordCount - 1 do
   begin
@@ -2662,31 +2682,34 @@ begin
     begin
       Continue;
     end;
+    LFamRankBucket := Integer(HashRaw64(LSig) and QWord(High(LFamRankHeads)));
+    LFamRankSlot := LFamRankHeads[LFamRankBucket] - 1;
     LFound := False;
-    for I := 0 to High(LFamRanks) do
+    while LFamRankSlot >= 0 do
     begin
-      if LFamRanks[I].Signature = LSig then
+      if LFamRanks[LFamRankSlot].Signature = LSig then
       begin
-        Inc(LFamRanks[I].RecordCount);
+        Inc(LFamRanks[LFamRankSlot].RecordCount);
         LFound := True;
         Break;
       end;
+      LFamRankSlot := LFamRanks[LFamRankSlot].Next;
     end;
     if not LFound then
     begin
-      if Length(LFamRanks) < LMaxRankCands then
-      begin
-        SetLength(LFamRanks, Length(LFamRanks) + 1);
-        LFamRanks[High(LFamRanks)].Signature := LSig;
-        LFamRanks[High(LFamRanks)].RecordCount := 1;
-      end
-      else
-      begin
-        Inc(AIndex.Stats.PrunedAnchors);
-      end;
+      SetLength(LFamRanks, Length(LFamRanks) + 1);
+      LFamRankSlot := High(LFamRanks);
+      LFamRanks[LFamRankSlot].Signature := LSig;
+      LFamRanks[LFamRankSlot].RecordCount := 1;
+      LFamRanks[LFamRankSlot].Next := LFamRankHeads[LFamRankBucket] - 1;
+      LFamRankHeads[LFamRankBucket] := LFamRankSlot + 1;
     end;
   end;
-  for I := 0 to High(LFamRanks) - 1 do
+  { Only the leading MaxAnchors entries need ordering. Keeping every family
+    count is bounded by MaximumDistinctEditRecords and avoids source-order
+    bias when more than the former MaxAnchors * 8 candidate window exists. }
+  LFamRankKeep := Min(Length(LFamRanks), LOpts.MaxAnchors);
+  for I := 0 to LFamRankKeep - 1 do
   begin
     K := I;
     for J := I + 1 to High(LFamRanks) do

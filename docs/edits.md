@@ -57,7 +57,10 @@ recognized at capacity.
 3. **Exact collection provenance & conflict-aware aggregation (Pass 2).**
    Each record resolves to a stable collection identity (explicit
    `ACollectionIds[I]`, `TLearningSource.ContentId`, or unique record
-   ordinal when omitted). Per-rule collection ordinals are deduplicated in
+   ordinal when the explicit-ID overload is not used). Explicit collection
+   arrays must match the input record count and contain no blank identities;
+   malformed provenance fails learning instead of silently synthesizing
+   per-record collections. Per-rule collection ordinals are deduplicated in
    sorted integer lists (`DistinctCollections`) with zero 64-bit
    wraparound, while `SourceMask` remains as a 64-bit summary mask.
    `MinDistinctCollections` (when $\ge 2$) rejects rules supported only by
@@ -75,7 +78,10 @@ recognized at capacity.
    `DiscoverCandidates` can feed multi-alternative domains to joint
    decoders while `Propose` continues to require `Conflict = 0`. Saturated
    `MaxRules` truncation ranks canonically by `(Margin desc, Support desc,
-   CompareRulesForStorage asc)` so rule eviction is order-invariant.
+   CompareRulesForStorage asc)` so final rule eviction is order-invariant
+   when the bounded aggregation stage did not compact. `PrunedRules` includes
+   both aggregation compaction and final truncation; callers must not treat an
+   index with aggregation pruning as an exact census of all candidate rules.
 
 ## Revision-local binary format (`MUSEEDX1` v2) and fail-closed reads
 

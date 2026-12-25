@@ -152,7 +152,8 @@ framed learning, binary prefixes, open choices and a feedback cycle.
 The 24-source learner check counts 14 `clsHistory` links. The five-mode
 stopping comparison uses a separate hand-built sequence model. It gets
 6/6 complete answers with WFC and 0/6 with scoring alone. This isolates
-the sequence constraint. Learned history still needs an end-to-end test.
+the sequence constraint. The separate `historystop` suite below covers
+end-to-end learned history.
 
 The opt-in `historystop` suite (`tests/muse.historystop.lpr`) measures
 end-to-end learned history stopping by training actual framed Argo v3 models
@@ -177,6 +178,14 @@ under fixed read limits, proposals and seeds:
   `LearnModel` also learned an unconditioned soft `ckSequence` cloud (`Q5:_`)
   whose initial state enters `LInitialSet` alongside the hard `clsHistory`
   constraint, letting the 75% local stop prior win in WFC.
+- **Multi-byte proposals** can begin with the byte predicted by a framed
+  history cue. A conditioned `clsHistory` link with a one-byte `TargetSpan`
+  can therefore match a longer island proposal by its first byte. Exact spans
+  still require the learned target island. Prompt cues and unconditional
+  transitions keep their original matching rules. Synthetic controls cover
+  those cases and a nonmatching prefix. This makes the hard
+  `Q5:` history signal visible on both `e` and `ember_`, but does not resolve
+  the WFC initial-state competition described above.
 - **Same-prefix EOF-stop boundary (`S1>ok` vs `S1>ok+more!`):** Because
   `DiscoverHistoryLinks` currently records only non-EOF next bytes
   (`LScan + 1 < Len`), `LearnModel` learns zero `clsHistory` links at the `'ok'`

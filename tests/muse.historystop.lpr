@@ -181,6 +181,72 @@ begin
   end;
 end;
 
+procedure RunContextualProposalSpanControls;
+var
+  LActivation: TCloudActivation;
+  LSignal: TCloudCandidateSignal;
+begin
+  LActivation := Default(TCloudActivation);
+  SetLength(LActivation.Clouds, 2);
+  LActivation.Clouds[0].Id := 1;
+  LActivation.Clouds[0].Kind := ckSequence;
+  LActivation.Clouds[0].Sequence := 'Q:';
+  SetLength(LActivation.Clouds[0].Links, 1);
+  LActivation.Clouds[0].Links[0].ConditionCloud := 2;
+  LActivation.Clouds[0].Links[0].TargetIsland := 10;
+  LActivation.Clouds[0].Links[0].TargetSpan := 'x';
+  LActivation.Clouds[0].Links[0].Scope := clsHistory;
+  LActivation.Clouds[0].Links[0].Support := 4;
+  LActivation.Clouds[0].Links[0].Trials := 4;
+  LActivation.Clouds[0].Links[0].Weight := 1000000;
+  LActivation.Clouds[0].Links[0].Hard := True;
+  LActivation.Clouds[1].Id := 2;
+  LActivation.Clouds[1].Kind := ckSequence;
+  LActivation.Clouds[1].Sequence := 'DT';
+  SetLength(LActivation.Hypotheses, 2);
+  LActivation.Hypotheses[0].CloudId := 1;
+  LActivation.Hypotheses[0].Complete := True;
+  LActivation.Hypotheses[0].Cause := ccPrompt;
+  LActivation.Hypotheses[0].EndOffset := 2;
+  LActivation.Hypotheses[0].Score := 1.0;
+  LActivation.Hypotheses[1].CloudId := 2;
+  LActivation.Hypotheses[1].Complete := True;
+  LActivation.Hypotheses[1].Cause := ccHistory;
+  LActivation.Hypotheses[1].Score := 1.0;
+
+  LSignal := EvaluateCloudCandidate(LActivation, 10, 'x', 2,
+    Default(TCloudMask), False, Default(TIslandPosition));
+  Check(LSignal.Matched and LSignal.Hard and
+    (LSignal.ConditionCloudId = 2),
+    'Exact contextual next-byte proposal did not match its owner');
+  LSignal := EvaluateCloudCandidate(LActivation, 30, 'xyz', 2,
+    Default(TCloudMask), False, Default(TIslandPosition));
+  Check(LSignal.Matched and LSignal.Hard and
+    (LSignal.ConditionCloudId = 2),
+    'Contextual next-byte link did not constrain a longer proposal prefix');
+  LSignal := EvaluateCloudCandidate(LActivation, 30, 'ayz', 2,
+    Default(TCloudMask), False, Default(TIslandPosition));
+  Check(not LSignal.Matched,
+    'Contextual next-byte link matched a different proposal prefix');
+  LSignal := EvaluateCloudCandidate(LActivation, 30, 'x', 2,
+    Default(TCloudMask), False, Default(TIslandPosition));
+  Check(not LSignal.Matched,
+    'Exact contextual proposal ignored target-island ownership');
+  LActivation.Clouds[0].Links[0].Scope := clsPrompt;
+  LActivation.Hypotheses[1].Cause := ccPrompt;
+  LActivation.Hypotheses[1].EndOffset := 1;
+  LSignal := EvaluateCloudCandidate(LActivation, 30, 'xyz', 2,
+    Default(TCloudMask), False, Default(TIslandPosition));
+  Check(not LSignal.Matched, 'Prompt cue widened into a history prefix match');
+  LActivation.Clouds[0].Links[0].Scope := clsHistory;
+  LActivation.Clouds[0].Links[0].ConditionCloud := 0;
+  LSignal := EvaluateCloudCandidate(LActivation, 30, 'xyz', 2,
+    Default(TCloudMask), False, Default(TIslandPosition));
+  Check(not LSignal.Matched,
+    'Unconditional island transition widened into a prefix match');
+  WriteLn('CONTEXT-SPAN exact=pass longer_prefix=pass negative=pass owner=pass');
+end;
+
 procedure RunLearnedHistoryRegime(const ARoot, ALabel: String;
   const ABriefCount, ADetailCount: Integer;
   const AExpectScoringSeparation: Boolean);
@@ -915,6 +981,7 @@ begin
   begin
     LRoot := 'build/r06/historystop-' + UIntToStr(GetTickCount64);
   end;
+  RunContextualProposalSpanControls;
   RunLearnedHistoryRegime(LRoot + '/bal54', 'bal54', 5, 4, False);
   RunLearnedHistoryRegime(LRoot + '/skew93', 'skew93', 9, 3, True);
   RunSamePrefixEofBoundary(LRoot + '/eof');
