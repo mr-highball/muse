@@ -15,7 +15,8 @@ interface
 uses
   muse.model,
   muse.evaluation,
-  muse.topology;
+  muse.topology,
+  muse.trust;
 
 type
   { Providers are immutable. Each proposed byte span advances a private lineage
@@ -36,17 +37,25 @@ type
     Choice: TPrediction;
     Signal: TCloudCandidateSignal;
     Topology: TActiveTopology;
+    Regions: TTrustRegions;
   end;
 
   TStopVote = record
     Confidence: Double;
     StopChance: Double;
+    { Filled by the mixer. A provider states its current confidence while
+      observed reliability comes independently from the pinned graph. }
+    Trust: Double;
+    TrustTrials: Int64;
+    TrustKind: TTrustKind;
+    TrustId: Cardinal;
     Exhausted: Boolean;
     { Optional immutable, provider-specific evidence. Never retain mutable
       search state, the model reader, or a reference to a caller's buffers. }
     Details: IInterface;
   end;
   TStopVotes = array of TStopVote;
+  TStopTrust = array of TTrustEstimate;
 
   IStopProvider = interface(IInterface)
     ['{5572BF61-A1F0-427D-AE93-13F6BA50412A}']
@@ -56,9 +65,17 @@ type
       out AChild: IStopState; out AVote: TStopVote);
   end;
 
+  { Providers with configurable behavior may supply a stable configuration
+    key. The empty key identifies the default configuration of a family. }
+  IStopConfiguration = interface(IInterface)
+    ['{F5C8AC79-1ED2-492E-BC4E-8CA367BCACA2}']
+    function ConfigurationKey: String;
+  end;
+
   TStopMode = (smSupported, smExplore);
   TWeightedStopProvider = record
     Provider: IStopProvider;
+    Key: String;
     Weight: Double;
   end;
   TStopProviders = array of TWeightedStopProvider;
@@ -70,6 +87,8 @@ type
   public
     Mode: TStopMode;
     CaptureTopology: Boolean;
+    CaptureRegions: Boolean;
+    Trust: ITrustGraph;
     property Count: Integer read GetCount;
     property NeedsTopology: Boolean read FNeedsTopology;
     function ProviderName(const AIndex: Integer): String;
@@ -83,6 +102,7 @@ type
     Terminal: Boolean;
     Votes: TStopVotes;
     Topology: TActiveTopology;
+    Regions: TTrustRegions;
   end;
   TStopDecisions = array of TStopDecision;
 
@@ -94,10 +114,14 @@ type
 
 function LearnedStopProvider: IStopProvider;
 function CloudStopProvider: IStopProvider;
+procedure CheckTrustProviders(const APolicy: TStopPolicy);
+function ResolveStopTrust(const APolicy: TStopPolicy;
+  const ARegions: TTrustRegions): TStopTrust;
 procedure AddStopProvider(var APolicy: TStopPolicy; const AProvider: IStopProvider;
-  const AWeight: Double = 1.0);
+  const AWeight: Double = 1.0; const AConfigurationKey: String = '');
 procedure EvaluateStopping(const APolicy: TStopPolicy; const AStep: TStopStep;
-  const AParents: TStopStates; out AChildren: TStopStates; out ADecision: TStopDecision);
+  const AParents: TStopStates; out AChildren: TStopStates; out ADecision: TStopDecision;
+  const AResolved: TStopTrust = nil);
 
 implementation
 
@@ -188,24 +212,84 @@ begin
   begin
     raise EArgumentOutOfRangeException.Create('Unknown stop provider index');
   end;
-  Result := FProviders[AIndex].Provider.Name;
+  Result := FProviders[AIndex].Key;
+end;
+
+procedure CheckTrustProviders(const APolicy: TStopPolicy);
+var
+  LIndex: Integer;
+  LOther: Integer;
+  LName: String;
+begin
+  if APolicy.Count = 0 then
+  begin
+    raise EArgumentException.Create('Provider trust requires a nonempty policy');
+  end;
+  for LIndex := 0 to APolicy.Count - 1 do
+  begin
+    LName := APolicy.ProviderName(LIndex);
+    if (LName = '') or (Length(LName) > MaximumTrustName) or (LName = TrustCoverage) then
+    begin
+      raise EArgumentException.Create('Invalid trust provider name');
+    end;
+    for LOther := 0 to LIndex - 1 do
+    begin
+      if LName = APolicy.ProviderName(LOther) then
+      begin
+        raise EArgumentException.Create('Provider trust requires unique provider names');
+      end;
+    end;
+  end;
 end;
 
 procedure AddStopProvider(var APolicy: TStopPolicy; const AProvider: IStopProvider;
-  const AWeight: Double);
+  const AWeight: Double; const AConfigurationKey: String);
 var
   LIndex: Integer;
   LNeedsTopology: Boolean;
+  LConfiguration: IStopConfiguration;
+  LKey: String;
+  LVariant: String;
 begin
   if (AProvider = nil) or IsNan(AWeight) or IsInfinite(AWeight) or (AWeight <= 0) then
   begin
     raise EArgumentException.Create('Expected a stop provider and a finite positive weight');
+  end;
+  LKey := AProvider.Name;
+  LVariant := AConfigurationKey;
+  if Supports(AProvider, IStopConfiguration, LConfiguration) then
+  begin
+    if LVariant <> '' then
+    begin
+      raise EArgumentException.Create('Configured provider supplies its own identity');
+    end;
+    LVariant := LConfiguration.ConfigurationKey;
+  end;
+  if (LKey = '') or (LKey = TrustCoverage) or (Pos('@', LKey) <> 0) then
+  begin
+    raise EArgumentException.Create('Invalid stop provider family');
+  end;
+  if LVariant <> '' then
+  begin
+    LKey := LKey + '@' + LVariant;
+  end;
+  if Length(LKey) > MaximumTrustName then
+  begin
+    raise EArgumentException.Create('Stop provider key exceeds the trust format limit');
+  end;
+  for LIndex := 0 to APolicy.Count - 1 do
+  begin
+    if APolicy.ProviderName(LIndex) = LKey then
+    begin
+      raise EArgumentException.Create('Duplicate stop provider configuration ' + LKey);
+    end;
   end;
   LNeedsTopology := AProvider.NeedsTopology;
   LIndex := APolicy.Count;
   { SetLength detaches a copied policy before extending its provider list. }
   SetLength(APolicy.FProviders, LIndex + 1);
   APolicy.FProviders[LIndex].Provider := AProvider;
+  APolicy.FProviders[LIndex].Key := LKey;
   APolicy.FProviders[LIndex].Weight := AWeight;
   APolicy.FNeedsTopology := APolicy.FNeedsTopology or LNeedsTopology;
 end;
@@ -218,12 +302,31 @@ begin
   end;
 end;
 
+function ResolveStopTrust(const APolicy: TStopPolicy;
+  const ARegions: TTrustRegions): TStopTrust;
+var
+  LIndex: Integer;
+begin
+  Result := nil;
+  if APolicy.Trust = nil then
+  begin
+    Exit;
+  end;
+  SetLength(Result, APolicy.Count);
+  for LIndex := 0 to APolicy.Count - 1 do
+  begin
+    Result[LIndex] := EstimateTrust(APolicy.Trust, ARegions, APolicy.ProviderName(LIndex));
+  end;
+end;
+
 procedure EvaluateStopping(const APolicy: TStopPolicy; const AStep: TStopStep;
-  const AParents: TStopStates; out AChildren: TStopStates; out ADecision: TStopDecision);
+  const AParents: TStopStates; out AChildren: TStopStates; out ADecision: TStopDecision;
+  const AResolved: TStopTrust);
 var
   LIndex: Integer;
   LParent: IStopState;
   LVote: TStopVote;
+  LTrust: TTrustEstimate;
   LScale: Double;
   LMass: Double;
   LWeight: Double;
@@ -235,6 +338,10 @@ begin
   if APolicy.CaptureTopology then
   begin
     ADecision.Topology := AStep.Topology;
+  end;
+  if APolicy.CaptureRegions then
+  begin
+    ADecision.Regions := AStep.Regions;
   end;
   if (Length(AParents) <> 0) and (Length(AParents) <> APolicy.Count) then
   begin
@@ -255,6 +362,25 @@ begin
       AChildren[LIndex], LVote);
     ValidateProbability(LVote.Confidence);
     ValidateProbability(LVote.StopChance);
+    LVote.Trust := 1;
+    LVote.TrustTrials := 0;
+    LVote.TrustKind := trGlobal;
+    LVote.TrustId := 0;
+    if (APolicy.Trust <> nil) and (LVote.Confidence > 0) then
+    begin
+      if Length(AResolved) = APolicy.Count then
+      begin
+        LTrust := AResolved[LIndex];
+      end
+      else
+      begin
+        LTrust := EstimateTrust(APolicy.Trust, AStep.Regions, APolicy.ProviderName(LIndex));
+      end;
+      LVote.Trust := LTrust.Multiplier;
+      LVote.TrustTrials := LTrust.Trials;
+      LVote.TrustKind := LTrust.Kind;
+      LVote.TrustId := LTrust.Id;
+    end;
     ADecision.Votes[LIndex] := LVote;
     if LVote.Confidence > 0 then
     begin
@@ -275,7 +401,8 @@ begin
     LVote := ADecision.Votes[LIndex];
     if LVote.Confidence > 0 then
     begin
-      LWeight := (APolicy.FProviders[LIndex].Weight / LScale) * LVote.Confidence;
+      LWeight := (APolicy.FProviders[LIndex].Weight / LScale) *
+        LVote.Confidence * LVote.Trust;
       LMass := LMass + LWeight;
       LSum := LSum + LWeight * LVote.StopChance;
     end;

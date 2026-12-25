@@ -16,7 +16,8 @@ param(
     'cloud', 'ranking', 'argo', 'routing', 'collapse', 'sessions', 'pipeline',
     'lifecycle', 'remote', 'nextbyte', 'propagation', 'learnedpaths',
     'edit', 'editcompare', 'accounts', 'harness',
-    'grounding', 'biapower', 'stopproviders', 'stopcontext'
+    'grounding', 'biapower', 'stopproviders', 'stopcontext',
+    'feedback', 'trustfeed', 'trustcollapse', 'trusthistory', 'truststore'
   )
 )
 
@@ -97,7 +98,8 @@ try {
         & $executable verify "$run/replay.txt"
       }
       { $_ -in 'argo', 'routing', 'collapse', 'benchmark', 'learnedpaths',
-          'transforms', 'edit', 'editcompare', 'editdiscover', 'historystop' } {
+          'transforms', 'edit', 'editcompare', 'editdiscover', 'historystop',
+          'trusthistory', 'truststore' } {
         & $executable "$run/$test"
       }
       'sessions' {

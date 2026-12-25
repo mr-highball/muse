@@ -54,6 +54,7 @@ implementation
 uses
   Math,
   SysUtils,
+  fpsha256,
   muse.topology;
 
 const
@@ -110,7 +111,7 @@ type
   end;
   TBiaCandidates = array of TBiaCandidate;
 
-  TBiaProvider = class(TInterfacedObject, IStopProvider)
+  TBiaProvider = class(TInterfacedObject, IStopProvider, IStopConfiguration)
   private
     FOptions: TBiaOptions;
     function PopulationScale(const ACount: Cardinal): Double;
@@ -119,6 +120,7 @@ type
   public
     constructor Create(const AOptions: TBiaOptions);
     function Name: String;
+    function ConfigurationKey: String;
     function NeedsTopology: Boolean;
     procedure Evaluate(const AStep: TStopStep; const AParent: IStopState;
       out AChild: IStopState; out AVote: TStopVote);
@@ -296,6 +298,49 @@ end;
 function TBiaProvider.Name: String;
 begin
   Result := 'bia';
+end;
+
+function BiaSettings(const AOptions: TBiaOptions): RawByteString;
+
+  function Encoded(const AValue: Double): String;
+  var
+    LBits: QWord;
+  begin
+    LBits := 0;
+    if AValue <> 0 then
+    begin
+      Move(AValue, LBits, SizeOf(LBits));
+    end;
+    Result := IntToHex(LBits, 16);
+  end;
+
+begin
+  { Use numeric bit patterns, independent of ABI padding and decimal locale. }
+  Result := 'bia-v1/' + IntToStr(Ord(AOptions.Adaptive)) + '/' +
+    Encoded(AOptions.InitialEnergy) + Encoded(AOptions.ByteCost) +
+    Encoded(AOptions.IslandPower) + Encoded(AOptions.CloudPower) +
+    Encoded(AOptions.DensityFloor) + Encoded(AOptions.RechargeDecay) +
+    Encoded(AOptions.MaximumRechargePerStep) + Encoded(AOptions.SoftStopFloor) +
+    Encoded(AOptions.PressureStopScale) + Encoded(AOptions.LimitedConfidence) +
+    '/' + IntToStr(AOptions.MaximumItemsPerStep) +
+    '/' + IntToStr(AOptions.MaximumTrackedItems);
+end;
+
+function TBiaProvider.ConfigurationKey: String;
+var
+  LSettings: RawByteString;
+  LBytes: TBytes;
+  LDigest: AnsiString;
+begin
+  LSettings := BiaSettings(FOptions);
+  if LSettings = BiaSettings(DefaultBiaOptions) then
+  begin
+    Exit('');
+  end;
+  SetLength(LBytes, Length(LSettings));
+  Move(LSettings[1], LBytes[0], Length(LSettings));
+  TSHA256.DigestHexa(LBytes, LDigest);
+  Result := LowerCase(String(LDigest));
 end;
 
 function TBiaProvider.NeedsTopology: Boolean;

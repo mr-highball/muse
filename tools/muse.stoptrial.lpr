@@ -22,8 +22,13 @@ uses
   muse.bia,
   muse.clouds,
   muse.generation,
+  muse.learning,
   muse.model,
-  muse.termination;
+  muse.termination,
+  muse.trust,
+  muse.trust.feeder,
+  muse.trust.learning,
+  muse.trust.store;
 
 const
   SampleCount = 32;
@@ -32,6 +37,10 @@ const
   PromptBytes = 16;
   ReferenceBytes = 24;
   IslandBudget = 64;
+  MaximumFrameLineBytes = 1024 * 1024;
+  FrameReadBufferBytes = 65536;
+  MaximumHistoryFrames = 4096;
+  MaximumBiaVariants = 16;
   PreparedSliceSha256 =
     '16b8b889f05ebeb5684d497d49383e8e55eb3634cee2f9a023dcab68cbf64f17';
   FreePrompts: array[0..5] of RawByteString = (
@@ -52,15 +61,94 @@ type
     emCloudWfcSpatial
   );
   TTrialPolicy = (tpBaseline, tpLearned, tpBia, tpBlend);
+  TBiaVariant = record
+    Options: TBiaOptions;
+    Weight: Double;
+    Specification: String;
+  end;
+  TBiaVariants = array of TBiaVariant;
   TTrialConfig = record
     LearnedWeight: Double;
     BiaWeight: Double;
     CloudWeight: Double;
     Bia: TBiaOptions;
+    BiaVariants: TBiaVariants;
+  end;
+
+  THexFields = array of String;
+
+  TBoundedLineReader = class
+  private
+    FBuffer: array[0..FrameReadBufferBytes - 1] of Byte;
+    FCount: Integer;
+    FOffset: Integer;
+    FStream: TStream;
+    function ReadByte(out AValue: Byte): Boolean;
+  public
+    constructor Create(const AStream: TStream);
+    function ReadLine(out ALine: RawByteString): Boolean;
   end;
 
 var
   GConfig: TTrialConfig;
+  GTrust: ITrustGraph;
+
+constructor TBoundedLineReader.Create(const AStream: TStream);
+begin
+  inherited Create;
+  if AStream = nil then
+  begin
+    raise EArgumentNilException.Create('Expected a frame input stream');
+  end;
+  FStream := AStream;
+  FCount := 0;
+  FOffset := 0;
+end;
+
+function TBoundedLineReader.ReadByte(out AValue: Byte): Boolean;
+begin
+  if FOffset >= FCount then
+  begin
+    FCount := FStream.Read(FBuffer[0], SizeOf(FBuffer));
+    FOffset := 0;
+    if FCount = 0 then
+    begin
+      Exit(False);
+    end;
+  end;
+  AValue := FBuffer[FOffset];
+  Inc(FOffset);
+  Result := True;
+end;
+
+function TBoundedLineReader.ReadLine(out ALine: RawByteString): Boolean;
+var
+  LByte: Byte;
+  LLength: Integer;
+begin
+  SetLength(ALine, MaximumFrameLineBytes);
+  LLength := 0;
+  while ReadByte(LByte) do
+  begin
+    if LByte = 10 then
+    begin
+      if (LLength > 0) and (ALine[LLength] = #13) then
+      begin
+        Dec(LLength);
+      end;
+      SetLength(ALine, LLength);
+      Exit(True);
+    end;
+    if LLength >= MaximumFrameLineBytes then
+    begin
+      raise EReadError.Create('Frame line exceeds the 1 MiB bound');
+    end;
+    Inc(LLength);
+    ALine[LLength] := AnsiChar(LByte);
+  end;
+  SetLength(ALine, LLength);
+  Result := LLength > 0;
+end;
 
 function ArgumentValue(const AName: String): String;
 var
@@ -99,17 +187,39 @@ begin
   end;
 end;
 
+function ParseBoundedInteger(const AText, AName: String;
+  const AMinimum, AMaximum: Integer): Integer;
+begin
+  if not TryStrToInt(AText, Result) or (Result < AMinimum) or
+      (Result > AMaximum) then
+  begin
+    raise EArgumentException.Create('Invalid ' + AName + ' value');
+  end;
+end;
+
+function ParsePositiveInt64(const AText, AName: String): Int64;
+begin
+  if not TryStrToInt64(AText, Result) or (Result < 1) then
+  begin
+    raise EArgumentException.Create('Invalid ' + AName + ' value');
+  end;
+end;
+
 procedure CheckArguments;
 var
   LArg: String;
   LEval: Boolean;
+  LLearn: Boolean;
   LIndex: Integer;
   LPromptCount: Integer;
+  LPrompt: Boolean;
   LSeen: TStringList;
 begin
   LEval := ParamStr(1) = 'eval';
+  LLearn := ParamStr(1) = 'learn';
+  LPrompt := ParamStr(1) = 'prompt';
   LIndex := 4;
-  if LEval then
+  if LEval or LLearn then
   begin
     LIndex := 6;
   end;
@@ -119,7 +229,8 @@ begin
     while LIndex <= ParamCount do
     begin
       LArg := ParamStr(LIndex);
-      if (LArg <> '--history-file') and (LArg <> '--history-hex') then
+      if (LArg <> '--history-file') and (LArg <> '--history-hex') and
+          (LArg <> '--bia-variant') then
       begin
         if LSeen.IndexOf(LArg) >= 0 then
         begin
@@ -128,18 +239,25 @@ begin
         LSeen.Add(LArg);
       end;
       Inc(LIndex);
-      if (LArg = '--explore') or (LArg = '--fixed-power') or
-          ((not LEval) and (LArg = '--validate')) then
+      if (LArg = '--fixed-power') or (LLearn and (LArg = '--source')) or
+          ((LEval or LPrompt) and (LArg = '--explore')) or
+          (LPrompt and (LArg = '--validate')) then
       begin
         Continue;
       end;
-      if (not LEval) and ((LArg = '--prompt-hex') or (LArg = '--prompt-file')) then
+      if LPrompt and
+          ((LArg = '--prompt-hex') or (LArg = '--prompt-file')) then
       begin
         Inc(LPromptCount);
       end
-      else if (LArg <> '--weights') and (LArg <> '--initial-energy') and
-        (LArg <> '--byte-cost') and (LArg <> '--decay') and (LEval or
-        ((LArg <> '--policy') and (LArg <> '--cloud-mode') and
+      else if (LArg <> '--weights') and (LArg <> '--bia-variant') and
+        (LArg <> '--initial-energy') and
+        (LArg <> '--byte-cost') and (LArg <> '--decay') and
+        (LArg <> '--trust') and
+        ((LEval) or (LLearn and (LArg <> '--cloud-mode') and
+        (LArg <> '--prompt-bytes') and (LArg <> '--lookahead') and
+        (LArg <> '--stride') and (LArg <> '--examples')) or
+        (LPrompt and (LArg <> '--policy') and (LArg <> '--cloud-mode') and
         (LArg <> '--history-file') and (LArg <> '--history-hex'))) then
       begin
         raise EArgumentException.Create('Unknown switch ' + LArg);
@@ -152,25 +270,87 @@ begin
       end;
       Inc(LIndex);
     end;
-    if (not LEval) and (LPromptCount <> 1) then
+    if LPrompt and (LPromptCount <> 1) then
     begin
       raise EArgumentException.Create('Expected one prompt source');
+    end;
+    if LLearn and not HasArgument('--source') and
+        (HasArgument('--prompt-bytes') or HasArgument('--lookahead') or
+        HasArgument('--stride') or HasArgument('--examples')) then
+    begin
+      raise EArgumentException.Create(
+        'Source window options require --source');
     end;
   finally
     LSeen.Free;
   end;
 end;
 
+function ParseBiaVariant(const AText: String): TBiaVariant;
+var
+  LFirst: Integer;
+  LFourth: Integer;
+  LSecond: Integer;
+  LThird: Integer;
+begin
+  Result := Default(TBiaVariant);
+  Result.Options := DefaultBiaOptions;
+  Result.Options.Adaptive := not HasArgument('--fixed-power');
+  LFirst := Pos(',', AText);
+  LSecond := Pos(',', Copy(AText, LFirst + 1, MaxInt));
+  if LSecond > 0 then
+  begin
+    Inc(LSecond, LFirst);
+  end;
+  LThird := Pos(',', Copy(AText, LSecond + 1, MaxInt));
+  if LThird > 0 then
+  begin
+    Inc(LThird, LSecond);
+  end;
+  LFourth := Pos(',', Copy(AText, LThird + 1, MaxInt));
+  if (LFirst < 2) or (LSecond <= LFirst + 1) or
+      (LThird <= LSecond + 1) or (LThird >= Length(AText)) or
+      (LFourth > 0) then
+  begin
+    raise EArgumentException.Create(
+      '--bia-variant expects INITIAL_ENERGY,BYTE_COST,DECAY,WEIGHT');
+  end;
+  Result.Options.InitialEnergy := ParseInvariantFloat(
+    Copy(AText, 1, LFirst - 1), 'variant initial energy');
+  Result.Options.ByteCost := ParseInvariantFloat(
+    Copy(AText, LFirst + 1, LSecond - LFirst - 1), 'variant byte cost');
+  Result.Options.RechargeDecay := ParseInvariantFloat(
+    Copy(AText, LSecond + 1, LThird - LSecond - 1), 'variant decay');
+  Result.Weight := ParseInvariantFloat(Copy(AText, LThird + 1, MaxInt),
+    'variant weight');
+  if Result.Weight <= 0 then
+  begin
+    raise EArgumentException.Create('Variant weight must be positive');
+  end;
+  Result.Specification := AText;
+  { Validate every profile before model or output access. }
+  BiaProvider(Result.Options);
+end;
+
 procedure LoadConfiguration;
 var
+  LIndex: Integer;
   LFirst: Integer;
   LSecond: Integer;
   LText: String;
+  LVariant: TBiaVariant;
 begin
   GConfig := Default(TTrialConfig);
   GConfig.LearnedWeight := 1;
   GConfig.BiaWeight := 1;
-  GConfig.CloudWeight := 0;
+  if (ParamStr(1) = 'learn') and not HasArgument('--weights') then
+  begin
+    GConfig.CloudWeight := 1;
+  end
+  else
+  begin
+    GConfig.CloudWeight := 0;
+  end;
   GConfig.Bia := DefaultBiaOptions;
   GConfig.Bia.Adaptive := not HasArgument('--fixed-power');
   LText := ArgumentValue('--weights');
@@ -206,13 +386,32 @@ begin
     GConfig.Bia.RechargeDecay := ParseInvariantFloat(
       ArgumentValue('--decay'), 'decay');
   end;
+  LIndex := 1;
+  while LIndex < ParamCount do
+  begin
+    if ParamStr(LIndex) = '--bia-variant' then
+    begin
+      if Length(GConfig.BiaVariants) >= MaximumBiaVariants then
+      begin
+        raise EArgumentException.Create('Too many Bia variants (maximum 16)');
+      end;
+      LVariant := ParseBiaVariant(ParamStr(LIndex + 1));
+      SetLength(GConfig.BiaVariants, Length(GConfig.BiaVariants) + 1);
+      GConfig.BiaVariants[High(GConfig.BiaVariants)] := LVariant;
+      Inc(LIndex, 2);
+    end
+    else
+    begin
+      Inc(LIndex);
+    end;
+  end;
   if (GConfig.LearnedWeight < 0) or (GConfig.BiaWeight < 0) or
       (GConfig.CloudWeight < 0) then
   begin
     raise EArgumentException.Create('Provider weights must not be negative');
   end;
   if (GConfig.LearnedWeight = 0) and (GConfig.BiaWeight = 0) and
-    (GConfig.CloudWeight = 0) then
+    (GConfig.CloudWeight = 0) and (Length(GConfig.BiaVariants) = 0) then
   begin
     raise EArgumentException.Create('Supply at least one positive blend weight');
   end;
@@ -347,28 +546,43 @@ begin
   end;
 end;
 
+function MakeStopPolicy(const AKind: TTrialPolicy;
+  const AExplore, AUseTrust: Boolean): TStopPolicy; forward;
+
 function ProviderOrder(const APolicy: TTrialPolicy): String;
+var
+  LIndex: Integer;
+  LPolicy: TStopPolicy;
 begin
   Result := '';
-  if (APolicy = tpLearned) or ((APolicy = tpBlend) and (GConfig.LearnedWeight > 0)) then
-  begin
-    Result := 'learned';
-  end;
-  if (APolicy = tpBia) or ((APolicy = tpBlend) and (GConfig.BiaWeight > 0)) then
+  LPolicy := MakeStopPolicy(APolicy, False, False);
+  for LIndex := 0 to LPolicy.Count - 1 do
   begin
     if Result <> '' then
     begin
       Result := Result + ',';
     end;
-    Result := Result + 'bia';
+    Result := Result + LPolicy.ProviderName(LIndex);
   end;
-  if (APolicy = tpBlend) and (GConfig.CloudWeight > 0) then
+end;
+
+function TrustActive(const APolicy: TTrialPolicy): Boolean;
+begin
+  Result := (APolicy = tpBlend) and (GTrust <> nil);
+end;
+
+function BiaVariantSpecifications: String;
+var
+  LVariant: TBiaVariant;
+begin
+  Result := '';
+  for LVariant in GConfig.BiaVariants do
   begin
     if Result <> '' then
     begin
-      Result := Result + ',';
+      Result := Result + ';';
     end;
-    Result := Result + 'cloud';
+    Result := Result + LVariant.Specification;
   end;
 end;
 
@@ -439,7 +653,9 @@ begin
 end;
 
 function MakeStopPolicy(const AKind: TTrialPolicy;
-  const AExplore: Boolean): TStopPolicy;
+  const AExplore, AUseTrust: Boolean): TStopPolicy;
+var
+  LVariant: TBiaVariant;
 begin
   Result := Default(TStopPolicy);
   if AExplore then
@@ -459,6 +675,10 @@ begin
       AddStopProvider(Result, BiaProvider(GConfig.Bia));
     tpBlend:
     begin
+      if AUseTrust then
+      begin
+        Result.Trust := GTrust;
+      end;
       if GConfig.LearnedWeight > 0 then
       begin
         AddStopProvider(Result, LearnedStopProvider, GConfig.LearnedWeight);
@@ -466,6 +686,10 @@ begin
       if GConfig.BiaWeight > 0 then
       begin
         AddStopProvider(Result, BiaProvider(GConfig.Bia), GConfig.BiaWeight);
+      end;
+      for LVariant in GConfig.BiaVariants do
+      begin
+        AddStopProvider(Result, BiaProvider(LVariant.Options), LVariant.Weight);
       end;
       if GConfig.CloudWeight > 0 then
       begin
@@ -487,7 +711,7 @@ begin
   begin
     Exit(Generate(AReader, APrompt, AHistory, AOptions));
   end;
-  LPolicy := MakeStopPolicy(AKind, AExplore);
+  LPolicy := MakeStopPolicy(AKind, AExplore, True);
   Result := GenerateWithStopping(AReader, APrompt, AHistory, AOptions,
     LPolicy, ATrace);
 end;
@@ -524,6 +748,7 @@ begin
         5: LValue := LVote.Confidence;
         7: LValue := BiaReading(LVote).IslandScale;
         8: LValue := BiaReading(LVote).CloudScale;
+        9: LValue := LVote.Trust;
       else
         LValue := LVote.StopChance;
       end;
@@ -593,6 +818,28 @@ begin
   end;
 end;
 
+function VoteTrustTrials(const ATrace: TStopTrace): String;
+var
+  LDecision: TStopDecision;
+  LFirst: Boolean;
+  LVote: TStopVote;
+begin
+  Result := '';
+  LFirst := True;
+  for LDecision in ATrace.Steps do
+  begin
+    for LVote in LDecision.Votes do
+    begin
+      if not LFirst then
+      begin
+        Result := Result + ',';
+      end;
+      Result := Result + IntToStr(LVote.TrustTrials);
+      LFirst := False;
+    end;
+  end;
+end;
+
 function StopCause(const AReply: TReplyGraph; const ATrace: TStopTrace): String;
 var
   LDecision: TStopDecision;
@@ -632,8 +879,10 @@ end;
 
 procedure WriteHeader(var AOutput: TextFile);
 begin
-  WriteLn(AOutput, 'policy'#9'provider_order'#9'learned_weight'#9 +
-    'bia_weight'#9'cloud_weight'#9'adaptive_power'#9'initial_energy'#9 +
+  WriteLn(AOutput, 'policy'#9'provider_order'#9'trust_active'#9 +
+    'trust_edges'#9'learned_weight'#9 +
+    'bia_weight'#9'cloud_weight'#9'bia_variants'#9 +
+    'adaptive_power'#9'initial_energy'#9 +
     'byte_cost'#9'recharge_decay'#9 +
     'stop_mode'#9'cloud_mode'#9 +
     'index'#9'offset'#9 +
@@ -647,7 +896,7 @@ begin
     'effective_path'#9'terminal_path'#9'exhausted_path'#9'exploratory_path'#9 +
     'energy_before'#9'cost'#9'recharge'#9'energy_after'#9'decay'#9 +
     'new_islands'#9'new_clouds'#9'vote_confidence'#9'vote_stop_chance'#9 +
-    'island_scale'#9'cloud_scale');
+    'island_scale'#9'cloud_scale'#9'applied_trust'#9'trust_trials');
 end;
 
 function DecisionValues(const ATrace: TStopTrace;
@@ -704,9 +953,20 @@ begin
   LReferenceOverrun := (AOffset >= 0) and
     (LMatch = Length(AReference)) and
     (Length(AReply.Output) > Length(AReference));
-  WriteLn(AOutput, PolicyName(APolicy), #9, ProviderOrder(APolicy), #9,
+  Write(AOutput, PolicyName(APolicy), #9, ProviderOrder(APolicy), #9,
+    Ord(TrustActive(APolicy)), #9);
+  if TrustActive(APolicy) then
+  begin
+    Write(AOutput, GTrust.EdgeCount);
+  end
+  else
+  begin
+    Write(AOutput, 0);
+  end;
+  WriteLn(AOutput, #9,
     GConfig.LearnedWeight:0:6, #9, GConfig.BiaWeight:0:6, #9,
-    GConfig.CloudWeight:0:6, #9, Ord(GConfig.Bia.Adaptive), #9,
+    GConfig.CloudWeight:0:6, #9, BiaVariantSpecifications, #9,
+    Ord(GConfig.Bia.Adaptive), #9,
     GConfig.Bia.InitialEnergy:0:6, #9, GConfig.Bia.ByteCost:0:6, #9,
     GConfig.Bia.RechargeDecay:0:6, #9,
     StopModeName(AExplore), #9, ModeName(AMode), #9,
@@ -731,7 +991,8 @@ begin
     VoteValues(ATrace, 4), #9, TraceNewCount(ATrace, False), #9,
     TraceNewCount(ATrace, True), #9, VoteValues(ATrace, 5), #9,
     VoteValues(ATrace, 6), #9, VoteValues(ATrace, 7), #9,
-    VoteValues(ATrace, 8));
+    VoteValues(ATrace, 8), #9, VoteValues(ATrace, 9), #9,
+    VoteTrustTrials(ATrace));
 end;
 
 procedure RunOne(const AReader: TArgoStore; const APrompt: RawByteString;
@@ -908,6 +1169,211 @@ begin
   end;
 end;
 
+function SplitHexFields(const ALine: RawByteString): THexFields;
+var
+  LField: Integer;
+  LIndex: Integer;
+  LStart: Integer;
+begin
+  Result := nil;
+  SetLength(Result, 1);
+  LField := 0;
+  LStart := 1;
+  for LIndex := 1 to Length(ALine) do
+  begin
+    if ALine[LIndex] = #9 then
+    begin
+      Result[LField] := String(Copy(ALine, LStart, LIndex - LStart));
+      Inc(LField);
+      if LField > MaximumHistoryFrames + 1 then
+      begin
+        raise EReadError.Create('Too many history frames');
+      end;
+      SetLength(Result, LField + 1);
+      LStart := LIndex + 1;
+    end;
+  end;
+  Result[LField] := String(Copy(ALine, LStart, MaxInt));
+end;
+
+procedure FeedRawSource(const APath: String;
+  const AGeneration: TGenerationOptions; const APolicy: TStopPolicy;
+  const ALearner: TTrustLearner; out AOptions: TTrustFeedOptions;
+  out AStats: TTrustFeedStats);
+var
+  LSources: array of TLearningSource;
+begin
+  AOptions := DefaultTrustFeedOptions;
+  if ArgumentValue('--prompt-bytes') <> '' then
+  begin
+    AOptions.PromptBytes := ParseBoundedInteger(
+      ArgumentValue('--prompt-bytes'), 'prompt bytes', 1,
+      16 * 1024 * 1024);
+  end;
+  if ArgumentValue('--lookahead') <> '' then
+  begin
+    AOptions.LookaheadBytes := ParseBoundedInteger(
+      ArgumentValue('--lookahead'), 'lookahead bytes', 1,
+      16 * 1024 * 1024);
+  end;
+  if ArgumentValue('--stride') <> '' then
+  begin
+    AOptions.Stride := ParseBoundedInteger(
+      ArgumentValue('--stride'), 'stride', 1, 16 * 1024 * 1024);
+  end;
+  if ArgumentValue('--examples') <> '' then
+  begin
+    AOptions.MaxExamples := ParsePositiveInt64(
+      ArgumentValue('--examples'), 'examples');
+  end;
+  SetLength(LSources, 1);
+  LSources[0].ContentId := 'source-0';
+  LSources[0].Selected := True;
+  LSources[0].Stream := TFileStream.Create(APath,
+    fmOpenRead or fmShareDenyWrite);
+  try
+    FeedTrustSources(LSources, AOptions, AGeneration, APolicy, ALearner,
+      AStats);
+  finally
+    LSources[0].Stream.Free;
+    LSources[0].Stream := nil;
+  end;
+end;
+
+procedure RunLearning(const AReader: TArgoStore; const AFramesPath,
+  AGraphPath: String; const AMode: TEvalMode);
+var
+  LExpected: RawByteString;
+  LFeedOptions: TTrustFeedOptions;
+  LFeedStats: TTrustFeedStats;
+  LFields: THexFields;
+  LHistory: TMuseSpans;
+  LIndex: Integer;
+  LInput: TFileStream;
+  LLearner: TTrustLearner;
+  LLine: RawByteString;
+  LLineNumber: Int64;
+  LOptions: TGenerationOptions;
+  LPolicy: TStopPolicy;
+  LPriorEdges: Integer;
+  LPrompt: RawByteString;
+  LReader: TBoundedLineReader;
+  LSnapshot: ITrustGraph;
+  LSourceMode: Boolean;
+begin
+  if SameFileName(ExpandFileName(AFramesPath), ExpandFileName(AGraphPath)) then
+  begin
+    raise EArgumentException.Create(
+      'The new trust graph must not replace its frame input');
+  end;
+  if HasArgument('--trust') and SameFileName(
+      ExpandFileName(ArgumentValue('--trust')), ExpandFileName(AGraphPath)) then
+  begin
+    raise EArgumentException.Create(
+      'The new trust graph must not replace its prior graph');
+  end;
+  LOptions := ModeOptions(AMode);
+  LPolicy := MakeStopPolicy(tpBlend, False, False);
+  LPriorEdges := 0;
+  if GTrust <> nil then
+  begin
+    LPriorEdges := GTrust.EdgeCount;
+  end;
+  LLearner := TTrustLearner.Create(AReader, GTrust);
+  try
+    LFeedStats := Default(TTrustFeedStats);
+    LFeedOptions := Default(TTrustFeedOptions);
+    LSourceMode := HasArgument('--source');
+    if LSourceMode then
+    begin
+      FeedRawSource(AFramesPath, LOptions, LPolicy, LLearner,
+        LFeedOptions, LFeedStats);
+    end
+    else
+    begin
+      LInput := TFileStream.Create(AFramesPath,
+        fmOpenRead or fmShareDenyWrite);
+      try
+        LReader := TBoundedLineReader.Create(LInput);
+        try
+          LLineNumber := 0;
+          while LReader.ReadLine(LLine) do
+          begin
+            Inc(LLineNumber);
+            try
+              LFields := SplitHexFields(LLine);
+              if Length(LFields) < 2 then
+              begin
+                raise EReadError.Create(
+                  'Expected prompt and expected-reply fields');
+              end;
+              LPrompt := ParseHex(LFields[0]);
+              LExpected := ParseHex(LFields[1]);
+              SetLength(LHistory, Length(LFields) - 2);
+              for LIndex := 2 to High(LFields) do
+              begin
+                LHistory[LIndex - 2] := ParseHex(LFields[LIndex]);
+              end;
+              LLearner.LearnFrame(LPrompt, LExpected, LHistory, LOptions,
+                LPolicy);
+            except
+              on LException: Exception do
+              begin
+                raise EReadError.Create('Frame line ' +
+                  IntToStr(LLineNumber) + ': ' + LException.Message);
+              end;
+            end;
+          end;
+        finally
+          LReader.Free;
+        end;
+      finally
+        LInput.Free;
+      end;
+    end;
+    if LLearner.Frames = 0 then
+    begin
+      raise EReadError.Create('No trust-learning frames were supplied');
+    end;
+    if LLearner.Decisions = 0 then
+    begin
+      raise EReadError.Create(
+        'No trust decisions were learned; no graph was written');
+    end;
+    LSnapshot := LLearner.Snapshot;
+    CheckTrustRevision(LSnapshot, AReader.ModelId, AReader.Revision);
+    SaveTrustGraph(AGraphPath, LSnapshot);
+    WriteLn('trust-learn model=', AReader.ModelId,
+      ' revision=', AReader.Revision,
+      ' prior=', Ord(GTrust <> nil),
+      ' prior-edges=', LPriorEdges,
+      ' source=', Ord(LSourceMode),
+      ' prompt-bytes=', LFeedOptions.PromptBytes,
+      ' lookahead=', LFeedOptions.LookaheadBytes,
+      ' stride=', LFeedOptions.Stride,
+      ' max-examples=', LFeedOptions.MaxExamples,
+      ' mode=', ModeName(AMode),
+      ' learned-weight=', GConfig.LearnedWeight:0:6,
+      ' bia-weight=', GConfig.BiaWeight:0:6,
+      ' cloud-weight=', GConfig.CloudWeight:0:6,
+      ' bia-variants=', BiaVariantSpecifications,
+      ' adaptive=', Ord(GConfig.Bia.Adaptive),
+      ' frames=', LLearner.Frames,
+      ' decisions=', LLearner.Decisions,
+      ' gaps=', LLearner.Gaps,
+      ' skipped=', LLearner.Skipped,
+      ' selected-sources=', LFeedStats.SelectedSources,
+      ' source-bytes=', LFeedStats.BytesRead,
+      ' examples=', LFeedStats.Examples,
+      ' end-labels=', LFeedStats.EndLabels,
+      ' censored-labels=', LFeedStats.CensoredLabels,
+      ' edges=', LSnapshot.EdgeCount,
+      ' graph=', ExpandFileName(AGraphPath));
+  finally
+    LLearner.Free;
+  end;
+end;
+
 procedure ShowUsage;
 begin
   WriteLn('Usage:');
@@ -917,10 +1383,20 @@ begin
   WriteLn('    [--cloud-mode islands-only|cloud-hints|cloud-scoring|cloud-wfc|cloud-wfc-spatial]');
   WriteLn('    [--explore] [--validate]');
   WriteLn('    [--weights LEARNED,BIA,CLOUD] [--initial-energy N] [--byte-cost N] [--decay N]');
-  WriteLn('    [--fixed-power]');
+  WriteLn('    [--bia-variant INITIAL_ENERGY,BYTE_COST,DECAY,WEIGHT]...');
+  WriteLn('    [--fixed-power] [--trust TRUST_GRAPH]');
   WriteLn('  muse.stoptrial eval ARGO_ROOT REVISION PREPARED_5M_SLICE OUTPUT_TSV');
   WriteLn('    [--explore] [--fixed-power] [--weights LEARNED,BIA,CLOUD]');
   WriteLn('    [--initial-energy N] [--byte-cost N] [--decay N]');
+  WriteLn('    [--bia-variant INITIAL_ENERGY,BYTE_COST,DECAY,WEIGHT]...');
+  WriteLn('    [--trust TRUST_GRAPH]');
+  WriteLn('  muse.stoptrial learn ARGO_ROOT REVISION FRAMES_TSV NEW_GRAPH');
+  WriteLn('    [--trust PRIOR_GRAPH] [--cloud-mode MODE] [--fixed-power]');
+  WriteLn('    [--weights LEARNED,BIA,CLOUD] [--initial-energy N]');
+  WriteLn('    [--byte-cost N] [--decay N]');
+  WriteLn('    [--bia-variant INITIAL_ENERGY,BYTE_COST,DECAY,WEIGHT]...');
+  WriteLn('    [--source [--prompt-bytes N] [--lookahead N] [--stride N]');
+  WriteLn('      [--examples N]]');
 end;
 
 procedure Main;
@@ -930,6 +1406,7 @@ var
   LHistory: TMuseSpans;
   LMode: TEvalMode;
   LPolicy: TTrialPolicy;
+  LPreflight: TStopPolicy;
   LPrompt: RawByteString;
   LReader: TArgoStore;
 begin
@@ -938,7 +1415,8 @@ begin
     ShowUsage;
     Halt(2);
   end;
-  if (ParamStr(1) <> 'prompt') and (ParamStr(1) <> 'eval') then
+  if (ParamStr(1) <> 'prompt') and (ParamStr(1) <> 'eval') and
+      (ParamStr(1) <> 'learn') then
   begin
     ShowUsage;
     Halt(2);
@@ -950,21 +1428,45 @@ begin
   end;
   CheckArguments;
   LoadConfiguration;
+  LPreflight := MakeStopPolicy(tpBlend, False, False);
+  if LPreflight.Count = 0 then
+  begin
+    raise EArgumentException.Create('Blend has no stopping providers');
+  end;
   LReader := TArgoStore.Create(ParamStr(2), ParamStr(3), 512);
   try
     if LReader.OpenStatus <> rsReady then
     begin
       raise EReadError.Create('Cannot open revision: ' + LReader.LastError);
     end;
-    if ((ParamStr(1) = 'eval') or HasArgument('--validate')) and
+    if ((ParamStr(1) = 'eval') or (ParamStr(1) = 'learn') or
+      HasArgument('--validate')) and
       (LReader.FullValidation(LError) <> rsReady) then
     begin
       raise EReadError.Create('Revision validation failed: ' + LError);
+    end;
+    GTrust := nil;
+    if HasArgument('--trust') then
+    begin
+      GTrust := OpenTrustGraph(ArgumentValue('--trust'));
+      CheckTrustRevision(GTrust, LReader.ModelId, LReader.Revision);
     end;
     LExplore := HasArgument('--explore');
     if ParamStr(1) = 'eval' then
     begin
       RunEvaluation(LReader, ParamStr(4), ParamStr(5), LExplore);
+    end
+    else if ParamStr(1) = 'learn' then
+    begin
+      if ArgumentValue('--cloud-mode') = '' then
+      begin
+        LMode := emIslandsOnly;
+      end
+      else
+      begin
+        LMode := ParseMode(ArgumentValue('--cloud-mode'));
+      end;
+      RunLearning(LReader, ParamStr(4), ParamStr(5), LMode);
     end
     else
     begin

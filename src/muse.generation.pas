@@ -100,6 +100,7 @@ uses
   muse.clouds,
   muse.evaluation,
   muse.topology,
+  muse.trust,
   muse.internal.collapse;
 
 function DefaultGenerationOptions: TGenerationOptions;
@@ -1229,6 +1230,7 @@ var
     LStepClouds: TCloudLookupLimits;
     LStep: TStopStep;
     LParentStates: TStopStates;
+    LResolvedTrust: TStopTrust;
 
     procedure Offer(const AChoice: TPrediction);
     var
@@ -1251,7 +1253,7 @@ var
       begin
         Inc(ATrace.Proposals);
         EvaluateStopping(APolicy, LStep, LParentStates, LStopPath.States,
-          LStopPath.Decision);
+          LStopPath.Decision, LResolvedTrust);
       end
       else
       begin
@@ -1312,6 +1314,13 @@ var
       LStep.AtlasIslands := LAtlasIslands;
       LStep.AtlasClouds := LAtlasClouds;
       LStep.History := AHistory;
+      if (APolicy.Trust <> nil) or APolicy.CaptureRegions then
+      begin
+        LStep.Regions := TrustRegions(LActive, Length(APrompt));
+        { Siblings have identical input evidence. Resolve the disk-backed
+          weights once for this prefix, before any of their votes. }
+        LResolvedTrust := ResolveStopTrust(APolicy, LStep.Regions);
+      end;
       if AParent >= 0 then
       begin
         LStep.Prefix := LPaths[AParent].Text;
@@ -1385,6 +1394,11 @@ begin
   Result := Default(TReplyGraph);
   Result.ModelId := AReader.ModelId;
   Result.Revision := AReader.Revision;
+  if APolicy.Trust <> nil then
+  begin
+    CheckTrustRevision(APolicy.Trust, Result.ModelId, Result.Revision);
+    CheckTrustProviders(APolicy);
+  end;
   Result.Diagnostics.ReadStatus := rsReady;
   Result.Uncertainty := 1;
   LCache := Default(TExplorationCache);
