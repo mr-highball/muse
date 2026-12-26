@@ -24,6 +24,7 @@ uses
   muse.model,
   muse.revisions,
   muse.service,
+  muse.service.themis,
   muse.service.store;
 
 const
@@ -153,6 +154,16 @@ type
     procedure HandleCancelLearningJob(
       const ARequest: TFPHTTPConnectionRequest;
       const AResponse: TFPHTTPConnectionResponse; const AJobId: String);
+    procedure HandleStartThemisPretrain(
+      const ARequest: TFPHTTPConnectionRequest;
+      const AResponse: TFPHTTPConnectionResponse);
+    procedure HandleStartThemisLearn(
+      const ARequest: TFPHTTPConnectionRequest;
+      const AResponse: TFPHTTPConnectionResponse);
+    procedure HandleGetThemisJob(const ARequest: TFPHTTPConnectionRequest;
+      const AResponse: TFPHTTPConnectionResponse; const AJobId: String);
+    procedure HandleGetThemisProfile(const ARequest: TFPHTTPConnectionRequest;
+      const AResponse: TFPHTTPConnectionResponse; const AProfileId: String);
     procedure HandleListModelRevisions(
       const ARequest: TFPHTTPConnectionRequest;
       const AResponse: TFPHTTPConnectionResponse; const AModelId: String);
@@ -1746,6 +1757,77 @@ begin
   Result.Add('error_message', AJob.ErrorMessage);
   Result.Add('created_utc', AJob.CreatedUtc);
   Result.Add('finished_utc', AJob.FinishedUtc);
+end;
+
+function ThemisJobToJson(const AJob: TServiceThemisJob): TJSONObject;
+begin
+  Result := TJSONObject.Create;
+  Result.Add('job_id', AJob.JobId);
+  Result.Add('request_id', AJob.RequestId);
+  Result.Add('kind', ThemisAdminKindName(AJob.Kind));
+  Result.Add('model_id', AJob.ModelId);
+  Result.Add('collection_id', AJob.CollectionId);
+  Result.Add('contribution_id', AJob.ContributionId);
+  Result.Add('content_id', AJob.ContentId);
+  Result.Add('profile_id', AJob.ProfileId);
+  Result.Add('frozen_digest', AJob.FrozenDigest);
+  Result.Add('graph_id', AJob.GraphId);
+  Result.Add('status', ThemisAdminStatusName(AJob.Status));
+  Result.Add('job_status', ThemisAdminStatusName(AJob.Status));
+  Result.Add('phase', AJob.Phase);
+  Result.Add('progress_done', AJob.ProgressDone);
+  Result.Add('progress_total', AJob.ProgressTotal);
+  Result.Add('bytes', AJob.Bytes);
+  Result.Add('pairs', AJob.Pairs);
+  Result.Add('bits', AJob.Bits);
+  Result.Add('examples', AJob.Examples);
+  Result.Add('source_hash', AJob.Stats.SourceHash);
+  Result.Add('observed', AJob.Stats.Observed);
+  Result.Add('reinforced', AJob.Stats.Reinforced);
+  Result.Add('windows', AJob.Stats.Windows);
+  Result.Add('wins', AJob.Stats.Wins);
+  Result.Add('ties', AJob.Stats.Ties);
+  Result.Add('trials', AJob.Stats.Trials);
+  Result.Add('held_wins', AJob.Stats.HeldWins);
+  Result.Add('held_ties', AJob.Stats.HeldTies);
+  Result.Add('held_trials', AJob.Stats.HeldTrials);
+  Result.Add('error', AJob.ErrorMessage);
+  Result.Add('error_message', AJob.ErrorMessage);
+  Result.Add('created_utc', AJob.CreatedUtc);
+  Result.Add('finished_utc', AJob.FinishedUtc);
+end;
+
+function ThemisProfileToJson(
+  const AProfile: TServiceThemisProfile): TJSONObject;
+var
+  LArray: TJSONArray;
+  LIndex: Integer;
+  LWeight: TJSONObject;
+begin
+  Result := TJSONObject.Create;
+  Result.Add('profile_id', AProfile.ProfileId);
+  Result.Add('frozen_digest', AProfile.FrozenDigest);
+  Result.Add('model_id', AProfile.ModelId);
+  Result.Add('source_content_id', AProfile.SourceContentId);
+  Result.Add('source_hash', AProfile.Stats.SourceHash);
+  Result.Add('wins', AProfile.Stats.Wins);
+  Result.Add('ties', AProfile.Stats.Ties);
+  Result.Add('trials', AProfile.Stats.Trials);
+  Result.Add('held_wins', AProfile.Stats.HeldWins);
+  Result.Add('held_ties', AProfile.Stats.HeldTies);
+  Result.Add('held_trials', AProfile.Stats.HeldTrials);
+  Result.Add('updates', Int64(AProfile.Updates));
+  LArray := TJSONArray.Create;
+  for LIndex := 0 to High(AProfile.Weights) do
+  begin
+    LWeight := TJSONObject.Create;
+    LWeight.Add('id', AProfile.Weights[LIndex].Id);
+    LWeight.Add('count', Int64(AProfile.Weights[LIndex].Count));
+    LWeight.Add('center', AProfile.Weights[LIndex].Center);
+    LWeight.Add('weight', AProfile.Weights[LIndex].Weight);
+    LArray.Add(LWeight);
+  end;
+  Result.Add('weights', LArray);
 end;
 
 function JsonToJob(const AObj: TJSONObject;
@@ -4698,6 +4780,167 @@ begin
   end;
 end;
 
+procedure TMuseServiceHttpHandler.HandleStartThemisPretrain(
+  const ARequest: TFPHTTPConnectionRequest;
+  const AResponse: TFPHTTPConnectionResponse);
+var
+  LBody: TJSONObject;
+  LBodyObject: TObject;
+  LError: String;
+  LJob: TServiceThemisJob;
+  LResponse: TJSONObject;
+  LStatus: TServiceStatus;
+  LToken: String;
+begin
+  if not ParseBodyObject(ARequest, AResponse, LBodyObject) then Exit;
+  LBody := TJSONObject(LBodyObject);
+  try
+    LToken := ExtractBearerToken(ARequest.Authorization);
+    FLock.Acquire;
+    try
+      LStatus := FService.StartThemisPretrain(LToken,
+        JsonOptString(LBody, 'request_id', ''),
+        JsonOptString(LBody, 'model_id', ''),
+        JsonOptString(LBody, 'collection_id', ''),
+        JsonOptString(LBody, 'contribution_id', ''),
+        JsonOptInt64(LBody, 'bytes', 0), JsonOptInt(LBody, 'pairs', 0),
+        JsonOptBool(LBody, 'examples', False), LJob, LError);
+    finally
+      FLock.Release;
+    end;
+    if LStatus <> ssOk then
+    begin
+      SendError(AResponse, LStatus, LError);
+      Exit;
+    end;
+    LResponse := TJSONObject.Create;
+    try
+      LResponse.Add('status', ServiceStatusName(LStatus));
+      LResponse.Add('error', '');
+      LResponse.Add('job', ThemisJobToJson(LJob));
+      SendJson(AResponse, 200, LResponse.AsJSON);
+    finally
+      LResponse.Free;
+    end;
+  finally
+    LBody.Free;
+  end;
+end;
+
+procedure TMuseServiceHttpHandler.HandleStartThemisLearn(
+  const ARequest: TFPHTTPConnectionRequest;
+  const AResponse: TFPHTTPConnectionResponse);
+var
+  LBody: TJSONObject;
+  LBodyObject: TObject;
+  LError: String;
+  LJob: TServiceThemisJob;
+  LResponse: TJSONObject;
+  LStatus: TServiceStatus;
+  LToken: String;
+begin
+  if not ParseBodyObject(ARequest, AResponse, LBodyObject) then Exit;
+  LBody := TJSONObject(LBodyObject);
+  try
+    LToken := ExtractBearerToken(ARequest.Authorization);
+    FLock.Acquire;
+    try
+      LStatus := FService.StartThemisLearn(LToken,
+        JsonOptString(LBody, 'request_id', ''),
+        JsonOptString(LBody, 'model_id', ''),
+        JsonOptString(LBody, 'collection_id', ''),
+        JsonOptString(LBody, 'contribution_id', ''),
+        JsonOptString(LBody, 'profile_id', ''),
+        JsonOptInt64(LBody, 'bytes', 0), JsonOptInt(LBody, 'bits', 20),
+        LJob, LError);
+    finally
+      FLock.Release;
+    end;
+    if LStatus <> ssOk then
+    begin
+      SendError(AResponse, LStatus, LError);
+      Exit;
+    end;
+    LResponse := TJSONObject.Create;
+    try
+      LResponse.Add('status', ServiceStatusName(LStatus));
+      LResponse.Add('error', '');
+      LResponse.Add('job', ThemisJobToJson(LJob));
+      SendJson(AResponse, 200, LResponse.AsJSON);
+    finally
+      LResponse.Free;
+    end;
+  finally
+    LBody.Free;
+  end;
+end;
+
+procedure TMuseServiceHttpHandler.HandleGetThemisJob(
+  const ARequest: TFPHTTPConnectionRequest;
+  const AResponse: TFPHTTPConnectionResponse; const AJobId: String);
+var
+  LError: String;
+  LJob: TServiceThemisJob;
+  LResponse: TJSONObject;
+  LStatus: TServiceStatus;
+  LToken: String;
+begin
+  LToken := ExtractBearerToken(ARequest.Authorization);
+  FLock.Acquire;
+  try
+    LStatus := FService.GetThemisJob(LToken, AJobId, LJob, LError);
+  finally
+    FLock.Release;
+  end;
+  if LStatus <> ssOk then
+  begin
+    SendError(AResponse, LStatus, LError);
+    Exit;
+  end;
+  LResponse := TJSONObject.Create;
+  try
+    LResponse.Add('status', ServiceStatusName(LStatus));
+    LResponse.Add('error', '');
+    LResponse.Add('job', ThemisJobToJson(LJob));
+    SendJson(AResponse, 200, LResponse.AsJSON);
+  finally
+    LResponse.Free;
+  end;
+end;
+
+procedure TMuseServiceHttpHandler.HandleGetThemisProfile(
+  const ARequest: TFPHTTPConnectionRequest;
+  const AResponse: TFPHTTPConnectionResponse; const AProfileId: String);
+var
+  LError: String;
+  LProfile: TServiceThemisProfile;
+  LResponse: TJSONObject;
+  LStatus: TServiceStatus;
+  LToken: String;
+begin
+  LToken := ExtractBearerToken(ARequest.Authorization);
+  FLock.Acquire;
+  try
+    LStatus := FService.GetThemisProfile(LToken, AProfileId, LProfile, LError);
+  finally
+    FLock.Release;
+  end;
+  if LStatus <> ssOk then
+  begin
+    SendError(AResponse, LStatus, LError);
+    Exit;
+  end;
+  LResponse := TJSONObject.Create;
+  try
+    LResponse.Add('status', ServiceStatusName(LStatus));
+    LResponse.Add('error', '');
+    LResponse.Add('profile', ThemisProfileToJson(LProfile));
+    SendJson(AResponse, 200, LResponse.AsJSON);
+  finally
+    LResponse.Free;
+  end;
+end;
+
 procedure TMuseServiceHttpHandler.HandleListLearningJobs(
   const ARequest: TFPHTTPConnectionRequest;
   const AResponse: TFPHTTPConnectionResponse);
@@ -5412,6 +5655,16 @@ begin
     begin
       HandleListSelections(ARequest, AResponse);
     end
+    else if (LMethod = 'POST') and
+        (LPath = '/v1/admin/themis/pretrain') then
+    begin
+      HandleStartThemisPretrain(ARequest, AResponse);
+    end
+    else if (LMethod = 'POST') and
+        (LPath = '/v1/admin/themis/learn') then
+    begin
+      HandleStartThemisLearn(ARequest, AResponse);
+    end
     else if (LMethod = 'POST') and (LPath = '/v1/admin/jobs') then
     begin
       HandleStartLearningJob(ARequest, AResponse);
@@ -5486,6 +5739,18 @@ begin
           (LSegs[3] = 'checkpoint') then
       begin
         HandleExportTurnCheckpointGet(ARequest, AResponse, LSegs[2]);
+      end
+      else if (Length(LSegs) = 5) and (LSegs[0] = 'v1') and
+          (LSegs[1] = 'admin') and (LSegs[2] = 'themis') and
+          (LSegs[3] = 'jobs') and (LMethod = 'GET') then
+      begin
+        HandleGetThemisJob(ARequest, AResponse, LSegs[4]);
+      end
+      else if (Length(LSegs) = 5) and (LSegs[0] = 'v1') and
+          (LSegs[1] = 'admin') and (LSegs[2] = 'themis') and
+          (LSegs[3] = 'profiles') and (LMethod = 'GET') then
+      begin
+        HandleGetThemisProfile(ARequest, AResponse, LSegs[4]);
       end
       else if (Length(LSegs) = 4) and (LSegs[0] = 'v1') and
           (LSegs[1] = 'admin') and (LSegs[2] = 'collections') and

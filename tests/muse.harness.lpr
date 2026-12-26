@@ -112,7 +112,9 @@ end;
 
 function HarnessTestPort(const AOffset: Integer): Word;
 begin
-  Result := Word(46000 + (GetProcessID mod 1400) * 10 + AOffset);
+  { Stay below Windows' default dynamic client range. A listener in that
+    range can fail even when no process appears to own the selected port. }
+  Result := Word(22000 + (GetProcessID mod 1000) * 10 + AOffset);
 end;
 
 function BuildBytes267Fixture: TBytes;
@@ -135,6 +137,122 @@ begin
   end;
   Check(ArgoSha256(Result) = CExpectedBytes267Sha256,
     '267-byte fixture digest mismatch');
+end;
+
+function BuildThemisFixture: TBytes;
+var
+  LBlock: Integer;
+  LIndex: Integer;
+begin
+  Result := nil;
+  SetLength(Result, 32 * 1024);
+  for LIndex := 0 to High(Result) do
+  begin
+    LBlock := (LIndex div 64) mod 16;
+    Result[LIndex] := Byte(((LIndex mod 64) * 3 + LBlock * 17 +
+      (LIndex div 4096)) mod 256);
+  end;
+end;
+
+function JsonFieldStart(const ABody, AName: String;
+  out APosition: Integer): Boolean;
+var
+  LNeedle: String;
+begin
+  LNeedle := '"' + AName + '"';
+  APosition := Pos(LNeedle, ABody);
+  if APosition = 0 then
+  begin
+    Exit(False);
+  end;
+  Inc(APosition, Length(LNeedle));
+  while (APosition <= Length(ABody)) and (ABody[APosition] in [' ', #9]) do
+  begin
+    Inc(APosition);
+  end;
+  Result := (APosition <= Length(ABody)) and (ABody[APosition] = ':');
+  if Result then
+  begin
+    Inc(APosition);
+    while (APosition <= Length(ABody)) and (ABody[APosition] in [' ', #9]) do
+    begin
+      Inc(APosition);
+    end;
+  end;
+end;
+
+function JsonStringField(const ABody, AName: String;
+  out AValue: String): Boolean;
+var
+  LPosition: Integer;
+  LStart: Integer;
+begin
+  AValue := '';
+  Result := JsonFieldStart(ABody, AName, LPosition) and
+    (LPosition <= Length(ABody)) and (ABody[LPosition] = '"');
+  if not Result then
+  begin
+    Exit;
+  end;
+  Inc(LPosition);
+  LStart := LPosition;
+  while (LPosition <= Length(ABody)) and (ABody[LPosition] <> '"') do
+  begin
+    { Service-generated identifiers contain no escapes. Reject an escaped
+      value so the harness cannot accidentally compare a partial identifier. }
+    if ABody[LPosition] = '\' then
+    begin
+      Exit(False);
+    end;
+    Inc(LPosition);
+  end;
+  Result := LPosition <= Length(ABody);
+  if Result then
+  begin
+    AValue := Copy(ABody, LStart, LPosition - LStart);
+  end;
+end;
+
+function JsonIntField(const ABody, AName: String; out AValue: Int64): Boolean;
+var
+  LPosition: Integer;
+  LStart: Integer;
+  LText: String;
+begin
+  AValue := 0;
+  Result := JsonFieldStart(ABody, AName, LPosition);
+  if not Result then
+  begin
+    Exit;
+  end;
+  LStart := LPosition;
+  if (LPosition <= Length(ABody)) and (ABody[LPosition] = '-') then
+  begin
+    Inc(LPosition);
+  end;
+  while (LPosition <= Length(ABody)) and (ABody[LPosition] in ['0'..'9']) do
+  begin
+    Inc(LPosition);
+  end;
+  LText := Copy(ABody, LStart, LPosition - LStart);
+  Result := (LText <> '') and TryStrToInt64(LText, AValue);
+end;
+
+function CountText(const AText, APattern: String): Integer;
+var
+  LFound: Integer;
+  LPosition: Integer;
+begin
+  Result := 0;
+  LPosition := 1;
+  repeat
+    LFound := Pos(APattern, AText, LPosition);
+    if LFound > 0 then
+    begin
+      Inc(Result);
+      LPosition := LFound + Length(APattern);
+    end;
+  until LFound = 0;
 end;
 
 function SliceBytes(const AData: TBytes;
@@ -434,6 +552,59 @@ begin
   Result := False;
 end;
 
+function WaitForThemisJob(const AClient: TMuseServiceHttpClient;
+  const AAdminToken, AJobId: String; const ATimeoutMs: Integer;
+  out ABody: String): Boolean;
+var
+  LCode: Integer;
+  LDeadline: QWord;
+  LError: String;
+  LStatus: String;
+begin
+  ABody := '';
+  LDeadline := GetTickCount64 + QWord(ATimeoutMs);
+  repeat
+    Check(AClient.RawJsonRequest('GET', '/v1/admin/themis/jobs/' + AJobId,
+      AAdminToken, '', LCode, ABody, LError) and (LCode = 200),
+      'Themis job poll failed: ' + LError);
+    Check(JsonStringField(ABody, 'job_status', LStatus),
+      'Themis job response omitted status');
+    if (LStatus = 'succeeded') or (LStatus = 'failed') then
+    begin
+      Exit(True);
+    end;
+    Sleep(25);
+  until GetTickCount64 >= LDeadline;
+  Result := False;
+end;
+
+procedure VerifyThemisRestart(const AClient: TMuseServiceHttpClient;
+  const AAdminToken, AProfileId, APretrainJobId, ALearnJobId,
+  AContentId, AGraphId: String);
+var
+  LBody: String;
+  LCode: Integer;
+  LError: String;
+  LValue: String;
+begin
+  Check(AClient.RawJsonRequest('GET', '/v1/admin/themis/profiles/' +
+    AProfileId, AAdminToken, '', LCode, LBody, LError) and (LCode = 200),
+    'Themis profile was not durable across restart: ' + LError);
+  Check(JsonStringField(LBody, 'source_content_id', LValue) and
+    (LValue = AContentId), 'Restarted Themis profile changed source identity');
+  Check(AClient.RawJsonRequest('GET', '/v1/admin/themis/jobs/' +
+    APretrainJobId, AAdminToken, '', LCode, LBody, LError) and
+    (LCode = 200) and JsonStringField(LBody, 'job_status', LValue) and
+    (LValue = 'succeeded'),
+    'Themis pretraining job was not durable across restart');
+  Check(AClient.RawJsonRequest('GET', '/v1/admin/themis/jobs/' +
+    ALearnJobId, AAdminToken, '', LCode, LBody, LError) and
+    (LCode = 200) and JsonStringField(LBody, 'job_status', LValue) and
+    (LValue = 'succeeded') and
+    JsonStringField(LBody, 'graph_id', LValue) and (LValue = AGraphId),
+    'Themis graph job was not durable across restart');
+end;
+
 function FindRevisionInfo(const ARevs: TServiceModelRevisionInfos;
   const ARevisionId: String; out AInfo: TServiceModelRevisionInfo): Boolean;
 var
@@ -682,6 +853,19 @@ var
   LT1: TServiceGenerateResponse;
   LT2: TServiceGenerateResponse;
   LT3: TServiceGenerateResponse;
+  LThemisBody: String;
+  LThemisBytes: TBytes;
+  LThemisContentId: String;
+  LThemisDefault: String;
+  LThemisGraphId: String;
+  LThemisJobId: String;
+  LThemisJobReplayId: String;
+  LThemisLearnJobId: String;
+  LThemisProfileId: String;
+  LThemisDigest: String;
+  LThemisRequest: String;
+  LThemisRevisionCount: Integer;
+  LThemisValue: Int64;
   LTotal: Integer;
   LTurn: TServiceTurnInfo;
   LTurns: TServiceTurnInfos;
@@ -1194,6 +1378,147 @@ begin
       'Frozen selection mutated after collection edit');
     WriteLn('m17-collections-upload-diff=PASS bytes267-sha256=EXACT');
 
+    { Themis uses one trainable collection item and can never consume the
+      reserved evaluation item. Training creates durable profile and graph
+      artifacts without changing the model's published revisions. }
+    LThemisBytes := BuildThemisFixture;
+    Check(UploadChunkedSource(LClient, LAdminToken, LCol.CollectionId,
+      'themis-32k.bin', 'contrib_themis_32k', LThemisBytes,
+      [4096, 8192, 20480], False, LItem) = ssOk,
+      'Themis 32 KiB source upload failed');
+    Check((LItem.ByteLength = 32 * 1024) and not LItem.ReservedForEval,
+      'Themis source was not trainable');
+    LThemisContentId := LItem.ContentId;
+    Check(LClient.ListModelRevisions(LAdminToken, 'alpha', LThemisDefault,
+      LRevs, LError) = ssOk, 'Themis preflight revision list failed');
+    LThemisRevisionCount := Length(LRevs);
+
+    LThemisRequest := '{"request_id":"themis_pretrain_1",' +
+      '"model_id":"alpha","collection_id":"' + LCol.CollectionId +
+      '","contribution_id":"contrib_themis_32k","bytes":32768,' +
+      '"pairs":256,"examples":true}';
+    Check(LClient.RawJsonRequest('POST', '/v1/admin/themis/pretrain',
+      LAliceToken, LThemisRequest, LCode, LThemisBody, LError) and
+      (LCode = 403), 'Ordinary user started Themis pretraining');
+    Check(LClient.RawJsonRequest('POST', '/v1/admin/themis/pretrain',
+      LAdminToken, '{"request_id":"themis_reserved_probe",' +
+      '"model_id":"alpha","collection_id":"' + LCol.CollectionId +
+      '","contribution_id":"contrib_eval_holdout","bytes":8192,"pairs":4}',
+      LCode, LThemisBody, LError) and (LCode = 400),
+      'Themis pretraining accepted reserved evaluation bytes');
+    Check(LClient.RawJsonRequest('POST', '/v1/admin/themis/pretrain',
+      LAdminToken, LThemisRequest, LCode, LThemisBody, LError) and
+      (LCode = 200) and JsonStringField(LThemisBody, 'job_id', LThemisJobId) and
+      (LThemisJobId <> ''), 'Themis pretraining did not return a job');
+    Check(LClient.RawJsonRequest('POST', '/v1/admin/themis/pretrain',
+      LAdminToken, LThemisRequest, LCode, LThemisBody, LError) and
+      (LCode = 200) and
+      JsonStringField(LThemisBody, 'job_id', LThemisJobReplayId) and
+      (LThemisJobReplayId = LThemisJobId),
+      'Themis pretraining request replay created another job');
+    Check(LClient.RawJsonRequest('GET', '/v1/admin/themis/jobs/' +
+      LThemisJobId, LAliceToken, '', LCode, LThemisBody, LError) and
+      (LCode = 403), 'Ordinary user inspected a Themis job');
+    Check(WaitForThemisJob(LClient, LAdminToken, LThemisJobId, 30000,
+      LThemisBody), 'Themis pretraining timed out');
+    Check(JsonStringField(LThemisBody, 'job_status',
+      LThemisJobReplayId) and (LThemisJobReplayId = 'succeeded'),
+      'Themis pretraining failed: ' + LThemisBody);
+    Check(JsonStringField(LThemisBody, 'profile_id', LThemisProfileId) and
+      (LThemisProfileId <> ''), 'Themis job omitted its profile');
+    Check(JsonStringField(LThemisBody, 'frozen_digest', LThemisDigest) and
+      (Length(LThemisDigest) = 64), 'Missing frozen Themis digest');
+    Check(JsonIntField(LThemisBody, 'progress_done', LThemisValue) and
+      (LThemisValue > 0), 'Themis pretraining made no measured progress');
+    Check(LClient.RawJsonRequest('POST', '/v1/admin/themis/pretrain',
+      LAdminToken, LThemisRequest, LCode, LThemisBody, LError) and
+      (LCode = 200) and
+      JsonStringField(LThemisBody, 'job_id', LThemisJobReplayId) and
+      (LThemisJobReplayId = LThemisJobId) and
+      JsonStringField(LThemisBody, 'profile_id', LThemisJobReplayId) and
+      (LThemisJobReplayId = LThemisProfileId),
+      'Completed Themis pretraining did not replay its frozen result');
+
+    Check(LClient.RawJsonRequest('GET', '/v1/admin/themis/profiles/' +
+      LThemisProfileId, LAliceToken, '', LCode, LThemisBody, LError) and
+      (LCode = 403), 'Ordinary user inspected a Themis profile');
+    Check(LClient.RawJsonRequest('GET', '/v1/admin/themis/profiles/' +
+      LThemisProfileId, LAdminToken, '', LCode, LThemisBody, LError) and
+      (LCode = 200), 'Themis profile read failed: ' + LError);
+    Check(JsonStringField(LThemisBody, 'source_content_id',
+      LThemisJobReplayId) and (LThemisJobReplayId = LThemisContentId),
+      'Themis profile source identity changed');
+    Check(JsonIntField(LThemisBody, 'updates', LThemisValue) and
+      (LThemisValue > 0), 'Themis profile had no learned updates');
+    Check(JsonIntField(LThemisBody, 'trials', LThemisValue) and
+      (LThemisValue > 0), 'Themis profile had no fit trials');
+    Check(JsonIntField(LThemisBody, 'held_trials', LThemisValue) and
+      (LThemisValue > 0), 'Themis profile had no held-out trials');
+    Check(JsonStringField(LThemisBody, 'frozen_digest', LThemisJobReplayId) and
+      (LThemisJobReplayId = LThemisDigest), 'Profile digest changed');
+    Check(CountText(LThemisBody, '"id"') >= 100,
+      'Themis profile omitted the broad provider ensemble');
+    Check(LClient.RawJsonRequest('POST', '/v1/admin/themis/pretrain',
+      LAdminToken, StringReplace(LThemisRequest, '"examples":true',
+        '"examples":false', []), LCode, LThemisBody, LError) and
+      (LCode = 409), 'Changed curriculum reused the original training job');
+
+    LThemisRequest := '{"request_id":"themis_learn_1",' +
+      '"model_id":"alpha","collection_id":"' + LCol.CollectionId +
+      '","contribution_id":"contrib_themis_32k","profile_id":"' +
+      LThemisProfileId + '","bytes":32768,"bits":12}';
+    Check(LClient.RawJsonRequest('POST', '/v1/admin/themis/learn',
+      LAdminToken, '{"request_id":"themis_reserved_learn",' +
+      '"model_id":"alpha","collection_id":"' + LCol.CollectionId +
+      '","contribution_id":"contrib_eval_holdout","profile_id":"' +
+      LThemisProfileId + '","bytes":8192,"bits":12}',
+      LCode, LThemisBody, LError) and (LCode = 400),
+      'Themis phase two accepted a reserved evaluation item');
+    Check(LClient.RawJsonRequest('POST', '/v1/admin/themis/learn',
+      LAliceToken, LThemisRequest, LCode, LThemisBody, LError) and
+      (LCode = 403), 'Ordinary user started Themis corpus learning');
+    Check(LClient.RawJsonRequest('POST', '/v1/admin/themis/learn',
+      LAdminToken, LThemisRequest, LCode, LThemisBody, LError) and
+      (LCode = 200) and
+      JsonStringField(LThemisBody, 'job_id', LThemisLearnJobId),
+      'Themis corpus learning did not return a job');
+    Check(LClient.RawJsonRequest('POST', '/v1/admin/themis/learn',
+      LAdminToken, LThemisRequest, LCode, LThemisBody, LError) and
+      (LCode = 200) and
+      JsonStringField(LThemisBody, 'job_id', LThemisJobReplayId) and
+      (LThemisJobReplayId = LThemisLearnJobId),
+      'Themis learning request replay created another job');
+    Check(WaitForThemisJob(LClient, LAdminToken, LThemisLearnJobId, 30000,
+      LThemisBody), 'Themis corpus learning timed out');
+    Check(JsonStringField(LThemisBody, 'job_status',
+      LThemisJobReplayId) and (LThemisJobReplayId = 'succeeded') and
+      JsonStringField(LThemisBody, 'graph_id', LThemisGraphId) and
+      (LThemisGraphId <> ''), 'Themis corpus learning failed: ' + LThemisBody);
+    Check(JsonStringField(LThemisBody, 'frozen_digest', LThemisJobReplayId) and
+      (LThemisJobReplayId = LThemisDigest), 'Phase two changed the judge');
+    Check(JsonIntField(LThemisBody, 'observed', LThemisValue) and
+      (LThemisValue = 32768), 'Themis graph observed count changed');
+    Check(JsonIntField(LThemisBody, 'windows', LThemisValue) and
+      (LThemisValue > 0), 'Themis graph contained no windows');
+    Check(JsonIntField(LThemisBody, 'reinforced', LThemisValue) and
+      (LThemisValue > 0), 'Themis graph reinforced no learned windows');
+    Check(LClient.RawJsonRequest('POST', '/v1/admin/themis/learn',
+      LAdminToken, LThemisRequest, LCode, LThemisBody, LError) and
+      (LCode = 200) and
+      JsonStringField(LThemisBody, 'job_id', LThemisJobReplayId) and
+      (LThemisJobReplayId = LThemisLearnJobId) and
+      JsonStringField(LThemisBody, 'graph_id', LThemisJobReplayId) and
+      (LThemisJobReplayId = LThemisGraphId),
+      'Completed Themis learning did not replay its graph');
+
+    Check(LClient.ListModelRevisions(LAdminToken, 'alpha', LDefRev, LRevs,
+      LError) = ssOk, 'Themis postflight revision list failed');
+    Check((LDefRev = LThemisDefault) and
+      (Length(LRevs) = LThemisRevisionCount),
+      'Themis training automatically deployed a model revision');
+    WriteLn('themis-admin-training=PASS bytes=32768 configurations>=100 ' +
+      'default-unchanged=' + LDefRev);
+
     { 5. M18 Durable learning jobs: incremental, rebuild+clouds, idempotent
          retry, cancellation, holdout exclusion, non-disruptive default. }
     LJobReq := Default(TServiceJobRequest);
@@ -1524,6 +1849,8 @@ begin
         Check(WaitForHealth(LClient, 8000),
           'muse.serviced --web-root failed to become ready');
         VerifyStaticWebRoot(LClient);
+        VerifyThemisRestart(LClient, LAdminToken, LThemisProfileId,
+          LThemisJobId, LThemisLearnJobId, LThemisContentId, LThemisGraphId);
 
         Check(LClient.SearchBranches(LAliceToken, 'Forked', True, LBranches,
           LError) = ssOk, 'Post-restart Alice search failed: ' + LError);
@@ -1576,6 +1903,8 @@ begin
     LClient := TMuseServiceHttpClient.Create(LServer.BaseURL);
     try
       VerifyStaticWebRoot(LClient);
+      VerifyThemisRestart(LClient, LAdminToken, LThemisProfileId,
+        LThemisJobId, LThemisLearnJobId, LThemisContentId, LThemisGraphId);
       Check(LClient.ListModelRevisions(LAdminToken, 'alpha', LDefRev, LRevs,
         LError) = ssOk, 'In-process restart ListModelRevisions failed');
       Check(LDefRev = 'rev2', 'In-process restart default mismatch');

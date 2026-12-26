@@ -40,7 +40,8 @@ native compiler outputs under `build/native/<version>/<cpu>-<os>/`:
 - `browser/muse.browser.ui.pas` — Nyx-composed views for Sign-in / local admin
   bootstrap (M14), simple Chat Home (M14), on-demand Session History drawer
   (M15), Model Switch modal (M16), and Admin-only workspace (Accounts M14,
-  Collections M17, Learning Jobs M18, Releases M19).
+  Collections M17, Learning Jobs M18, Releases M19, Compare Runs and
+  [Themis training](themis.md#train-in-nyx)).
 - `browser/muse.harness.lpr` — `TBrowserApplication` entrypoint wiring
   `TMuseBrowserState`, `TMuseBrowserApi`, and `TMuseBrowserUi`.
 

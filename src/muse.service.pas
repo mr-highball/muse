@@ -21,7 +21,8 @@ uses
   muse.model,
   muse.revisions,
   muse.service.crypto,
-  muse.service.store;
+  muse.service.store,
+  muse.service.themis;
 
 type
   TServiceStatus = (
@@ -189,6 +190,9 @@ type
     CancelBeforeWrite: Boolean;
   end;
 
+  TServiceThemisJob = TThemisAdminJob;
+  TServiceThemisProfile = TThemisAdminProfile;
+
   TServiceRevisionStatus = (
     srsCandidate,
     srsPublished,
@@ -227,6 +231,7 @@ type
     FOwnerLease: TObject;
     FReaderProvider: IMuseServiceReaderProvider;
     FStore: TMuseServiceStore;
+    FThemis: TThemisAdminManager;
     FWorkers: array of TThread;
     FWorkersLock: SyncObjs.TCriticalSection;
     function Authenticate(const AToken: String; out AAccount: TServiceAccount;
@@ -367,6 +372,23 @@ type
     function CancelLearningJob(const AAdminToken, AJobId: String;
       out AJob: TServiceLearningJob; out AError: String): TServiceStatus;
 
+    { Admin Themis training. Artifacts remain inactive until a future
+      explicit deployment operation. }
+    function StartThemisPretrain(const AAdminToken, ARequestId, AModelId,
+      ACollectionId, AContributionId: String; const ABytes: Int64;
+      const APairs: Integer; const AExamples: Boolean;
+      out AJob: TServiceThemisJob;
+      out AError: String): TServiceStatus;
+    function StartThemisLearn(const AAdminToken, ARequestId, AModelId,
+      ACollectionId, AContributionId, AProfileId: String;
+      const ABytes: Int64; const ABits: Integer;
+      out AJob: TServiceThemisJob; out AError: String): TServiceStatus;
+    function GetThemisJob(const AAdminToken, AJobId: String;
+      out AJob: TServiceThemisJob; out AError: String): TServiceStatus;
+    function GetThemisProfile(const AAdminToken, AProfileId: String;
+      out AProfile: TServiceThemisProfile;
+      out AError: String): TServiceStatus;
+
     { Admin release controls & storage maintenance (M13 + M19) }
     function ListModelRevisions(const AAdminToken, AModelId: String;
       out ADefaultRevision: String; out ARevisions: TServiceModelRevisionInfos;
@@ -425,7 +447,7 @@ const
   CMaximumTitleLength = 256;
   CMaximumDisplayNameLength = 256;
   CMaximumReasonLength = 512;
-  CMaximumUploadBytes = 64 * 1024 * 1024;
+  CMaximumUploadBytes = 128 * 1024 * 1024;
 
 {$IFDEF MSWINDOWS}
 type
@@ -1492,6 +1514,7 @@ var
 begin
   inherited Create;
   FStore := TMuseServiceStore.Create(AServiceRoot);
+  FThemis := TThemisAdminManager.Create(FStore.ServiceRoot);
   FWorkers := nil;
   FWorkersLock := SyncObjs.TCriticalSection.Create;
   FOwnerLease := nil;
@@ -1549,6 +1572,7 @@ begin
     LSnapshot[LIndex].Free;
   end;
   FWorkersLock.Free;
+  FThemis.Free;
   FOwnerLease.Free;
   FStore.Free;
   inherited Destroy;
@@ -4297,6 +4321,213 @@ begin
   LStoreStatus := FStore.RequestCancelLearningJob(LJobId, LActive, AJob,
     AError);
   Result := MapStoreError(LStoreStatus);
+end;
+
+function ResolveThemisItem(const AStore: TMuseServiceStore;
+  const AServiceRoot, AModelId, ACollectionId, AContributionId: String;
+  out AItem: TServiceSourceItem; out ABytes: TBytes;
+  out AError: String): TServiceStatus;
+var
+  LCollection: TServiceCollection;
+  LFileStore: TFileRevisionSourceStore;
+  LIndex: Integer;
+  LModel: TServiceModel;
+  LStatus: TServiceStoreStatus;
+begin
+  AItem := Default(TServiceSourceItem);
+  ABytes := nil;
+  LStatus := AStore.FindModel(AModelId, LModel, AError);
+  if LStatus <> sssOk then
+  begin
+    Exit(MapStoreError(LStatus));
+  end;
+  LStatus := AStore.FindCollection(ACollectionId, LCollection, AError);
+  if LStatus <> sssOk then
+  begin
+    Exit(MapStoreError(LStatus));
+  end;
+  if LCollection.ModelId <> AModelId then
+  begin
+    AError := 'Collection does not belong to requested model';
+    Exit(ssIncompatible);
+  end;
+  for LIndex := 0 to High(LCollection.Items) do
+  begin
+    if LCollection.Items[LIndex].ContributionId = AContributionId then
+    begin
+      AItem := LCollection.Items[LIndex];
+      Break;
+    end;
+  end;
+  if AItem.ContributionId = '' then
+  begin
+    AError := 'Collection source item was not found';
+    Exit(ssNotFound);
+  end;
+  if AItem.ReservedForEval then
+  begin
+    AError := 'Evaluation-reserved source cannot train Themis';
+    Exit(ssInvalidRequest);
+  end;
+  LFileStore := TFileRevisionSourceStore.Create(
+    ModelCollectionSourcesDir(AServiceRoot, LModel));
+  try
+    if not LFileStore.Read(AItem.ContentId, ABytes, AError) or
+        (Int64(Length(ABytes)) <> AItem.ByteLength) then
+    begin
+      AError := 'Collection source payload is missing or damaged';
+      Exit(ssDamaged);
+    end;
+  finally
+    LFileStore.Free;
+  end;
+  Result := ssOk;
+end;
+
+function TMuseService.StartThemisPretrain(const AAdminToken, ARequestId,
+  AModelId, ACollectionId, AContributionId: String; const ABytes: Int64;
+  const APairs: Integer; const AExamples: Boolean;
+  out AJob: TServiceThemisJob;
+  out AError: String): TServiceStatus;
+var
+  LAdmin: TServiceAccount;
+  LConflict: String;
+  LData: TBytes;
+  LItem: TServiceSourceItem;
+begin
+  AJob := Default(TServiceThemisJob);
+  Result := AuthenticateAdmin(AAdminToken, LAdmin, AError);
+  if Result <> ssOk then
+  begin
+    Exit;
+  end;
+  if not IsArgoIdentifier(ARequestId) or not IsArgoIdentifier(AModelId) or
+      not IsArgoIdentifier(ACollectionId) or
+      not IsArgoIdentifier(AContributionId) or (ABytes < 8192) or
+      (ABytes > 64 * 1024 * 1024) or (APairs < 1) or
+      (APairs > 1000000) or (APairs > ABytes div 8) then
+  begin
+    AError := 'Invalid Themis pretraining request';
+    Exit(ssInvalidRequest);
+  end;
+  Result := ResolveThemisItem(FStore, FStore.ServiceRoot, AModelId,
+    ACollectionId, AContributionId, LItem, LData, AError);
+  if Result <> ssOk then
+  begin
+    Exit;
+  end;
+  if ABytes > Length(LData) then
+  begin
+    AError := 'Requested bytes exceed selected collection item';
+    Exit(ssInvalidRequest);
+  end;
+  if not FThemis.StartPretrain(ARequestId, AModelId, ACollectionId,
+      AContributionId, LItem.ContentId, LData, ABytes, APairs, AExamples,
+      AJob, LConflict, AError) then
+  begin
+    if LConflict <> '' then
+    begin
+      AError := LConflict;
+      Exit(ssConflict);
+    end;
+    Exit(ssInternalError);
+  end;
+  Result := ssOk;
+end;
+
+function TMuseService.StartThemisLearn(const AAdminToken, ARequestId,
+  AModelId, ACollectionId, AContributionId, AProfileId: String;
+  const ABytes: Int64; const ABits: Integer; out AJob: TServiceThemisJob;
+  out AError: String): TServiceStatus;
+var
+  LAdmin: TServiceAccount;
+  LConflict: String;
+  LData: TBytes;
+  LItem: TServiceSourceItem;
+begin
+  AJob := Default(TServiceThemisJob);
+  Result := AuthenticateAdmin(AAdminToken, LAdmin, AError);
+  if Result <> ssOk then
+  begin
+    Exit;
+  end;
+  if not IsArgoIdentifier(ARequestId) or not IsArgoIdentifier(AModelId) or
+      not IsArgoIdentifier(ACollectionId) or
+      not IsArgoIdentifier(AContributionId) or
+      not IsArgoIdentifier(AProfileId) or (ABytes < 8192) or
+      (ABits < 12) or (ABits > 21) then
+  begin
+    AError := 'Invalid Themis phase-two request';
+    Exit(ssInvalidRequest);
+  end;
+  Result := ResolveThemisItem(FStore, FStore.ServiceRoot, AModelId,
+    ACollectionId, AContributionId, LItem, LData, AError);
+  if Result <> ssOk then
+  begin
+    Exit;
+  end;
+  if ABytes > Length(LData) then
+  begin
+    AError := 'Requested bytes exceed selected collection item';
+    Exit(ssInvalidRequest);
+  end;
+  if not FThemis.StartLearn(ARequestId, AModelId, ACollectionId,
+      AContributionId, LItem.ContentId, AProfileId, LData, ABytes, ABits,
+      AJob, LConflict, AError) then
+  begin
+    if LConflict <> '' then
+    begin
+      AError := LConflict;
+      Exit(ssConflict);
+    end;
+    if Pos('not found', LowerCase(AError)) > 0 then
+    begin
+      Exit(ssNotFound);
+    end;
+    Exit(ssInternalError);
+  end;
+  Result := ssOk;
+end;
+
+function TMuseService.GetThemisJob(const AAdminToken, AJobId: String;
+  out AJob: TServiceThemisJob; out AError: String): TServiceStatus;
+var
+  LAdmin: TServiceAccount;
+begin
+  AJob := Default(TServiceThemisJob);
+  Result := AuthenticateAdmin(AAdminToken, LAdmin, AError);
+  if Result <> ssOk then Exit;
+  if not IsArgoIdentifier(AJobId) then
+  begin
+    AError := 'Invalid Themis job ID';
+    Exit(ssInvalidRequest);
+  end;
+  if not FThemis.GetJob(AJobId, AJob) then
+  begin
+    AError := 'Themis job was not found';
+    Exit(ssNotFound);
+  end;
+  Result := ssOk;
+end;
+
+function TMuseService.GetThemisProfile(const AAdminToken, AProfileId: String;
+  out AProfile: TServiceThemisProfile; out AError: String): TServiceStatus;
+var
+  LAdmin: TServiceAccount;
+begin
+  AProfile := Default(TServiceThemisProfile);
+  Result := AuthenticateAdmin(AAdminToken, LAdmin, AError);
+  if Result <> ssOk then Exit;
+  if not IsArgoIdentifier(AProfileId) then
+  begin
+    AError := 'Invalid Themis profile ID';
+    Exit(ssInvalidRequest);
+  end;
+  if not FThemis.GetProfile(AProfileId, AProfile, AError) then
+  begin
+    Exit(ssNotFound);
+  end;
+  Result := ssOk;
 end;
 
 { M19 Admin Release Controls }

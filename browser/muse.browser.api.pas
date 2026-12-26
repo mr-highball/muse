@@ -22,6 +22,51 @@ const
   MuseProtocolVersionValue = '1';
 
 type
+  TBrowserThemisWeight = record
+    Id: String;
+    Count: NativeInt;
+    Center: Double;
+    Weight: Double;
+  end;
+  TBrowserThemisWeights = array of TBrowserThemisWeight;
+  TBrowserThemisProfile = record
+    ProfileId: String;
+    ModelId: String;
+    SourceContentId: String;
+    SourceHash: String;
+    FrozenDigest: String;
+    Wins: NativeInt;
+    Ties: NativeInt;
+    Trials: NativeInt;
+    HeldWins: NativeInt;
+    HeldTies: NativeInt;
+    HeldTrials: NativeInt;
+    Updates: NativeInt;
+    Weights: TBrowserThemisWeights;
+  end;
+  TBrowserThemisJob = record
+    JobId: String;
+    RequestId: String;
+    Kind: String;
+    ModelId: String;
+    CollectionId: String;
+    ContributionId: String;
+    ContentId: String;
+    Status: String;
+    Phase: String;
+    ProgressDone: NativeInt;
+    ProgressTotal: NativeInt;
+    ProfileId: String;
+    GraphId: String;
+    Observed: NativeInt;
+    Windows: NativeInt;
+    Reinforced: NativeInt;
+    SourceHash: String;
+    FrozenDigest: String;
+    ErrorMessage: String;
+    CreatedUtc: NativeInt;
+    FinishedUtc: NativeInt;
+  end;
   TApiSimpleCallback = procedure(const AOk: Boolean;
     const AStatus, AError: String) of object;
   TApiHealthCallback = procedure(const AOk: Boolean; const AProtocol: Integer;
@@ -96,6 +141,11 @@ type
     const AEntries: TBrowserReleaseAuditEntries) of object;
   TApiPinRecoverCallback = procedure(const AOk: Boolean;
     const AStatus, AError, AOutcome: String) of object;
+  TApiThemisJobCallback = procedure(const AOk: Boolean;
+    const AStatus, AError: String; const AJob: TBrowserThemisJob) of object;
+  TApiThemisProfileCallback = procedure(const AOk: Boolean;
+    const AStatus, AError: String;
+    const AProfile: TBrowserThemisProfile) of object;
 
   TJsonResultCallback = reference to procedure(const ATransportOk: Boolean;
     const AHttpCode: Integer; const AStatus, AError: String;
@@ -204,6 +254,17 @@ type
       const AOnDone: TApiAuditCallback);
     procedure RecoverOrphanPin(const AToken, AModelId, APinToken,
       AReason: String; const AOnDone: TApiPinRecoverCallback);
+    procedure StartThemisPretrain(const AToken, ARequestId, AModelId,
+      ACollectionId, AContributionId: String; const ABytes, APairs: NativeInt;
+      const AExamples: Boolean;
+      const AOnDone: TApiThemisJobCallback);
+    procedure GetThemisJob(const AToken, AJobId: String;
+      const AOnDone: TApiThemisJobCallback);
+    procedure GetThemisProfile(const AToken, AProfileId: String;
+      const AOnDone: TApiThemisProfileCallback);
+    procedure StartThemisLearning(const AToken, ARequestId, AModelId,
+      ACollectionId, AContributionId, AProfileId: String;
+      const ABytes, ABits: NativeInt; const AOnDone: TApiThemisJobCallback);
   end;
 
 function Uint8ArrayToBytes(const AView: TJSUint8Array): TByteArray;
@@ -877,6 +938,77 @@ begin
   Result.ErrorMessage := JsGetStrAny(AObj, 'error_message', 'error', '');
   Result.CreatedUtc := JsGetInt(AObj, 'created_utc', 0);
   Result.FinishedUtc := JsGetInt(AObj, 'finished_utc', 0);
+end;
+
+function ParseThemisJob(const AObj: TJSObject): TBrowserThemisJob;
+begin
+  Result := Default(TBrowserThemisJob);
+  if AObj = nil then
+  begin
+    Exit;
+  end;
+  Result.JobId := JsGetStrAny(AObj, 'job_id', 'id', '');
+  Result.RequestId := JsGetStr(AObj, 'request_id', '');
+  Result.Kind := JsGetStr(AObj, 'kind', '');
+  Result.ModelId := JsGetStr(AObj, 'model_id', '');
+  Result.CollectionId := JsGetStr(AObj, 'collection_id', '');
+  Result.ContributionId := JsGetStr(AObj, 'contribution_id', '');
+  Result.ContentId := JsGetStr(AObj, 'content_id', '');
+  Result.Status := JsGetStr(AObj, 'status', '');
+  Result.Phase := JsGetStr(AObj, 'phase', '');
+  Result.ProgressDone := JsGetInt(AObj, 'progress_done', 0);
+  Result.ProgressTotal := JsGetInt(AObj, 'progress_total', 0);
+  Result.ProfileId := JsGetStr(AObj, 'profile_id', '');
+  Result.GraphId := JsGetStr(AObj, 'graph_id', '');
+  Result.Observed := JsGetInt(AObj, 'observed', 0);
+  Result.Windows := JsGetInt(AObj, 'windows', 0);
+  Result.Reinforced := JsGetInt(AObj, 'reinforced', 0);
+  Result.SourceHash := JsGetStr(AObj, 'source_hash', '');
+  Result.FrozenDigest := JsGetStr(AObj, 'frozen_digest', '');
+  Result.ErrorMessage := JsGetStrAny(AObj, 'error', 'error_message', '');
+  Result.CreatedUtc := JsGetInt(AObj, 'created_utc', 0);
+  Result.FinishedUtc := JsGetInt(AObj, 'finished_utc', 0);
+end;
+
+function ParseThemisProfile(const AObj: TJSObject): TBrowserThemisProfile;
+var
+  I: Integer;
+  LArr: TJSArray;
+  LWeight: TJSObject;
+begin
+  Result := Default(TBrowserThemisProfile);
+  if AObj = nil then
+  begin
+    Exit;
+  end;
+  Result.ProfileId := JsGetStrAny(AObj, 'profile_id', 'id', '');
+  Result.ModelId := JsGetStr(AObj, 'model_id', '');
+  Result.SourceContentId := JsGetStr(AObj, 'source_content_id', '');
+  Result.SourceHash := JsGetStr(AObj, 'source_hash', '');
+  Result.FrozenDigest := JsGetStr(AObj, 'frozen_digest', '');
+  Result.Wins := JsGetInt(AObj, 'wins', 0);
+  Result.Ties := JsGetInt(AObj, 'ties', 0);
+  Result.Trials := JsGetInt(AObj, 'trials', 0);
+  Result.HeldWins := JsGetInt(AObj, 'held_wins', 0);
+  Result.HeldTies := JsGetInt(AObj, 'held_ties', 0);
+  Result.HeldTrials := JsGetInt(AObj, 'held_trials', 0);
+  Result.Updates := JsGetInt(AObj, 'updates', 0);
+  LArr := JsGetArr(AObj, 'weights');
+  if LArr <> nil then
+  begin
+    SetLength(Result.Weights, LArr.Length);
+    for I := 0 to LArr.Length - 1 do
+    begin
+      if isObject(LArr[I]) and (LArr[I] <> nil) then
+      begin
+        LWeight := TJSObject(LArr[I]);
+        Result.Weights[I].Id := JsGetStr(LWeight, 'id', '');
+        Result.Weights[I].Count := JsGetInt(LWeight, 'count', 0);
+        Result.Weights[I].Center := JsGetFloat(LWeight, 'center', 0);
+        Result.Weights[I].Weight := JsGetFloat(LWeight, 'weight', 0);
+      end;
+    end;
+  end;
 end;
 
 function ParseRevision(const AObj: TJSObject): TBrowserRevisionInfo;
@@ -2397,6 +2529,127 @@ begin
   LBody['pin_token'] := APinToken;
   LBody['reason'] := AReason;
   RequestJson('POST', '/v1/admin/pins/recover', AToken, LBody, @Done);
+end;
+
+procedure TMuseBrowserApi.StartThemisPretrain(const AToken, ARequestId,
+  AModelId, ACollectionId, AContributionId: String;
+  const ABytes, APairs: NativeInt; const AExamples: Boolean;
+  const AOnDone: TApiThemisJobCallback);
+var
+  LBody: TJSObject;
+
+  procedure Done(const ATransportOk: Boolean; const AHttpCode: Integer;
+    const AStatus, AError: String; const AObj: TJSObject);
+  var
+    LJob: TBrowserThemisJob;
+  begin
+    LJob := Default(TBrowserThemisJob);
+    if ATransportOk and (AHttpCode = 200) and (AStatus = 'ok') then
+    begin
+      LJob := ParseThemisJob(JsGetObj(AObj, 'job'));
+      AOnDone(True, AStatus, '', LJob);
+    end
+    else
+    begin
+      AOnDone(False, AStatus, AError, LJob);
+    end;
+  end;
+
+begin
+  LBody := TJSObject.new;
+  LBody['request_id'] := ARequestId;
+  LBody['model_id'] := AModelId;
+  LBody['collection_id'] := ACollectionId;
+  LBody['contribution_id'] := AContributionId;
+  LBody['bytes'] := ABytes;
+  LBody['pairs'] := APairs;
+  LBody['examples'] := AExamples;
+  RequestJson('POST', '/v1/admin/themis/pretrain', AToken, LBody, @Done);
+end;
+
+procedure TMuseBrowserApi.GetThemisJob(const AToken, AJobId: String;
+  const AOnDone: TApiThemisJobCallback);
+
+  procedure Done(const ATransportOk: Boolean; const AHttpCode: Integer;
+    const AStatus, AError: String; const AObj: TJSObject);
+  var
+    LJob: TBrowserThemisJob;
+  begin
+    LJob := Default(TBrowserThemisJob);
+    if ATransportOk and (AHttpCode = 200) and (AStatus = 'ok') then
+    begin
+      LJob := ParseThemisJob(JsGetObj(AObj, 'job'));
+      AOnDone(True, AStatus, '', LJob);
+    end
+    else
+    begin
+      AOnDone(False, AStatus, AError, LJob);
+    end;
+  end;
+
+begin
+  RequestJson('GET', '/v1/admin/themis/jobs/' +
+    EncodePathSegment(AJobId), AToken, nil, @Done);
+end;
+
+procedure TMuseBrowserApi.GetThemisProfile(const AToken, AProfileId: String;
+  const AOnDone: TApiThemisProfileCallback);
+
+  procedure Done(const ATransportOk: Boolean; const AHttpCode: Integer;
+    const AStatus, AError: String; const AObj: TJSObject);
+  var
+    LProfile: TBrowserThemisProfile;
+  begin
+    LProfile := Default(TBrowserThemisProfile);
+    if ATransportOk and (AHttpCode = 200) and (AStatus = 'ok') then
+    begin
+      LProfile := ParseThemisProfile(JsGetObj(AObj, 'profile'));
+      AOnDone(True, AStatus, '', LProfile);
+    end
+    else
+    begin
+      AOnDone(False, AStatus, AError, LProfile);
+    end;
+  end;
+
+begin
+  RequestJson('GET', '/v1/admin/themis/profiles/' +
+    EncodePathSegment(AProfileId), AToken, nil, @Done);
+end;
+
+procedure TMuseBrowserApi.StartThemisLearning(const AToken, ARequestId,
+  AModelId, ACollectionId, AContributionId, AProfileId: String;
+  const ABytes, ABits: NativeInt; const AOnDone: TApiThemisJobCallback);
+var
+  LBody: TJSObject;
+
+  procedure Done(const ATransportOk: Boolean; const AHttpCode: Integer;
+    const AStatus, AError: String; const AObj: TJSObject);
+  var
+    LJob: TBrowserThemisJob;
+  begin
+    LJob := Default(TBrowserThemisJob);
+    if ATransportOk and (AHttpCode = 200) and (AStatus = 'ok') then
+    begin
+      LJob := ParseThemisJob(JsGetObj(AObj, 'job'));
+      AOnDone(True, AStatus, '', LJob);
+    end
+    else
+    begin
+      AOnDone(False, AStatus, AError, LJob);
+    end;
+  end;
+
+begin
+  LBody := TJSObject.new;
+  LBody['request_id'] := ARequestId;
+  LBody['model_id'] := AModelId;
+  LBody['collection_id'] := ACollectionId;
+  LBody['contribution_id'] := AContributionId;
+  LBody['profile_id'] := AProfileId;
+  LBody['bytes'] := ABytes;
+  LBody['bits'] := ABits;
+  RequestJson('POST', '/v1/admin/themis/learn', AToken, LBody, @Done);
 end;
 
 end.

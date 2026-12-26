@@ -13,6 +13,7 @@ unit muse.browser.ui;
 interface
 
 uses
+  Math,
   SysUtils,
   JS,
   Web,
@@ -153,6 +154,19 @@ type
     FJobDraftTarget: String;
     FJobDraftMode: String;
     FJobDraftClouds: Boolean;
+    FThemisHasJob: Boolean;
+    FThemisJob: TBrowserThemisJob;
+    FThemisHasProfile: Boolean;
+    FThemisProfile: TBrowserThemisProfile;
+    FThemisCollectionId: String;
+    FThemisContributionId: String;
+    FThemisProfileId: String;
+    FThemisJobId: String;
+    FThemisPretrainBytes: String;
+    FThemisPairs: String;
+    FThemisLearnBytes: String;
+    FThemisBits: String;
+    FThemisExamples: Boolean;
     FChatNoticeActive: Boolean;
     FChatNoticeTitle: String;
     FChatNoticeDetail: String;
@@ -193,6 +207,7 @@ type
     procedure RenderAdminAccountsTab(const AHost: TJSElement);
     procedure RenderAdminCollectionsTab(const AHost: TJSElement);
     procedure RenderAdminJobsTab(const AHost: TJSElement);
+    procedure RenderAdminThemisTab(const AHost: TJSElement);
     procedure RenderAdminReleasesTab(const AHost: TJSElement);
     procedure SetAuthNotice(const AMessage: String; const AIsError: Boolean);
     procedure SetAdminNotice(const AMessage: String; const AIsError: Boolean);
@@ -374,6 +389,19 @@ begin
   FReleaseReasonInput := 'admin release update';
   FJobDraftMode := 'rebuild';
   FJobDraftClouds := True;
+  FThemisHasJob := False;
+  FThemisJob := Default(TBrowserThemisJob);
+  FThemisHasProfile := False;
+  FThemisProfile := Default(TBrowserThemisProfile);
+  FThemisCollectionId := '';
+  FThemisContributionId := '';
+  FThemisProfileId := '';
+  FThemisJobId := '';
+  FThemisPretrainBytes := '2000000';
+  FThemisPairs := '2048';
+  FThemisLearnBytes := '90000000';
+  FThemisBits := '20';
+  FThemisExamples := False;
   FChatNoticeActive := False;
   FChatNoticeTitle := '';
   FChatNoticeDetail := '';
@@ -383,6 +411,19 @@ destructor TMuseBrowserUi.Destroy;
 begin
   StopJobPolling;
   FreeAndNil(FRunViewer);
+  FThemisHasJob := False;
+  FThemisJob := Default(TBrowserThemisJob);
+  FThemisHasProfile := False;
+  FThemisProfile := Default(TBrowserThemisProfile);
+  FThemisCollectionId := '';
+  FThemisContributionId := '';
+  FThemisProfileId := '';
+  FThemisJobId := '';
+  FThemisPretrainBytes := '2000000';
+  FThemisPairs := '2048';
+  FThemisLearnBytes := '90000000';
+  FThemisBits := '20';
+  FThemisExamples := False;
   inherited Destroy;
 end;
 
@@ -1151,6 +1192,19 @@ var
 begin
   StopJobPolling;
   FreeAndNil(FRunViewer);
+  FThemisHasJob := False;
+  FThemisJob := Default(TBrowserThemisJob);
+  FThemisHasProfile := False;
+  FThemisProfile := Default(TBrowserThemisProfile);
+  FThemisCollectionId := '';
+  FThemisContributionId := '';
+  FThemisProfileId := '';
+  FThemisJobId := '';
+  FThemisPretrainBytes := '2000000';
+  FThemisPairs := '2048';
+  FThemisLearnBytes := '90000000';
+  FThemisBits := '20';
+  FThemisExamples := False;
   if FAdminButtonMounted and (FBtnAdmin <> nil) then
   begin
     LParent := NyxEl(FBtnAdmin).parentElement;
@@ -1897,6 +1951,7 @@ begin
   LTabBar := CreateTag('div', 'muse-tab-bar');
   AddTabBtn('accounts', 'Accounts');
   AddTabBtn('collections', 'Collections');
+  AddTabBtn('themis', 'Themis');
   AddTabBtn('jobs', 'Learning Jobs');
   AddTabBtn('releases', 'Releases');
   AddTabBtn('compare', 'Compare Runs');
@@ -1912,6 +1967,10 @@ begin
   else if FState.AdminTab = 'jobs' then
   begin
     RenderAdminJobsTab(FAdminContentHost);
+  end
+  else if FState.AdminTab = 'themis' then
+  begin
+    RenderAdminThemisTab(FAdminContentHost);
   end
   else if FState.AdminTab = 'releases' then
   begin
@@ -2741,6 +2800,631 @@ begin
   end;
   AHost.appendChild(LDiffCard);
 end;
+
+procedure TMuseBrowserUi.RenderAdminThemisTab(const AHost: TJSElement);
+var
+  I: Integer;
+  J: Integer;
+  LActiveCollection: TBrowserCollectionInfo;
+  LBitsInput: TJSHTMLInputElement;
+  LBytesInput: TJSHTMLInputElement;
+  LCollectionIds: TStringListArray;
+  LCollectionSelect: TJSHTMLSelectElement;
+  LContributionIds: TStringListArray;
+  LContributionSelect: TJSHTMLSelectElement;
+  LExamplesCheck: TJSHTMLInputElement;
+  LExamplesLabel: TJSElement;
+  LHasCollection: Boolean;
+  LHasContribution: Boolean;
+  LLearnBytesInput: TJSHTMLInputElement;
+  LModelIds: TStringListArray;
+  LModelSelect: TJSHTMLSelectElement;
+  LPairsInput: TJSHTMLInputElement;
+  LProfileInput: TJSHTMLInputElement;
+  LStartLearn: TJSHTMLButtonElement;
+  LStartPretrain: TJSHTMLButtonElement;
+  LInspectProfile: TJSHTMLButtonElement;
+  LJobInput: TJSHTMLInputElement;
+  LPollJob: TJSHTMLButtonElement;
+  LCard: TJSElement;
+  LGrid: TJSElement;
+  LTable: TJSElement;
+  LTBody: TJSElement;
+  LTHead: TJSElement;
+  LRow: TJSElement;
+  LSourceBytes: NativeInt;
+  LSourceName: String;
+
+  function Labeled(const ALabel: String; const AControl: TJSElement): TJSElement;
+  begin
+    Result := CreateTag('label', 'muse-field');
+    Result.appendChild(CreateTextTag('span', 'muse-label', ALabel));
+    Result.appendChild(AControl);
+  end;
+
+  procedure OnDraftInput(AEvent: TJSEvent);
+  begin
+    if AEvent = nil then
+    begin
+      Exit;
+    end;
+    FThemisPretrainBytes := LBytesInput.value;
+    FThemisPairs := LPairsInput.value;
+    FThemisLearnBytes := LLearnBytesInput.value;
+    FThemisBits := LBitsInput.value;
+    FThemisExamples := LExamplesCheck.checked;
+    FThemisProfileId := LProfileInput.value;
+    FThemisJobId := LJobInput.value;
+  end;
+
+  procedure LoadProfile(const AProfileId: String);
+
+    procedure Done(const AOk: Boolean; const AStatus, AError: String;
+      const AProfile: TBrowserThemisProfile);
+    begin
+      if not FState.IsAdmin or (FState.AdminTab <> 'themis') then
+      begin
+        Exit;
+      end;
+      if AOk then
+      begin
+        if (AProfile.ProfileId <> AProfileId) or
+          (AProfile.ModelId <> FState.AdminModelId) then
+        begin
+          Exit;
+        end;
+        FThemisProfile := AProfile;
+        FThemisHasProfile := True;
+        FThemisProfileId := AProfile.ProfileId;
+        SetAdminNotice('Loaded frozen scoring profile ' +
+          AProfile.ProfileId + '.', False);
+        RenderAdminWorkspace;
+      end
+      else
+      begin
+        SetAdminNotice('Profile inspection failed [' + AStatus + ']: ' +
+          AError, True);
+      end;
+    end;
+
+  begin
+    if AProfileId = '' then
+    begin
+      SetAdminNotice('Enter a profile ID or finish pretraining first.', True);
+      Exit;
+    end;
+    FApi.GetThemisProfile(FState.SessionToken, AProfileId, @Done);
+  end;
+
+  procedure AcceptJob(const AJob: TBrowserThemisJob);
+  begin
+    if (AJob.ModelId <> '') and (AJob.ModelId <> FState.AdminModelId) then
+    begin
+      Exit;
+    end;
+    FThemisJob := AJob;
+    FThemisHasJob := AJob.JobId <> '';
+    FThemisJobId := AJob.JobId;
+    if AJob.ProfileId <> '' then
+    begin
+      FThemisProfileId := AJob.ProfileId;
+    end;
+    RenderAdminWorkspace;
+    if (AJob.Status = 'succeeded') and (AJob.ProfileId <> '') then
+    begin
+      LoadProfile(AJob.ProfileId);
+    end;
+  end;
+
+  procedure OnModelChange(AEvent: TJSEvent);
+  begin
+    if AEvent <> nil then
+    begin
+      AEvent.preventDefault;
+    end;
+    FState.AdminModelId := LModelSelect.value;
+    FThemisCollectionId := '';
+    FThemisContributionId := '';
+    FThemisHasProfile := False;
+    FThemisHasJob := False;
+    FThemisJobId := '';
+    FThemisProfileId := '';
+    FState.SetCollections(nil);
+    RenderAdminWorkspace;
+    RefreshAdminCollections;
+  end;
+
+  procedure OnCollectionChange(AEvent: TJSEvent);
+  begin
+    if AEvent <> nil then
+    begin
+      AEvent.preventDefault;
+    end;
+    FThemisCollectionId := LCollectionSelect.value;
+    FThemisContributionId := '';
+    RenderAdminWorkspace;
+  end;
+
+  procedure OnContributionChange(AEvent: TJSEvent);
+  begin
+    if AEvent <> nil then
+    begin
+      AEvent.preventDefault;
+    end;
+    FThemisContributionId := LContributionSelect.value;
+    RenderAdminWorkspace;
+  end;
+
+  procedure OnPretrain(AEvent: TJSEvent);
+
+    procedure Done(const AOk: Boolean; const AStatus, AError: String;
+      const AJob: TBrowserThemisJob);
+    begin
+      if not FState.IsAdmin or (FState.AdminTab <> 'themis') then
+      begin
+        Exit;
+      end;
+      if AOk then
+      begin
+        if AJob.ModelId <> FState.AdminModelId then
+        begin
+          Exit;
+        end;
+        SetAdminNotice('Scoring pretraining job ' + AJob.JobId +
+          ' started. No model revision was promoted.', False);
+        AcceptJob(AJob);
+      end
+      else
+      begin
+        SetAdminNotice('Pretraining failed [' + AStatus + ']: ' + AError,
+          True);
+      end;
+    end;
+
+  var
+    LBytes: NativeInt;
+    LPairs: NativeInt;
+  begin
+    if AEvent <> nil then
+    begin
+      AEvent.preventDefault;
+    end;
+    LBytes := StrToIntDef(Trim(LBytesInput.value), 0);
+    LPairs := StrToIntDef(Trim(LPairsInput.value), 0);
+    if (FState.AdminModelId = '') or (FThemisCollectionId = '') or
+      (FThemisContributionId = '') or (LBytes < 8192) or
+      (LBytes > Min(LSourceBytes, 67108864)) or (LPairs < 1) or
+      (LPairs > Min(1000000, LBytes div 8)) then
+    begin
+      SetAdminNotice('Choose 8 KiB to 64 MiB from the source and up to one pair per eight bytes, with a maximum of one million pairs.',
+        True);
+      Exit;
+    end;
+    FThemisHasProfile := False;
+    FApi.StartThemisPretrain(FState.SessionToken,
+      FState.NextRequestId('themis_pretrain'), FState.AdminModelId,
+      FThemisCollectionId, FThemisContributionId, LBytes, LPairs,
+      FThemisExamples, @Done);
+  end;
+
+  procedure OnPoll(AEvent: TJSEvent);
+  var
+    LRequestedId: String;
+
+    procedure Done(const AOk: Boolean; const AStatus, AError: String;
+      const AJob: TBrowserThemisJob);
+    begin
+      if not FState.IsAdmin or (FState.AdminTab <> 'themis') then
+      begin
+        Exit;
+      end;
+      if (AJob.JobId <> '') and (AJob.JobId <> LRequestedId) then
+      begin
+        Exit;
+      end;
+      if AOk then
+      begin
+        AcceptJob(AJob);
+      end
+      else
+      begin
+        SetAdminNotice('Job refresh failed [' + AStatus + ']: ' + AError,
+          True);
+      end;
+    end;
+
+  begin
+    if AEvent <> nil then
+    begin
+      AEvent.preventDefault;
+    end;
+    FThemisJobId := Trim(LJobInput.value);
+    if FThemisJobId = '' then
+    begin
+      SetAdminNotice('Enter a Themis job artifact ID.', True);
+      Exit;
+    end;
+    LRequestedId := FThemisJobId;
+    FApi.GetThemisJob(FState.SessionToken, LRequestedId, @Done);
+  end;
+
+  procedure OnInspect(AEvent: TJSEvent);
+  begin
+    if AEvent <> nil then
+    begin
+      AEvent.preventDefault;
+    end;
+    FThemisProfileId := Trim(LProfileInput.value);
+    LoadProfile(FThemisProfileId);
+  end;
+
+  procedure OnLearn(AEvent: TJSEvent);
+
+    procedure Done(const AOk: Boolean; const AStatus, AError: String;
+      const AJob: TBrowserThemisJob);
+    begin
+      if not FState.IsAdmin or (FState.AdminTab <> 'themis') then
+      begin
+        Exit;
+      end;
+      if AOk then
+      begin
+        if AJob.ModelId <> FState.AdminModelId then
+        begin
+          Exit;
+        end;
+        SetAdminNotice('Phase-two job ' + AJob.JobId +
+          ' started with frozen profile ' + AJob.ProfileId +
+          '. The graph remains an unpromoted artifact.', False);
+        AcceptJob(AJob);
+      end
+      else
+      begin
+        SetAdminNotice('Phase two failed [' + AStatus + ']: ' + AError, True);
+      end;
+    end;
+
+  var
+    LBits: NativeInt;
+    LBytes: NativeInt;
+  begin
+    if AEvent <> nil then
+    begin
+      AEvent.preventDefault;
+    end;
+    LBytes := StrToIntDef(Trim(LLearnBytesInput.value), 0);
+    LBits := StrToIntDef(Trim(LBitsInput.value), 0);
+    if not FThemisHasProfile or
+      (FThemisProfile.ProfileId <> FThemisProfileId) or
+      (FThemisProfile.ModelId <> FState.AdminModelId) or
+      (FThemisCollectionId = '') or (FThemisContributionId = '') or
+      (LBytes < 8192) or (LBytes > LSourceBytes) or (LBits < 12) or (LBits > 21) then
+    begin
+      SetAdminNotice('Inspect a matching profile and select at least 8 KiB from the source. Choose 12 to 21 index bits.',
+        True);
+      Exit;
+    end;
+    FApi.StartThemisLearning(FState.SessionToken,
+      FState.NextRequestId('themis_learn'), FState.AdminModelId,
+      FThemisCollectionId, FThemisContributionId, FThemisProfileId,
+      LBytes, LBits, @Done);
+  end;
+
+  procedure AddStat(const AParent: TJSElement;
+    const ALabel, AValue: String);
+  var
+    LTile: TJSElement;
+  begin
+    LTile := CreateTag('div', 'muse-stat-tile');
+    LTile.appendChild(CreateTextTag('div', 'muse-stat-key', ALabel));
+    LTile.appendChild(CreateTextTag('div', 'muse-stat-val', AValue));
+    AParent.appendChild(LTile);
+  end;
+
+begin
+  LSourceBytes := 0;
+  LSourceName := '';
+  if (FState.AdminModelId = '') and (Length(FState.Models) > 0) then
+  begin
+    FState.AdminModelId := FState.Models[0].ModelId;
+  end;
+  SetLength(LModelIds, Length(FState.Models));
+  for I := 0 to High(FState.Models) do
+  begin
+    LModelIds[I] := FState.Models[I].ModelId;
+  end;
+
+  LCard := CreateTag('section', 'muse-card themis-intro');
+  LCard.appendChild(CreateTextTag('h3', 'muse-card-title',
+    'Themis Scoring Ensemble'));
+  LCard.appendChild(CreateTextTag('p', 'muse-muted',
+    'Pretrain judgment weights on known comparisons, inspect the frozen profile, then use it for broad learning. Artifacts remain inactive until a separate future release workflow.'));
+  AHost.appendChild(LCard);
+
+  LCard := CreateTag('section', 'muse-card');
+  LCard.appendChild(CreateTextTag('h3', 'muse-card-title',
+    '1 · Choose a trainable collection source'));
+  LGrid := CreateTag('div', 'muse-form-grid');
+  LModelSelect := CreateSelect('muse-select');
+  PopulateSelect(LModelSelect, LModelIds, FState.AdminModelId);
+  LModelSelect.addEventListener('change', @OnModelChange);
+  LGrid.appendChild(Labeled('Model', LModelSelect));
+
+  SetLength(LCollectionIds, Length(FState.Collections));
+  LHasCollection := False;
+  LActiveCollection := Default(TBrowserCollectionInfo);
+  for I := 0 to High(FState.Collections) do
+  begin
+    LCollectionIds[I] := FState.Collections[I].CollectionId;
+    if FState.Collections[I].CollectionId = FThemisCollectionId then
+    begin
+      LActiveCollection := FState.Collections[I];
+      LHasCollection := True;
+    end;
+  end;
+  if (not LHasCollection) and (Length(FState.Collections) > 0) then
+  begin
+    FThemisCollectionId := FState.Collections[0].CollectionId;
+    LActiveCollection := FState.Collections[0];
+    LHasCollection := True;
+  end;
+  LCollectionSelect := CreateSelect('muse-select');
+  PopulateSelect(LCollectionSelect, LCollectionIds, FThemisCollectionId);
+  LCollectionSelect.addEventListener('change', @OnCollectionChange);
+  LGrid.appendChild(Labeled('Collection', LCollectionSelect));
+
+  SetLength(LContributionIds, 0);
+  LHasContribution := False;
+  if LHasCollection then
+  begin
+    for I := 0 to High(LActiveCollection.Items) do
+    begin
+      if not LActiveCollection.Items[I].ReservedForEval then
+      begin
+        J := Length(LContributionIds);
+        SetLength(LContributionIds, J + 1);
+        LContributionIds[J] := LActiveCollection.Items[I].ContributionId;
+        if LContributionIds[J] = FThemisContributionId then
+        begin
+          LHasContribution := True;
+        end;
+      end;
+    end;
+  end;
+  if (not LHasContribution) and (Length(LContributionIds) > 0) then
+  begin
+    FThemisContributionId := LContributionIds[0];
+  end;
+  if LHasCollection then
+  begin
+    for I := 0 to High(LActiveCollection.Items) do
+    begin
+      if LActiveCollection.Items[I].ContributionId = FThemisContributionId then
+      begin
+        LSourceBytes := LActiveCollection.Items[I].ByteLength;
+        LSourceName := LActiveCollection.Items[I].DisplayName;
+        Break;
+      end;
+    end;
+  end;
+  if LSourceBytes > 0 then
+  begin
+    FThemisPretrainBytes := IntToStr(Min(Min(LSourceBytes, 67108864),
+      Max(8192, StrToIntDef(FThemisPretrainBytes, 2000000))));
+    FThemisPairs := IntToStr(Min(Max(1, StrToIntDef(FThemisPairs, 2048)),
+      Max(1, StrToIntDef(FThemisPretrainBytes, 2000000) div 8)));
+    FThemisLearnBytes := IntToStr(Min(LSourceBytes,
+      Max(1, StrToIntDef(FThemisLearnBytes, 90000000))));
+  end;
+  LContributionSelect := CreateSelect('muse-select');
+  PopulateSelect(LContributionSelect, LContributionIds,
+    FThemisContributionId);
+  LContributionSelect.addEventListener('change', @OnContributionChange);
+  LGrid.appendChild(Labeled('Trainable contribution', LContributionSelect));
+  LCard.appendChild(LGrid);
+  if LSourceBytes > 0 then
+  begin
+    LCard.appendChild(CreateTextTag('p', 'muse-muted',
+      LSourceName + ' · ' +
+      FormatByteCount(LSourceBytes) + ' · contribution ' +
+      FThemisContributionId));
+  end;
+  if Length(LContributionIds) = 0 then
+  begin
+    LCard.appendChild(CreateTextTag('p', 'muse-muted',
+      'This collection has no trainable source rows. Evaluation-reserved rows are excluded.'));
+  end;
+  AHost.appendChild(LCard);
+
+  LCard := CreateTag('section', 'muse-card');
+  LCard.appendChild(CreateTextTag('h3', 'muse-card-title',
+    '2 · Pretrain scoring weights'));
+  LGrid := CreateTag('div', 'muse-form-grid');
+  LBytesInput := TJSHTMLInputElement(document.createElement('input'));
+  LBytesInput.className := 'muse-input';
+  LBytesInput.setAttribute('type', 'number');
+  LBytesInput.setAttribute('min', '8192');
+  if LSourceBytes > 0 then
+  begin
+    LBytesInput.setAttribute('max', IntToStr(Min(LSourceBytes, 67108864)));
+  end;
+  LBytesInput.placeholder := 'Training bytes';
+  LBytesInput.value := FThemisPretrainBytes;
+  LBytesInput.addEventListener('input', @OnDraftInput);
+  LPairsInput := TJSHTMLInputElement(document.createElement('input'));
+  LPairsInput.className := 'muse-input';
+  LPairsInput.setAttribute('type', 'number');
+  LPairsInput.setAttribute('min', '1');
+  LPairsInput.setAttribute('max', '1000000');
+  LPairsInput.placeholder := 'Known comparison pairs';
+  LPairsInput.value := FThemisPairs;
+  LPairsInput.addEventListener('input', @OnDraftInput);
+  LExamplesLabel := CreateTag('label', 'muse-checkbox-wrap');
+  LExamplesCheck := TJSHTMLInputElement(document.createElement('input'));
+  LExamplesCheck.setAttribute('type', 'checkbox');
+  LExamplesCheck.checked := FThemisExamples;
+  LExamplesCheck.addEventListener('change', @OnDraftInput);
+  LExamplesLabel.appendChild(LExamplesCheck);
+  LExamplesLabel.appendChild(CreateTextTag('span', '',
+    'Include framed examples'));
+  LStartPretrain := CreateDomButton('Start Pretraining',
+    'muse-btn muse-btn-primary');
+  LStartPretrain.addEventListener('click', @OnPretrain);
+  LGrid.appendChild(Labeled('Pretraining bytes', LBytesInput));
+  LGrid.appendChild(Labeled('Comparison pairs', LPairsInput));
+  LGrid.appendChild(LExamplesLabel);
+  LGrid.appendChild(LStartPretrain);
+  LCard.appendChild(LGrid);
+  LCard.appendChild(CreateTextTag('p', 'muse-muted',
+    'Optional framed examples add synthetic binary contrasts for boundary and graph specialists. Leave this off to fit only from the selected corpus source.'));
+  AHost.appendChild(LCard);
+
+  LCard := CreateTag('section', 'muse-card');
+  LCard.appendChild(CreateTextTag('h3', 'muse-card-title',
+    'Job status'));
+  LGrid := CreateTag('div', 'muse-form-grid');
+  LJobInput := TJSHTMLInputElement(document.createElement('input'));
+  LJobInput.className := 'muse-input muse-mono';
+  LJobInput.placeholder := 'Opaque Themis job ID';
+  LJobInput.value := FThemisJobId;
+  LJobInput.addEventListener('input', @OnDraftInput);
+  LPollJob := CreateDomButton('Fetch Status', 'muse-btn');
+  LPollJob.addEventListener('click', @OnPoll);
+  LGrid.appendChild(Labeled('Job artifact ID', LJobInput));
+  LGrid.appendChild(LPollJob);
+  LCard.appendChild(LGrid);
+  AHost.appendChild(LCard);
+
+  if FThemisHasJob then
+  begin
+    LCard := CreateTag('section', 'muse-card');
+    LCard.appendChild(CreateTextTag('h3', 'muse-card-title',
+      'Current Themis Job'));
+    LGrid := CreateTag('div', 'muse-stats-grid');
+    AddStat(LGrid, 'Job', FThemisJob.JobId);
+    AddStat(LGrid, 'Kind', FThemisJob.Kind);
+    AddStat(LGrid, 'Status', FThemisJob.Status);
+    AddStat(LGrid, 'Phase', FThemisJob.Phase);
+    AddStat(LGrid, 'Progress', IntToStr(FThemisJob.ProgressDone) + ' / ' +
+      IntToStr(FThemisJob.ProgressTotal));
+    AddStat(LGrid, 'Profile', FThemisJob.ProfileId);
+    AddStat(LGrid, 'Graph artifact', FThemisJob.GraphId);
+    if FThemisJob.FrozenDigest <> '' then
+    begin
+      AddStat(LGrid, 'Frozen digest', FThemisJob.FrozenDigest);
+    end;
+    AddStat(LGrid, 'Observed', IntToStr(FThemisJob.Observed));
+    AddStat(LGrid, 'Windows', IntToStr(FThemisJob.Windows));
+    AddStat(LGrid, 'Reinforced', IntToStr(FThemisJob.Reinforced));
+    LCard.appendChild(LGrid);
+    if FThemisJob.ErrorMessage <> '' then
+    begin
+      LCard.appendChild(CreateTextTag('p', 'muse-banner muse-banner-error',
+        FThemisJob.ErrorMessage));
+    end;
+    AHost.appendChild(LCard);
+  end;
+
+  LCard := CreateTag('section', 'muse-card');
+  LCard.appendChild(CreateTextTag('h3', 'muse-card-title',
+    '3 · Inspect and select a frozen profile'));
+  LGrid := CreateTag('div', 'muse-form-grid');
+  LProfileInput := TJSHTMLInputElement(document.createElement('input'));
+  LProfileInput.className := 'muse-input muse-mono';
+  LProfileInput.placeholder := 'Profile artifact ID';
+  LProfileInput.value := FThemisProfileId;
+  LProfileInput.addEventListener('input', @OnDraftInput);
+  LInspectProfile := CreateDomButton('Inspect Profile', 'muse-btn');
+  LInspectProfile.addEventListener('click', @OnInspect);
+  LGrid.appendChild(Labeled('Profile artifact ID', LProfileInput));
+  LGrid.appendChild(LInspectProfile);
+  LCard.appendChild(LGrid);
+
+  if FThemisHasProfile then
+  begin
+    LGrid := CreateTag('div', 'muse-stats-grid');
+    AddStat(LGrid, 'Profile', FThemisProfile.ProfileId);
+    AddStat(LGrid, 'Model', FThemisProfile.ModelId);
+    AddStat(LGrid, 'Source content', FThemisProfile.SourceContentId);
+    AddStat(LGrid, 'Source hash', FThemisProfile.SourceHash);
+    if FThemisProfile.FrozenDigest <> '' then
+    begin
+      AddStat(LGrid, 'Frozen digest', FThemisProfile.FrozenDigest);
+    end;
+    AddStat(LGrid, 'Fit', IntToStr(FThemisProfile.Wins) + ' wins · ' +
+      IntToStr(FThemisProfile.Ties) + ' ties / ' +
+      IntToStr(FThemisProfile.Trials));
+    AddStat(LGrid, 'Held out', IntToStr(FThemisProfile.HeldWins) +
+      ' wins · ' + IntToStr(FThemisProfile.HeldTies) + ' ties / ' +
+      IntToStr(FThemisProfile.HeldTrials));
+    AddStat(LGrid, 'Updates', IntToStr(FThemisProfile.Updates));
+    LCard.appendChild(LGrid);
+
+    LTable := CreateTag('table', 'muse-table themis-weights');
+    LTHead := CreateTag('thead', '');
+    LRow := CreateTag('tr', '');
+    LRow.appendChild(CreateTextTag('th', '', 'Provider'));
+    LRow.appendChild(CreateTextTag('th', '', 'Samples'));
+    LRow.appendChild(CreateTextTag('th', '', 'Center'));
+    LRow.appendChild(CreateTextTag('th', '', 'Weight'));
+    LTHead.appendChild(LRow);
+    LTable.appendChild(LTHead);
+    LTBody := CreateTag('tbody', '');
+    for I := 0 to High(FThemisProfile.Weights) do
+    begin
+      LRow := CreateTag('tr', '');
+      LRow.appendChild(CreateTextTag('td', 'muse-mono',
+        FThemisProfile.Weights[I].Id));
+      LRow.appendChild(CreateTextTag('td', 'muse-mono',
+        IntToStr(FThemisProfile.Weights[I].Count)));
+      LRow.appendChild(CreateTextTag('td', 'muse-mono',
+        FloatToStrF(FThemisProfile.Weights[I].Center, ffFixed, 8, 5)));
+      LRow.appendChild(CreateTextTag('td', 'muse-mono',
+        FloatToStrF(FThemisProfile.Weights[I].Weight, ffFixed, 8, 5)));
+      LTBody.appendChild(LRow);
+    end;
+    LTable.appendChild(LTBody);
+    LCard.appendChild(LTable);
+  end;
+  AHost.appendChild(LCard);
+
+  LCard := CreateTag('section', 'muse-card');
+  LCard.appendChild(CreateTextTag('h3', 'muse-card-title',
+    '4 · Learn broadly with fixed ensemble weights'));
+  LCard.appendChild(CreateTextTag('p', 'muse-muted',
+    'Phase two creates a graph artifact only. This screen cannot publish it or change the default model.'));
+  LGrid := CreateTag('div', 'muse-form-grid');
+  LLearnBytesInput := TJSHTMLInputElement(document.createElement('input'));
+  LLearnBytesInput.className := 'muse-input';
+  LLearnBytesInput.setAttribute('type', 'number');
+  LLearnBytesInput.setAttribute('min', '8192');
+  if LSourceBytes > 0 then
+  begin
+    LLearnBytesInput.setAttribute('max', IntToStr(LSourceBytes));
+  end;
+  LLearnBytesInput.placeholder := 'Corpus bytes';
+  LLearnBytesInput.value := FThemisLearnBytes;
+  LLearnBytesInput.addEventListener('input', @OnDraftInput);
+  LBitsInput := TJSHTMLInputElement(document.createElement('input'));
+  LBitsInput.className := 'muse-input';
+  LBitsInput.setAttribute('type', 'number');
+  LBitsInput.setAttribute('min', '12');
+  LBitsInput.setAttribute('max', '21');
+  LBitsInput.placeholder := 'Feature bits';
+  LBitsInput.value := FThemisBits;
+  LBitsInput.addEventListener('input', @OnDraftInput);
+  LStartLearn := CreateDomButton('Start Phase Two',
+    'muse-btn muse-btn-primary');
+  LStartLearn.disabled := not FThemisHasProfile or
+    (FThemisProfile.ModelId <> FState.AdminModelId);
+  LStartLearn.addEventListener('click', @OnLearn);
+  LGrid.appendChild(Labeled('Phase-two corpus bytes', LLearnBytesInput));
+  LGrid.appendChild(Labeled('Feature index bits', LBitsInput));
+  LGrid.appendChild(LStartLearn);
+  LCard.appendChild(LGrid);
+  AHost.appendChild(LCard);
+end;
+
 
 procedure TMuseBrowserUi.RenderAdminJobsTab(const AHost: TJSElement);
 var
@@ -4606,6 +5290,10 @@ begin
   begin
     RefreshAdminCollections;
   end
+  else if ATab = 'themis' then
+  begin
+    RefreshAdminCollections;
+  end
   else if ATab = 'jobs' then
   begin
     RefreshAdminJobs;
@@ -4680,7 +5368,7 @@ begin
   if AOk then
   begin
     FState.SetCollections(ACollections);
-    if FState.AdminTab = 'collections' then
+    if (FState.AdminTab = 'collections') or (FState.AdminTab = 'themis') then
     begin
       RenderAdminWorkspace;
     end;
