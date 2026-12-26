@@ -123,6 +123,47 @@ files in the destination.
   the staging changes after both fixes land in Nyx and the new pin passes
   compilation and a real browser console check.
 
+## Compare saved runs
+
+Open **Admin → Compare Runs → Try an example** for seven synthetic cases.
+The example covers an incomplete prefix, a regression, an empty answer,
+repeated bytes, an unconfirmed ending and a binary response. Choosing a real
+file replaces the example. The viewer reads local files with the browser's
+FileReader. It never sends reports to the server or starts inference or
+learning. Leaving the tab, signing out or choosing **Clear files** discards
+the comparison.
+
+Choose a **Baseline** and a **Candidate** from the same evaluation suite.
+The two reports must use the same format. Each file may contain up to
+20,000 data rows and 16 MiB of unquoted UTF-8 tab-separated text. The limit
+per field is 1 MiB. Column order is flexible. Use one row per case per mode.
+
+| Files | Matching rule | Ending evidence |
+| --- | --- | --- |
+| Neon per-case evaluation TSVs | Match `id` and check group, domain, record kind, expected bytes and end labels. | For the current exporter, add the original input TSV under **Inputs** to see prompts, history and verified endings. |
+| Two `muse.stoptrial` TSVs | Select a policy, stopping mode and cloud mode on each side. Match case index and offset and check prompt and reference bytes. | Compare outputs and prefix lengths only. Offset and match of −1 mean there was no reference. |
+
+The viewer cannot verify that two exports came from the same model or
+suite. Use the experiment manifests to confirm provenance. Repeated keys,
+unmatched cases and conflicting labels stay visible outside the paired
+totals. An unrelated input TSV can cause conflicts. Remove it or select the
+original evaluation file. Use only data you have permission to inspect.
+
+A **win** gains an exact completed reply. A **regression** loses one.
+Only rows with a witnessed end and explicit evidence that the reference
+was neither truncated nor censored are eligible. These three flags can
+come from a matching input row or both self-contained reports. An exact
+empty reply qualifies. **Changed** covers other differences in output,
+prefix match, reason or budget. **Same** can still have different latency
+or disk reads. Missing optional measurements are omitted.
+
+Select a case to inspect the first difference between the two outputs.
+Offsets start at zero. Text mode marks the containing UTF-8 character and
+escapes invalid bytes. **Hex** marks the exact byte. An **End** label
+indicates that one output ended there. **Read from start** expands a long
+excerpt in bounded blocks. The divergence cause in a Neon row describes that
+run versus its reference, independently of the two-output highlight.
+
 ## Session and learning behavior
 
 - Every response belongs to the browser session that started the request.

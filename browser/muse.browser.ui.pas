@@ -24,6 +24,7 @@ uses
   nyx.element.input,
   nyx.element.inputmulti,
   nyx.element.statictext,
+  muse.browser.compare,
   muse.browser.state,
   muse.browser.api;
 
@@ -132,6 +133,7 @@ type
     FAdminWorkspaceMounted: Boolean;
     FAdminBanner: INyxElementStaticText;
     FAdminContentHost: TJSElement;
+    FRunViewer: TRunViewer;
     FJobPollTimerId: NativeInt;
     FAutoPollJobs: Boolean;
     FSelectedJobId: String;
@@ -380,6 +382,7 @@ end;
 destructor TMuseBrowserUi.Destroy;
 begin
   StopJobPolling;
+  FreeAndNil(FRunViewer);
   inherited Destroy;
 end;
 
@@ -1147,6 +1150,7 @@ var
   LParent: TJSElement;
 begin
   StopJobPolling;
+  FreeAndNil(FRunViewer);
   if FAdminButtonMounted and (FBtnAdmin <> nil) then
   begin
     LParent := NyxEl(FBtnAdmin).parentElement;
@@ -1291,6 +1295,11 @@ var
   LSignedIn: Boolean;
 begin
   LSignedIn := FState.IsSignedIn;
+  if not (LSignedIn and FState.IsAdmin and FState.AdminOpen and
+    (FState.AdminTab = 'compare')) then
+  begin
+    FreeAndNil(FRunViewer);
+  end;
   SetHidden(NyxEl(FAuthShell), LSignedIn);
   SetHidden(NyxEl(FAppShell), not LSignedIn);
 
@@ -1890,6 +1899,7 @@ begin
   AddTabBtn('collections', 'Collections');
   AddTabBtn('jobs', 'Learning Jobs');
   AddTabBtn('releases', 'Releases');
+  AddTabBtn('compare', 'Compare Runs');
   LNav.appendChild(LTabBar);
   LNav.appendChild(CreateTextTag('p', 'muse-muted',
     'Administrator workspace · isolated from private user conversations'));
@@ -1906,6 +1916,14 @@ begin
   else if FState.AdminTab = 'releases' then
   begin
     RenderAdminReleasesTab(FAdminContentHost);
+  end
+  else if FState.AdminTab = 'compare' then
+  begin
+    if FRunViewer = nil then
+    begin
+      FRunViewer := TRunViewer.Create;
+    end;
+    FRunViewer.Mount(FAdminContentHost);
   end
   else
   begin

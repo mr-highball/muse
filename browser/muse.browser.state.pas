@@ -504,6 +504,7 @@ function CopyBytes(const ASource: TByteArray): TByteArray;
 var
   I: Integer;
 begin
+  Result := nil;
   SetLength(Result, Length(ASource));
   for I := 0 to Length(ASource) - 1 do
   begin
@@ -722,7 +723,7 @@ var
   LLen: Integer;
   LLo: Integer;
 begin
-  SetLength(Result, 0);
+  Result := nil;
   LLen := Length(AText);
   if LLen = 0 then
   begin
@@ -1508,7 +1509,11 @@ end;
 
 function TMuseBrowserState.NextRequestId(const APrefix: String): String;
 var
+  {$ifdef PAS2JS}
   LTick: NativeInt;
+  {$else}
+  LTick: Int64;
+  {$endif}
   LRand: Integer;
 begin
   Inc(FRequestCounter);

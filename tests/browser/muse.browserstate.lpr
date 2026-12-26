@@ -11,6 +11,10 @@ program muse.browserstate;
 
 uses
   SysUtils,
+  muse.browser.runexamples,
+  muse.browser.runs,
+  muse.runbytes.tests,
+  muse.runs.tests,
   muse.browser.state;
 
 procedure Check(const ACondition: Boolean; const AMessage: String);
@@ -18,6 +22,51 @@ begin
   if not ACondition then
   begin
     raise Exception.Create(AMessage);
+  end;
+end;
+
+procedure CheckViewerExample;
+var
+  LBaseline: String;
+  LCandidate: String;
+  LInputs: String;
+  LError: String;
+  LBase: TRunReport;
+  LTest: TRunReport;
+  LPrompts: TRunReport;
+  LPairs: TRunPairs;
+  LId: String;
+  LIndex: Integer;
+begin
+  RunExample(LBaseline, LCandidate, LInputs);
+  Check(ParseRunReport(LBaseline, False, LBase, LError), 'Example baseline ' + LError);
+  Check(ParseRunReport(LCandidate, False, LTest, LError), 'Example candidate ' + LError);
+  Check(ParseRunReport(LInputs, True, LPrompts, LError), 'Example inputs ' + LError);
+  Check(CompareRuns(LBase, LTest, LPrompts, LPairs, LError), 'Example comparison ' + LError);
+  Check(Length(LPairs) = 7, 'Expected seven synthetic cases');
+  for LIndex := 0 to High(LPairs) do
+  begin
+    Check((LPairs[LIndex].InputIndex >= 0) and (LPairs[LIndex].Outcome <= rrSame),
+      'Unpaired synthetic case');
+    LId := LBase.Rows[LPairs[LIndex].LeftIndex].Id;
+    if LId = 'regression' then
+    begin
+      Check(LPairs[LIndex].Outcome = rrLoss, 'Example regression');
+    end
+    else if LId = 'open-end' then
+    begin
+      Check((LPairs[LIndex].Outcome = rrChanged) and not LPairs[LIndex].IsEnd,
+        'Censored data changed the exact score');
+    end
+    else if LId = 'empty' then
+    begin
+      Check(LPairs[LIndex].IsEnd and (LPairs[LIndex].Outcome = rrSame),
+        'Example empty reply');
+    end
+    else if LId = 'binary' then
+    begin
+      Check(LPairs[LIndex].Outcome = rrWin, 'Example binary comparison');
+    end;
   end;
 end;
 
@@ -136,7 +185,10 @@ begin
       (LState.HistoryQuery = '') and (LState.AdminModelId = '') and
       (LState.ActiveBranch.BranchId = '') and (Length(LState.Turns) = 0),
       'New account inherited previous session state');
-    WriteLn('PASS Muse browser state, retries and learning inputs');
+    CheckRunBytes;
+    CheckRunComparison;
+    CheckViewerExample;
+    WriteLn('PASS Muse browser state, retries, learning inputs and run comparisons');
   finally
     LState.Free;
   end;
