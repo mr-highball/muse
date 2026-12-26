@@ -370,10 +370,12 @@ end;
 
 function DefaultLookupLimits: TLookupLimits;
 begin
+  Result := Default(TLookupLimits);
   Result.Probes := 1024;
   Result.Islands := 64;
   Result.Links := 4096;
   Result.Depth := 3;
+  Result.PromptPriority := False;
 end;
 
 function Explore(const AReader: TMuseReader; const APrompt: RawByteString;

@@ -1312,8 +1312,10 @@ var
   LA: Byte;
   LB: Byte;
 begin
-  Check(not DefaultLearningLimits.RankedEndSpans,
-    'RankedEndSpans must default to False');
+  FillChar(LLimits, SizeOf(LLimits), $FF);
+  LLimits := DefaultLearningLimits;
+  Check(not LLimits.RankedEndSpans,
+    'DefaultLearningLimits left RankedEndSpans uninitialized');
   { Build 520 unique 2-byte early EOF suffixes (filling the 512-slot FIFO)
     followed by 12 occurrences of recurring late EOF suffix 'Q:E:'. }
   SetLength(LSources, 532);

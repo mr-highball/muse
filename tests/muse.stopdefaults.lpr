@@ -187,10 +187,12 @@ procedure CheckStage5OptInInference;
 var
   LAct: TActivation;
   LChild: TStopStates;
+  LCloudLookup: TCloudLookupLimits;
   LDec: TStopDecision;
   LHasPromptCloud: Boolean;
   LHasPromptIsland: Boolean;
   LI: Integer;
+  LLookup: TLookupLimits;
   LModel: TMuseModel;
   LOpts: TGenerationOptions;
   LPolicy: TStopPolicy;
@@ -200,7 +202,15 @@ var
   LReplyUn: TReplyGraph;
   LStep: TStopStep;
 begin
-  { 1. Verify all Stage 5 opt-in flags default strictly to False. }
+  { 1. Verify all Stage 5 opt-in flags initialize strictly to False even on dirty stack. }
+  FillChar(LLookup, SizeOf(LLookup), $FF);
+  LLookup := DefaultLookupLimits;
+  Check(not LLookup.PromptPriority, 'DefaultLookupLimits left PromptPriority uninitialized');
+  FillChar(LCloudLookup, SizeOf(LCloudLookup), $FF);
+  LCloudLookup := DefaultCloudLookupLimits;
+  Check(not LCloudLookup.PromptPriority,
+    'DefaultCloudLookupLimits left PromptPriority uninitialized');
+  FillChar(LOpts, SizeOf(LOpts), $FF);
   LOpts := DefaultGenerationOptions;
   LPolicy := DefaultStoppingPolicy;
   Check(not LOpts.GroundPromptRuns, 'GroundPromptRuns must default to False');
