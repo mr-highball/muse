@@ -19,7 +19,8 @@ param(
     'edit', 'editcompare', 'accounts', 'harness',
     'grounding', 'biapower', 'stopproviders', 'stopcontext',
     'feedback', 'trustfeed', 'trustcollapse', 'trusthistory', 'truststore',
-    'stopstack', 'stopcounts', 'stopvotes', 'stopframes', 'stopdefaults'
+    'stopstack', 'stopcounts', 'stopvotes', 'stopframes', 'stopdefaults',
+    'boundaryvotes', 'twinrebase', 'trustbalance'
   )
 )
 
@@ -156,7 +157,7 @@ try {
   if (Test-Path -LiteralPath 'tools/muse.serviced.lpr' -PathType Leaf) {
     $tools += 'muse.serviced'
   }
-  $tools += 'muse.stoptrial'
+  $tools += 'muse.stoptrial', 'muse.boundarytrial'
   $tools += 'muse.ranktrial'
   $tools += 'muse.rankpairs'
   $tools += 'muse.themisadmin', 'muse.themisreview', 'muse.themisnovel', 'muse.themiscopy', 'muse.themisrelevance', 'muse.themisbench'

@@ -14,6 +14,7 @@ interface
 uses
   muse.model,
   muse.lookup,
+  muse.evaluation,
   muse.rank,
   muse.termination;
 
@@ -90,6 +91,20 @@ function DefaultGenerationOptions: TGenerationOptions;
 function BaselineGenerationOptions: TGenerationOptions;
 function DefaultGenerationPolicy(const AReader: TMuseReader;
   const AOptions: TGenerationOptions): TStopPolicy;
+function StepCloudLimits(const ABase: TCloudLookupLimits;
+  const AProbesUsed, AReadsUsed, ATransUsed: Integer;
+  var ALimited: Boolean): TCloudLookupLimits;
+procedure ObserveRead(var AReply: TReplyGraph; const AActive: TActivation);
+procedure StripPreEmissionBoundaryEvidence(var AStep: TStopStep;
+  const AKeepFluxForBia: Boolean);
+procedure PopulateSourceIslandEvidence(const AActive: TActivation;
+  const ASourceId: Cardinal; const ACue: RawByteString; var AStep: TStopStep);
+procedure PopulateConditionedCueEvidence(const AActive: TActivation;
+  const AAllPreds: TPredictions; var AStep: TStopStep);
+function BuildActiveCloudEvidences(const AActive: TActivation;
+  const APrefix, APrompt: RawByteString; const ADepth, APrevStreamLen: Integer;
+  const ASourceIsland: Cardinal; const ACue: RawByteString;
+  const AMask: TCloudMask): TStopCloudEvidences;
 function Generate(const AReader: TMuseReader; const APrompt: RawByteString;
   const AHistory: TMuseSpans; const AOptions: TGenerationOptions): TReplyGraph;
 function GenerateWithStopping(const AReader: TMuseReader; const APrompt: RawByteString;
@@ -117,7 +132,6 @@ uses
   SysUtils,
   Math,
   muse.clouds,
-  muse.evaluation,
   muse.topology,
   muse.trust,
   muse.stop.ensemble,
@@ -2055,7 +2069,9 @@ var
     K: Integer;
   begin
     Result := False;
-    if (not LCanHardDirectives) or (LComplete = NegInfinity) or
+    if ((not LCanHardDirectives) and
+      not (APolicy.SharedBoundaries and APolicy.AllowSoftDirectives)) or
+      (LComplete = NegInfinity) or
       (AParentIdx < 0) or (AParentIdx >= LCount) or
       LStates[AParentIdx].Terminal then
     begin
@@ -2068,12 +2084,170 @@ var
         not LStates[K].SiteForbidsStop and
         (LStates[K].Parent = LStates[AParentIdx].Parent) and
         (LStates[K].Layer = LStates[AParentIdx].Layer) and
+        (LPaths[K].Node.Source = LPaths[AParentIdx].Node.Source) and
+        (LPaths[K].Node.Target = LPaths[AParentIdx].Node.Target) and
+        (LPaths[K].Node.Cue = LPaths[AParentIdx].Node.Cue) and
+        (LPaths[K].Node.Given = LPaths[AParentIdx].Node.Given) and
+        (LPaths[K].Node.Value = LPaths[AParentIdx].Node.Value) and
         (LPaths[K].Text = LPaths[AParentIdx].Text) and
         (LPaths[K].LogScore >= LComplete - 1e-9) then
       begin
         Exit(True);
       end;
     end;
+  end;
+
+  function TwinOf(const AParentIdx: Integer): Integer;
+  var
+    K: Integer;
+  begin
+    Result := -1;
+    if (AParentIdx < 0) or (AParentIdx >= LCount) or
+      LStates[AParentIdx].Terminal then
+    begin
+      Exit;
+    end;
+    for K := 0 to LCount - 1 do
+    begin
+      if (K <> AParentIdx) and LStates[K].Terminal and
+        (LStates[K].BoundarySocket <> bsVoid) and
+        (LStates[K].Parent = LStates[AParentIdx].Parent) and
+        (LStates[K].Layer = LStates[AParentIdx].Layer) and
+        (LPaths[K].Node.Source = LPaths[AParentIdx].Node.Source) and
+        (LPaths[K].Node.Target = LPaths[AParentIdx].Node.Target) and
+        (LPaths[K].Node.Cue = LPaths[AParentIdx].Node.Cue) and
+        (LPaths[K].Node.Given = LPaths[AParentIdx].Node.Given) and
+        (LPaths[K].Node.Value = LPaths[AParentIdx].Node.Value) and
+        (LPaths[K].Text = LPaths[AParentIdx].Text) then
+      begin
+        Exit(K);
+      end;
+    end;
+  end;
+
+  function LogSum(const ALeft, ARight: Double): Double;
+  var
+    LHigh: Double;
+    LLow: Double;
+  begin
+    if ALeft = NegInfinity then
+    begin
+      Exit(ARight);
+    end;
+    if ARight = NegInfinity then
+    begin
+      Exit(ALeft);
+    end;
+    LHigh := Max(ALeft, ARight);
+    LLow := Min(ALeft, ARight);
+    Result := LHigh + Ln(1.0 + Exp(LLow - LHigh));
+  end;
+
+  function RankDelta(const AIndex: Integer): Double;
+  var
+    LParentIndex: Integer;
+  begin
+    Result := 0;
+    if Length(LRanked) = 0 then
+    begin
+      Exit;
+    end;
+    Result := LRanked[AIndex].Reward;
+    LParentIndex := LStates[AIndex].Parent;
+    if LParentIndex >= 0 then
+    begin
+      Result := Result - LRanked[LParentIndex].Reward;
+    end;
+  end;
+
+  procedure RecomputeBestPartial;
+  var
+    K: Integer;
+  begin
+    LBest := -1;
+    for K := 0 to LCount - 1 do
+    begin
+      if not LStates[K].Terminal and
+        (LStates[K].BoundarySocket <> bsVoid) and
+        LPaths[K].OwnerValid and LPaths[K].CloudValid and
+        PreferPartial(K, LBest) then
+      begin
+        LBest := K;
+      end;
+    end;
+  end;
+
+  function RebaseTerminalTwin(const AParentIdx: Integer;
+    const ABoundary: TStopDecision): Boolean;
+  var
+    LFused: TStopDecision;
+    LLiveDelta: Double;
+    LLocalMass: Double;
+    LLogMass: Double;
+    LStopDelta: Double;
+    LStopIdx: Integer;
+  begin
+    Result := False;
+    if not (APolicy.SharedBoundaries and APolicy.AllowSoftDirectives) then
+    begin
+      Exit;
+    end;
+    LStopIdx := TwinOf(AParentIdx);
+    if LStopIdx < 0 then
+    begin
+      Exit;
+    end;
+    if not FuseStopBoundary(APolicy, LStopPaths[AParentIdx].Decision,
+      ABoundary, LFused) then
+    begin
+      Exit;
+    end;
+
+    { The graph ranker scores terminal and live graphs independently. Remove
+      its edge delta while replacing the stop odds, then restore it. This
+      keeps stopping and output quality as separate learned judgments. }
+    LLiveDelta := RankDelta(AParentIdx);
+    LStopDelta := RankDelta(LStopIdx);
+    LLocalMass := LStates[AParentIdx].Weight / Exp(LLiveDelta) +
+      LStates[LStopIdx].Weight / Exp(LStopDelta);
+    LLogMass := LogSum(LPaths[AParentIdx].LogScore - LLiveDelta,
+      LPaths[LStopIdx].LogScore - LStopDelta);
+
+    if LFused.Effective <= 0 then
+    begin
+      LStates[LStopIdx].Terminal := False;
+      LStates[LStopIdx].BoundarySocket := bsLiveOnly;
+      LStates[LStopIdx].Weight := 0;
+      LPaths[LStopIdx].LogScore := NegInfinity;
+    end
+    else
+    begin
+      LStates[LStopIdx].Weight :=
+        LLocalMass * LFused.Effective * Exp(LStopDelta);
+      LPaths[LStopIdx].LogScore :=
+        LLogMass + Ln(LFused.Effective) + LStopDelta;
+    end;
+    if LFused.Effective >= 1 then
+    begin
+      LStates[AParentIdx].Weight := 0;
+      LPaths[AParentIdx].LogScore := NegInfinity;
+    end
+    else
+    begin
+      LStates[AParentIdx].Weight :=
+        LLocalMass * (1.0 - LFused.Effective) * Exp(LLiveDelta);
+      LPaths[AParentIdx].LogScore :=
+        LLogMass + Ln(1.0 - LFused.Effective) + LLiveDelta;
+    end;
+
+    LStopPaths[AParentIdx].Decision := LFused;
+    LStopPaths[AParentIdx].Decision.Terminal := False;
+    LStopPaths[LStopIdx].Decision := LFused;
+    LStopPaths[LStopIdx].Decision.Terminal := True;
+    Inc(ATrace.BoundariesFused);
+    RecomputeCompleteBounds;
+    RecomputeBestPartial;
+    Result := True;
   end;
 
   procedure RankBranch(const AParent: Integer; const ATerminal: Boolean);
@@ -2614,7 +2788,7 @@ var
   end;
 
   procedure Propose(const AParent: Integer; var AReply: TReplyGraph;
-    out ATwinInvalidated: Boolean);
+    const ABoundaryProbe: Boolean; out ATwinInvalidated: Boolean);
   var
     LPrefix: RawByteString;
     LActive: TActivation;
@@ -2631,6 +2805,9 @@ var
     LStartCount: Integer;
     LHasEmptyChoice: Boolean;
     LBoundarySeen: Boolean;
+    LBoundaryDecision: TStopDecision;
+    LBoundaryEvaluations: Integer;
+    LBoundaryFused: Boolean;
     LPrefixRequiresZeroByteStop: Boolean;
     LPrefixBlocksContinue: Boolean;
     LPrefixHasSuppressedBytes: Boolean;
@@ -2754,6 +2931,18 @@ var
           LResolvedTrust := ResolveStopTrust(APolicy, LStep.Regions);
           EvaluateStopping(APolicy, LStep, LParentStates, LStopPath.States,
             LStopPath.Decision, LResolvedTrust);
+        end;
+        if AParent >= 0 then
+        begin
+          Inc(LBoundaryEvaluations);
+          if LBoundaryEvaluations = 1 then
+          begin
+            LBoundaryDecision := LStopPath.Decision;
+          end
+          else
+          begin
+            LBoundaryDecision := Default(TStopDecision);
+          end;
         end;
         if Length(LBoundaries) > 0 then
         begin
@@ -2887,7 +3076,11 @@ var
         end;
         LAdmitEmpty := LHasWinnerProviders and
           ActiveCloudsHasVacuumOrAccept(LStep.ActiveClouds, False) and
-          HasBoundaryStopVote(APolicy, LStopPath.Decision);
+          HasBoundaryStopVote(APolicy, LStopPath.Decision) and
+          { An authored empty link retains its own node and constraints.
+            Only a synthetic soft probe would duplicate the rebased twin. }
+          (AIsExplicitChoice or
+          not (APolicy.SharedBoundaries and APolicy.AllowSoftDirectives));
         if LAdmitEmpty then
         begin
           AddChoice(AParent, AChoice, LMask, True, LActive, LStep.Signal,
@@ -3032,6 +3225,9 @@ var
     LStartCount := LCount;
     LHasEmptyChoice := False;
     LBoundarySeen := False;
+    LBoundaryDecision := Default(TStopDecision);
+    LBoundaryEvaluations := 0;
+    LBoundaryFused := False;
     LPrefixRequiresZeroByteStop := False;
     LPrefixBlocksContinue := False;
     LPrefixHasSuppressedBytes := False;
@@ -3053,13 +3249,19 @@ var
         LBoundaryChoice.Probability := 1.0;
         LBoundaryChoice.StopChance := 1.0;
         EvaluateBoundaryAtPrefix(LBoundaryChoice, False);
+        if LBoundaryEvaluations = 1 then
+        begin
+          LBoundaryFused := RebaseTerminalTwin(AParent, LBoundaryDecision);
+          ATwinInvalidated := ATwinInvalidated or LBoundaryFused;
+        end;
         if LPrefixEmptyForbidsStop then
         begin
-          ATwinInvalidated := InvalidateTerminalTwins(AParent);
+          ATwinInvalidated := InvalidateTerminalTwins(AParent) or
+            ATwinInvalidated;
         end
         else if LPrefixVoidedTwins then
         begin
-          ATwinInvalidated := VoidTerminalTwins(AParent);
+          ATwinInvalidated := VoidTerminalTwins(AParent) or ATwinInvalidated;
         end;
         if LCount > LStartCount then
         begin
@@ -3139,14 +3341,30 @@ var
       end;
       if AParent >= 0 then
       begin
+        if LBoundaryEvaluations = 1 then
+        begin
+          LBoundaryFused := RebaseTerminalTwin(AParent, LBoundaryDecision);
+          ATwinInvalidated := ATwinInvalidated or LBoundaryFused;
+        end;
         if LPrefixEmptyForbidsStop then
         begin
-          ATwinInvalidated := InvalidateTerminalTwins(AParent);
+          ATwinInvalidated := InvalidateTerminalTwins(AParent) or
+            ATwinInvalidated;
         end
         else if LPrefixVoidedTwins then
         begin
-          ATwinInvalidated := VoidTerminalTwins(AParent);
+          ATwinInvalidated := VoidTerminalTwins(AParent) or ATwinInvalidated;
         end;
+      end;
+      if APolicy.SharedBoundaries and APolicy.AllowSoftDirectives and
+        (AParent >= 0) and
+        ((ABoundaryProbe and not LBoundaryFused) or
+        (LBoundaryFused and
+        (LPaths[AParent].LogScore < LComplete) and
+        (not LCloudContinue or
+        (LPaths[AParent].LogScore < LComplete - 4.0)))) then
+      begin
+        Exit;
       end;
       { Phase 2: evaluate non-empty continuations leaving LPrefix. }
       if (not LPrefixRequiresZeroByteStop) and (not LPrefixBlocksContinue) then
@@ -3241,7 +3459,8 @@ begin
     LRevTotalStop := AReader.RevisionStopCount;
     LRevTotalCont := AReader.RevisionContCount;
     SetLength(LStopPaths, MaximumPathStates);
-    if APolicy.CaptureRegions and LHasWinnerProviders then
+    if (APolicy.CaptureRegions or APolicy.SharedBoundaries) and
+      LHasWinnerProviders then
     begin
       SetLength(LBoundaries, MaximumPathStates + 1);
     end;
@@ -3288,7 +3507,7 @@ begin
   LCloudTransUsed := 0;
   Result.Rounds := 1;
   LTwinInvalidated := False;
-  Propose(-1, Result, LTwinInvalidated);
+  Propose(-1, Result, False, LTwinInvalidated);
   LParent := 0;
   while (LParent < LCount) and not LTruncated do
   begin
@@ -3319,9 +3538,25 @@ begin
     LNormalExpand := (LPaths[LParent].LogScore >= LComplete) or
       (LCloudContinue and (LPaths[LParent].LogScore >= LComplete - 4.0));
     LTwinProbe := (not LNormalExpand) and LUseProviders and
+      not LStates[LParent].Terminal and (LDepth < AOptions.MaxRounds) and
       LPaths[LParent].OwnerValid and LPaths[LParent].CloudValid and
       (LPaths[LParent].LogScore >= LComplete - 8.0) and
       HasWinningTerminalTwin(LParent);
+    if LTwinProbe and APolicy.SharedBoundaries and
+      APolicy.AllowSoftDirectives then
+    begin
+      if (APolicy.MaxSoftBoundaryProbes = 0) or
+        ((APolicy.MaxSoftBoundaryProbes > 0) and
+        (ATrace.SoftBoundaryProbes >= APolicy.MaxSoftBoundaryProbes)) then
+      begin
+        Inc(ATrace.SoftBoundarySkipped);
+        LTwinProbe := False;
+      end
+      else
+      begin
+        Inc(ATrace.SoftBoundaryProbes);
+      end;
+    end;
     if not LStates[LParent].Terminal and (LDepth < AOptions.MaxRounds) and
       (LNormalExpand or LTwinProbe) then
     begin
@@ -3343,7 +3578,7 @@ begin
         LSavedRounds := Result.Rounds;
         LSavedTruncated := LTruncated;
         LTwinInvalidated := False;
-        Propose(LParent, Result, LTwinInvalidated);
+        Propose(LParent, Result, True, LTwinInvalidated);
         if not LTwinInvalidated then
         begin
           LCount := LSavedCount;
@@ -3362,7 +3597,7 @@ begin
           Result.Rounds := LSavedRounds;
           LTruncated := LSavedTruncated;
         end
-        else if LDepth + 1 > Result.Rounds then
+        else if (LCount > LSavedCount) and (LDepth + 1 > Result.Rounds) then
         begin
           Result.Rounds := LDepth + 1;
         end;
@@ -3382,7 +3617,7 @@ begin
         end;
         Result.Rounds := Max(Result.Rounds, LDepth + 1);
         LTwinInvalidated := False;
-        Propose(LParent, Result, LTwinInvalidated);
+        Propose(LParent, Result, False, LTwinInvalidated);
       end;
     end;
     if APolicy.GraphRanker = nil then
@@ -3749,6 +3984,9 @@ begin
               (LStates[LIndex].Parent = LStates[LSelected].Parent) and
               (LPaths[LIndex].Node.Source = LPaths[LSelected].Node.Source) and
               (LPaths[LIndex].Node.Target = LPaths[LSelected].Node.Target) and
+              (LPaths[LIndex].Node.Cue = LPaths[LSelected].Node.Cue) and
+              (LPaths[LIndex].Node.Given = LPaths[LSelected].Node.Given) and
+              (LPaths[LIndex].Node.Value = LPaths[LSelected].Node.Value) and
               (LPaths[LIndex].Text = LPaths[LSelected].Text) then
             begin
               ATrace.Boundaries[Length(Result.Nodes)] := LBoundaries[LIndex + 1];

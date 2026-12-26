@@ -1628,6 +1628,9 @@ var
   LPrompt: RawByteString;
   LReader: TBoundedLineReader;
   LSnapshot: ITrustGraph;
+  LContinueTrials: Int64;
+  LStopTrials: Int64;
+  LEstimate: TTrustEstimate;
   LEdge: TTrustEdge;
   LSourceMode: Boolean;
 begin
@@ -1726,8 +1729,13 @@ begin
       begin
         LEdge := Default(TTrustEdge);
       end;
+      TrustClassTrials(LSnapshot, trGlobal, 0, LPolicy.ProviderName(LIndex),
+        LContinueTrials, LStopTrials);
+      LEstimate := EstimateTrust(LSnapshot, nil, LPolicy.ProviderName(LIndex));
       WriteLn('trust-provider key=', LPolicy.ProviderName(LIndex),
-        ' trials=', LEdge.Trials, ' loss-millionths=', LEdge.Loss);
+        ' trials=', LEdge.Trials, ' loss-millionths=', LEdge.Loss,
+        ' continue-trials=', LContinueTrials, ' stop-trials=', LStopTrials,
+        ' multiplier=', LEstimate.Multiplier:0:6);
     end;
     WriteLn('trust-learn model=', AReader.ModelId,
       ' revision=', AReader.Revision,

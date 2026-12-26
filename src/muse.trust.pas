@@ -22,6 +22,8 @@ const
   MaximumTrustTrials = 1000000000;
   TrustLossScale = 1000000;
   TrustCoverage = '@coverage';
+  TrustContinuePrefix = '@0:';
+  TrustStopPrefix = '@1:';
   MaximumRegionsPerKind = 8;
 
 type
@@ -82,12 +84,21 @@ function TrustRegions(const AActive: TActivation; const AInputLength: Integer;
   const AExcludeClouds: TCloudIds = nil): TTrustRegions;
 function EstimateTrust(const AGraph: ITrustGraph; const ARegions: TTrustRegions;
   const AProvider: String): TTrustEstimate;
+function TrustClassProvider(const AProvider: String;
+  const AStop: Boolean): String;
+function FindTrustClasses(const AGraph: ITrustGraph; const AKind: TTrustKind;
+  const AId: Cardinal; const AProvider: String;
+  out AContinue, AStop: TTrustEdge): Boolean;
+function TrustClassTrials(const AGraph: ITrustGraph; const AKind: TTrustKind;
+  const AId: Cardinal; const AProvider: String;
+  out AContinueTrials, AStopTrials: Int64): Boolean;
 
 implementation
 
 uses
   SysUtils,
-  Math;
+  Math,
+  argo.hash;
 
 type
   TMemoryTrustGraph = class(TInterfacedObject, ITrustGraph)
@@ -410,9 +421,16 @@ function EstimateTrust(const AGraph: ITrustGraph; const ARegions: TTrustRegions;
 const
   CPrior = 8.0;
 var
+  LContinue: TTrustEdge;
+  LStop: TTrustEdge;
   LRegion: TTrustRegion;
   LEdge: TTrustEdge;
   LBase: Double;
+  LContinueBase: Double;
+  LStopBase: Double;
+  LContinueFound: Boolean;
+  LStopFound: Boolean;
+  LClassTrials: Int64;
   LMean: Double;
   LSupport: Double;
   LContrast: Double;
@@ -429,6 +447,65 @@ begin
   { Shrink sparse regions toward the global error. Several overlapping
     matches can describe the very same trials, so take one contrast per
     provider instead of counting every correlated match independently. }
+  { New graphs retain stop and continuation losses separately. Do not let
+    the much more common continuation class make an always-continue provider
+    appear reliable. Both classes must be observed before either can move a
+    provider away from neutral. Old aggregate-only graphs retain their exact
+    legacy interpretation. }
+  LContinueFound := AGraph.Find(trGlobal, 0,
+    TrustClassProvider(AProvider, False), LContinue);
+  LStopFound := AGraph.Find(trGlobal, 0,
+    TrustClassProvider(AProvider, True), LStop);
+  if LContinueFound or LStopFound then
+  begin
+    { One observed class is deliberately neutral. Applicability is learned
+      only after the provider has faced both an ending and a continuation. }
+    if not (LContinueFound and LStopFound) then
+    begin
+      Exit;
+    end;
+    LContinueBase := LContinue.Loss /
+      (Double(LContinue.Trials) * TrustLossScale);
+    LStopBase := LStop.Loss / (Double(LStop.Trials) * TrustLossScale);
+    LClassTrials := Min(LContinue.Trials, LStop.Trials);
+    LSupport := LClassTrials / (LClassTrials + CPrior);
+    LBase := 0.25 + ((LContinueBase + LStopBase) / 2 - 0.25) *
+      LSupport;
+    Result.Trials := Min(LContinue.Trials, LStop.Trials);
+    LError := LBase;
+    LBest := 0;
+    for LRegion in ARegions do
+    begin
+      if (LRegion.Kind = trGlobal) or not FindTrustClasses(AGraph,
+        LRegion.Kind, LRegion.Id, AProvider, LContinue, LStop) then
+      begin
+        Continue;
+      end;
+      if (LRegion.Span < Int64(LContinue.MinSpan)) or
+        (LRegion.Span < Int64(LStop.MinSpan)) then
+      begin
+        Continue;
+      end;
+      LClassTrials := Min(LContinue.Trials, LStop.Trials);
+      LSupport := LClassTrials / (LClassTrials + CPrior);
+      LMean := LBase + ((LContinue.Loss /
+        (Double(LContinue.Trials) * TrustLossScale) +
+        LStop.Loss / (Double(LStop.Trials) * TrustLossScale)) / 2 -
+        LBase) * LSupport;
+      LContrast := LMean - LBase;
+      LSpecificity := Abs(LContrast) * Sqrt(Max(1, LRegion.Span));
+      if LSpecificity > LBest then
+      begin
+        LBest := LSpecificity;
+        LError := LBase + LContrast;
+        Result.Kind := LRegion.Kind;
+        Result.Id := LRegion.Id;
+        Result.Trials := Min(LContinue.Trials, LStop.Trials);
+      end;
+    end;
+    Result.Multiplier := Exp(4 * (0.25 - LError));
+    Exit;
+  end;
   LBase := 0.25;
   if AGraph.Find(trGlobal, 0, AProvider, LEdge) then
   begin
@@ -467,6 +544,72 @@ begin
     end;
   end;
   Result.Multiplier := Exp(4 * (0.25 - LError));
+end;
+
+function TrustClassProvider(const AProvider: String;
+  const AStop: Boolean): String;
+begin
+  if AStop then
+  begin
+    Result := TrustStopPrefix + AProvider;
+  end
+  else
+  begin
+    Result := TrustContinuePrefix + AProvider;
+  end;
+  if Length(Result) > MaximumTrustName then
+  begin
+    { Configuration keys may fill the entire legacy field. Keep a
+      separate reserved namespace for their class edges. }
+    Result := Copy(Result, 1, 2) + '#' + ArgoSha256(BytesOf(AProvider));
+  end;
+end;
+
+function FindTrustClasses(const AGraph: ITrustGraph; const AKind: TTrustKind;
+  const AId: Cardinal; const AProvider: String;
+  out AContinue, AStop: TTrustEdge): Boolean;
+var
+  LContinueName: String;
+  LStopName: String;
+begin
+  AContinue := Default(TTrustEdge);
+  AStop := Default(TTrustEdge);
+  if AGraph = nil then
+  begin
+    Exit(False);
+  end;
+  LContinueName := TrustClassProvider(AProvider, False);
+  LStopName := TrustClassProvider(AProvider, True);
+  Result := (LContinueName <> '') and (LStopName <> '') and
+    AGraph.Find(AKind, AId, LContinueName, AContinue) and
+    AGraph.Find(AKind, AId, LStopName, AStop);
+end;
+
+function TrustClassTrials(const AGraph: ITrustGraph; const AKind: TTrustKind;
+  const AId: Cardinal; const AProvider: String;
+  out AContinueTrials, AStopTrials: Int64): Boolean;
+var
+  LContinue: TTrustEdge;
+  LName: String;
+  LStop: TTrustEdge;
+begin
+  AContinueTrials := 0;
+  AStopTrials := 0;
+  if AGraph = nil then
+  begin
+    Exit(False);
+  end;
+  LName := TrustClassProvider(AProvider, False);
+  if (LName <> '') and AGraph.Find(AKind, AId, LName, LContinue) then
+  begin
+    AContinueTrials := LContinue.Trials;
+  end;
+  LName := TrustClassProvider(AProvider, True);
+  if (LName <> '') and AGraph.Find(AKind, AId, LName, LStop) then
+  begin
+    AStopTrials := LStop.Trials;
+  end;
+  Result := (AContinueTrials > 0) or (AStopTrials > 0);
 end;
 
 end.

@@ -14,6 +14,9 @@ uses
   Math,
   SysUtils,
   muse.generation,
+  muse.lookup,
+  muse.training,
+  muse.termination,
   muse.model,
   muse.rank,
   muse.themis,
@@ -23,6 +26,8 @@ uses
   muse.themis.links,
   muse.themis.engine,
   muse.context,
+  muse.trust,
+  muse.trust.store,
   muse.themis.types;
 
 const
@@ -211,32 +216,123 @@ begin
   end;
 end;
 
+type
+  TDepthVote = class(TStopProviderBase, IStopBoundaryProvider)
+  public
+    Preferred: Integer;
+    class function Family: String; override;
+    function NeedsTopology: Boolean; override;
+    procedure Evaluate(const AStep: TStopStep; const AParent: IStopState;
+      out AChild: IStopState; out AVote: TStopVote); override;
+  end;
+
+class function TDepthVote.Family: String;
+begin
+  Result := 'depth-fixture';
+end;
+
+function TDepthVote.NeedsTopology: Boolean;
+begin
+  Result := False;
+end;
+
+procedure TDepthVote.Evaluate(const AStep: TStopStep; const AParent: IStopState;
+  out AChild: IStopState; out AVote: TStopVote);
+begin
+  AChild := nil;
+  AVote := Default(TStopVote);
+  if AStep.Choice.Link.Value = '' then
+  begin
+    AVote.Confidence := 1.0;
+    AVote.StopChance := Ord(AStep.Depth = Preferred);
+  end;
+end;
+
+procedure CheckDepthVote(const AReader: TMuseReader;
+  const AEngine: IMuseContextGenerator; const APrompt: RawByteString;
+  const AOptions: TGenerationOptions; const ADepth: Integer);
+var
+  LPolicy: TStopPolicy;
+  LProbe: TDepthVote;
+  LReply: TReplyGraph;
+  LTrace: TStopTrace;
+begin
+  LProbe := TDepthVote.Create;
+  LProbe.Preferred := ADepth;
+  LPolicy := Default(TStopPolicy);
+  LPolicy.AllowSoftDirectives := True;
+  LPolicy.SharedBoundaries := True;
+  AddStopProvider(LPolicy, LProbe);
+  LReply := AEngine.Generate(AReader, APrompt, nil, AOptions, LPolicy, LTrace);
+  Check((Length(LReply.Output) = ADepth) and (LTrace.BoundariesFused > 0) and
+    (Length(LTrace.Steps) = ADepth) and LTrace.Steps[ADepth - 1].Fused and
+    (LTrace.Steps[ADepth - 1].Effective > 0.99) and
+    (LReply.Reason = grBudget) and LReply.Nodes[ADepth].Open,
+    'Boundary-only provider failed to select a different open WFC horizon');
+end;
+
 procedure CheckEngine(const ARoot, ASource, AHash: String; const AJudge: TThemis;
   const AGraph: TThemisGraph);
 var
   LBase: String;
   LEngine: IMuseContextGenerator;
+  LRejected: Boolean;
+  LReader: TMemoryModelReader;
+  LTrace: TStopTrace;
+  LPrompt: RawByteString;
+  LSnapshot: TContextSnapshot;
+  LDiagnostic: TContextDiagnostic;
   LOptions: TGenerationOptions;
   LReply: TReplyGraph;
 begin
   LBase := IncludeTrailingPathDelimiter(ARoot) + 'broad-a';
   AJudge.Save(LBase + '.profile');
   LearnThemisLinks(ASource, CCorpusBytes, AHash, LBase + '.links');
-  LEngine := TThemisEngine.Create(LBase, 'target', 'r1');
+  SaveTrustGraph(LBase + '.trust', CreateTrustGraph('target', 'r1', nil));
+  LRejected := False;
+  try
+    LEngine := TThemisEngine.Create(LBase, 'target', 'r2', LBase + '.trust');
+  except
+    on EArgumentException do
+    begin
+      LRejected := True;
+    end;
+  end;
+  Check(LRejected, 'Engine accepted a trust graph from another revision');
+  LEngine := TThemisEngine.Create(LBase, 'target', 'r1', LBase + '.trust');
   Check(LEngine.Matches('target', 'r1') and not LEngine.Matches('target', 'r2')
     and not LEngine.Matches('other', 'r1'), 'Engine revision scope');
   LOptions := DefaultGenerationOptions;
   LOptions.MaxRounds := 4;
   LOptions.MaxBytes := 12;
-  LReply := LEngine.Generate(Sequence(400, 32), nil, LOptions);
-  Check(LReply.HasCandidate and (Length(LReply.Output) <= 4) and
-    (LReply.ModelId = 'target') and (LReply.Revision = 'r1') and
-    (LReply.Reason = grBudget) and LReply.Nodes[High(LReply.Nodes)].Open,
-    'Engine did not respect prompt budget and revision');
-  LOptions.MaxBytes := 0;
-  LReply := LEngine.Generate(Sequence(400, 32), nil, LOptions);
-  Check(not LReply.HasCandidate and (LReply.Output = '') and
-    (LReply.Diagnostics.Budget = gbBytes), 'Engine lost zero budget');
+  LPrompt := Sequence(400, 32);
+  LReader := TMemoryModelReader.Create('target', 'r1',
+    Train([LPrompt + 'ABC', LPrompt + 'BCA'], 1, 2));
+  try
+    LReply := LEngine.Generate(LReader, LPrompt, nil, LOptions,
+      DefaultGenerationPolicy(LReader, LOptions), LTrace);
+    Check(LReply.HasCandidate and (Length(LReply.Output) <= 4) and
+      (LReply.ModelId = 'target') and (LReply.Revision = 'r1') and
+      (LReply.Reason = grBudget) and LReply.Nodes[High(LReply.Nodes)].Open,
+      'Engine did not respect prompt budget and revision');
+    Check((Length(LTrace.Steps) = Length(LReply.Output)) and
+      (Length(LTrace.Steps[0].Votes) = 10) and (LTrace.TopologyPasses > 0) and
+      (LTrace.Steps[0].Votes[0].Confidence > 0) and
+      (LTrace.Steps[0].Effective = LReply.Nodes[0].StopChance),
+      'Themis did not consult the pinned stopping ensemble');
+    Check(StartContextWithGenerator(LReader, LPrompt, LOptions, LEngine,
+      LSnapshot, LDiagnostic) and (LSnapshot.Graph.Output = LReply.Output),
+      'Context missed the shared stopping path');
+    CheckDepthVote(LReader, LEngine, LPrompt, LOptions, 1);
+    CheckDepthVote(LReader, LEngine, LPrompt, LOptions, 3);
+    LOptions.MaxBytes := 0;
+    LReply := LEngine.Generate(LReader, LPrompt, nil, LOptions,
+      DefaultGenerationPolicy(LReader, LOptions), LTrace);
+    Check(not LReply.HasCandidate and (LReply.Output = '') and
+      (LReply.Diagnostics.Budget = gbBytes), 'Engine lost zero budget');
+  finally
+    LReader.Free;
+  end;
   LReply := ContinueThemis(AJudge, AGraph, Sequence(400, 32), nil,
     ThemisMaxExtent, 42, tmRaw);
   Check(LReply.HasCandidate and (Length(LReply.Output) = 256) and

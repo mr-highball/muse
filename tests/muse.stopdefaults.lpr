@@ -68,11 +68,11 @@ begin
   end;
   Check(LRejected, 'Unknown provider did not fail');
   LPolicy := DefaultStoppingPolicy;
-  Check((LPolicy.Count = 7) and LPolicy.AllowSoftDirectives and
-    (LPolicy.Mode = smSupported), 'Default profile must contain seven soft voters');
-  Check((LPolicy.ProviderName(2) = 'vacuum') and (LPolicy.ProviderName(3) = 'kirchhoff') and
-    (LPolicy.ProviderName(4) = 'pid') and (LPolicy.ProviderName(5) = 'negspace') and
-    (LPolicy.ProviderName(6) = 'petri'), 'Unexpected boundary provider order');
+  Check((LPolicy.Count = 10) and LPolicy.AllowSoftDirectives and
+    (LPolicy.Mode = smSupported), 'Default profile must contain ten soft voters');
+  Check((LPolicy.ProviderName(5) = 'vacuum') and (LPolicy.ProviderName(6) = 'kirchhoff') and
+    (LPolicy.ProviderName(7) = 'pid') and (LPolicy.ProviderName(8) = 'negspace') and
+    (LPolicy.ProviderName(9) = 'petri'), 'Unexpected boundary provider order');
   Check(TProbeProvider.Constructions = 0, 'An unused provider joined the calibrated policy');
   LFirst := StopProviders.Instantiate('lazy-probe');
   LSecond := StopProviders.Require('lazy-probe').Create;
@@ -124,7 +124,7 @@ begin
   try
     Check(LReader.OpenStatus = rsReady, LReader.LastError);
     LPolicy := DefaultGenerationPolicy(LReader, LOptions);
-    Check((LPolicy.Count = 7) and (LPolicy.Trust = nil), 'Missing trust disabled the ensemble');
+    Check((LPolicy.Count = 10) and (LPolicy.Trust = nil), 'Missing trust disabled the ensemble');
     Check(DefaultGenerationPolicy(LReader, BaselineGenerationOptions).Count = 0,
       'Baseline included providers');
     LLearner := TTrustLearner.Create(LReader);
@@ -152,7 +152,7 @@ begin
     LReply := Generate(LReader, 'A', nil, LOptions);
     Check(LReply.HasCandidate and (LReply.Output = LExpected.Output) and
       (LReply.Reason = LExpected.Reason) and (Length(LTrace.Steps) > 0) and
-      (Length(LTrace.Steps[0].Votes) = 7), 'Generate did not follow the calibrated default');
+      (Length(LTrace.Steps[0].Votes) = 10), 'Generate did not follow the calibrated default');
     Check(StartContext(LReader, 'A', LOptions, LSnapshot, LDiagnostic) and
       (LSnapshot.Graph.Output = LExpected.Output), 'Context default differs from Generate');
     LPolicy.Trust := nil;
@@ -202,7 +202,7 @@ var
   LReplyUn: TReplyGraph;
   LStep: TStopStep;
 begin
-  { 1. Verify all Stage 5 opt-in flags initialize strictly to False even on dirty stack. }
+  { 1. Verify default choices even on a dirty stack. }
   FillChar(LLookup, SizeOf(LLookup), $FF);
   LLookup := DefaultLookupLimits;
   Check(not LLookup.PromptPriority, 'DefaultLookupLimits left PromptPriority uninitialized');
@@ -217,7 +217,8 @@ begin
   Check(not LOpts.Lookup.PromptPriority, 'Lookup.PromptPriority must default to False');
   Check(not LOpts.CloudLookup.PromptPriority,
     'CloudLookup.PromptPriority must default to False');
-  Check(not LPolicy.SoftByteSuppression, 'SoftByteSuppression must default to False');
+  Check(LPolicy.SharedBoundaries and LPolicy.SoftByteSuppression,
+    'Shared soft policy must leave byte eligibility intact');
 
   { 2. P3a (GroundPromptRuns): 15-byte dash cue on 24-dash prompt. }
   LModel := Default(TMuseModel);
@@ -297,7 +298,7 @@ begin
 
   EvaluateStopping(LPolicy, LStep, nil, LChild, LDec);
   Check(LDec.HasSuppressedBytes,
-    'Default soft policy must preserve legacy SuppressedBytes parity');
+    'Explicit legacy soft policy must preserve legacy SuppressedBytes parity');
 
   LPolicy.SoftByteSuppression := True;
   EvaluateStopping(LPolicy, LStep, nil, LChild, LDec);

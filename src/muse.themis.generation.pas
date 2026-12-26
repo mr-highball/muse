@@ -17,7 +17,8 @@ uses
   muse.rank,
   muse.themis,
   muse.themis.graph,
-  muse.themis.links;
+  muse.themis.links,
+  muse.themis.stopping;
 
 const
   ThemisMaxExtent = 256;
@@ -38,7 +39,8 @@ function ContinueThemis(const AJudge: TThemis; const AGraph: TThemisGraph;
   const AExtent: Integer; const ASeed: Cardinal; const AMode: TThemisMode;
   const AAdaptive: Boolean = False; const AExposureWeight: Double = 1.0;
   const ALinks: TThemisLinks = nil; const AUseCues: Boolean = True;
-  const ABacktracks: Integer = 64): TReplyGraph;
+  const ABacktracks: Integer = 64;
+  const AStopping: TThemisStopping = nil): TReplyGraph;
 
 implementation
 
@@ -121,7 +123,7 @@ function ContinueThemis(const AJudge: TThemis; const AGraph: TThemisGraph;
   const AExtent: Integer; const ASeed: Cardinal; const AMode: TThemisMode;
   const AAdaptive: Boolean; const AExposureWeight: Double;
   const ALinks: TThemisLinks; const AUseCues: Boolean;
-  const ABacktracks: Integer): TReplyGraph;
+  const ABacktracks: Integer; const AStopping: TThemisStopping): TReplyGraph;
 const
   CMaximumWidth = 3;
 type
@@ -132,6 +134,7 @@ type
     LogSupport: Double;
     Exposure: Double;
     Echo: Double;
+    StopChance: Double;
     Judgment: Double;
     Choice: TThemisChoice;
   end;
@@ -164,6 +167,8 @@ var
   LBest: Double;
   LUtility: Double;
   LBestUtility: Double;
+  LStopMass: Double;
+  LLayerMass: Double;
   LPreferredCount: Integer;
   LPreferredStart: Integer;
 
@@ -205,6 +210,10 @@ begin
   end;
   SetLength(LBranches, AExtent * LWidth);
   SetLength(LStates, Length(LBranches));
+  if AStopping <> nil then
+  begin
+    AStopping.Start(APrompt, AHistory, Length(LBranches), Result);
+  end;
   for LIndex := 0 to High(LProposals) do
   begin
     LProposals[LIndex] := Default(TBranch);
@@ -276,6 +285,13 @@ begin
           LProposal.Echo) /
           Sqrt(LDepth + 1.0) +
           LProposal.Judgment;
+        if (AStopping <> nil) and (LParent >= 0) then
+        begin
+          { The incoming edge inherits its parent's continuation share
+            exactly once. The judge still compares the competing paths. }
+          LProposal.Score := LProposal.Score +
+            Ln(2.0 * (1.0 - LBranches[LParent].StopChance));
+        end;
         LNext := LLive;
         while (LNext > 0) and (LProposals[LNext - 1].Score < LProposal.Score) do
         begin
@@ -291,7 +307,10 @@ begin
       Break;
     end;
     Result.Rounds := LDepth + 1;
+    LOther := LStart;
     LStart := LCount;
+    LStopMass := 0;
+    LLayerMass := 0;
     LBest := LProposals[0].Score;
     for LIndex := 0 to Min(LWidth, LLive) - 1 do
     begin
@@ -303,7 +322,18 @@ begin
       LStates[LCount].Target := LCount + 2;
       LStates[LCount].FollowsValue := LParent >= 0;
       LStates[LCount].Weight := Exp(Max(-12.0, LBranches[LCount].Score - LBest));
+      if AStopping <> nil then
+      begin
+        LBranches[LCount].StopChance := AStopping.Advance(LParent, LCount,
+          LBranches[LCount].Bytes, LBranches[LCount].Choice.Probability, Result);
+        LLayerMass := LLayerMass + LStates[LCount].Weight;
+        LStopMass := LStopMass + LStates[LCount].Weight * LBranches[LCount].StopChance;
+      end;
       Inc(LCount);
+    end;
+    if AStopping <> nil then
+    begin
+      AStopping.ReleaseLayer(LOther, LStart - 1);
     end;
     { Optional receding horizon. The value of returning n supported bytes
       is discounted by path uncertainty and adjusted by the frozen judge.
@@ -323,6 +353,13 @@ begin
         high margins on tiny prefixes from overwhelming a longer answer. }
       LUtility := LUtility - Ln(1.0 + Exp(-LProposals[0].Judgment));
     end;
+    if AStopping <> nil then
+    begin
+      { The open-length utility is the Themis prior. The expected stop
+        share of this WFC frontier changes which length competes. Equal
+        stop and continue support leaves the original utility unchanged. }
+      LUtility := LUtility + Ln(2.0 * LStopMass / LLayerMass);
+    end;
     if LUtility > LBestUtility then
     begin
       LBestUtility := LUtility;
@@ -336,19 +373,24 @@ begin
     LStart := LPreferredStart;
     Result.Rounds := LStates[LStart].Layer + 1;
   end;
-  Result.Reads := AGraph.PageReads - LInitialReads;
   if LCount = 0 then
   begin
+    Inc(Result.Reads, AGraph.PageReads - LInitialReads);
     Exit;
   end;
   SetLength(LStates, LCount);
   for LIndex := LStart to LCount - 1 do
   begin
     LStates[LIndex].Terminal := True;
+    if AStopping <> nil then
+    begin
+      LStates[LIndex].Weight := LStates[LIndex].Weight * LBranches[LIndex].StopChance;
+    end;
   end;
   LState := CollapsePaths(LStates, ASeed, ABacktracks, LLeaf);
   if LState <> csResolved then
   begin
+    Inc(Result.Reads, AGraph.PageReads - LInitialReads);
     Result.Reason := grContradiction;
     if LState = csLimit then
     begin
@@ -359,6 +401,10 @@ begin
   end;
   Result.HasCandidate := True;
   Result.Output := LBranches[LLeaf].Bytes;
+  if AStopping <> nil then
+  begin
+    AStopping.SelectPath(LLeaf, Result.Rounds);
+  end;
   Result.Diagnostics.RankReward := LBranches[LLeaf].Judgment;
   if Result.Rounds = AExtent then
   begin
@@ -380,6 +426,7 @@ begin
     Result.Nodes[LIndex].Source := LStates[LLeaf].Source;
     Result.Nodes[LIndex].Target := LStates[LLeaf].Target;
     Result.Nodes[LIndex].Strength := LBranches[LLeaf].Choice.Probability;
+    Result.Nodes[LIndex].StopChance := LBranches[LLeaf].StopChance;
     LPrefix := APrompt + Copy(Result.Output, 1, LIndex);
     Result.Nodes[LIndex].Cue := Copy(LPrefix,
       Length(LPrefix) - LBranches[LLeaf].Choice.Depth + 1, LBranches[LLeaf].Choice.Depth);
@@ -391,7 +438,7 @@ begin
     end;
     LLeaf := LStates[LLeaf].Parent;
   end;
-  Result.Reads := AGraph.PageReads - LInitialReads;
+  Inc(Result.Reads, AGraph.PageReads - LInitialReads);
   if ALinks <> nil then
   begin
     Inc(Result.Reads, ALinks.Reads - LInitialLinkReads);

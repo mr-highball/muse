@@ -194,6 +194,7 @@ type
     Provider: IStopProvider;
     Key: String;
     Weight: Double;
+    Share: Double;
     BoundaryProvider: Boolean;
     PrefixFluxProvider: Boolean;
   end;
@@ -210,16 +211,21 @@ type
     AllowSoftDirectives: Boolean;
     UseLearnedPrior: Boolean;
     SoftByteSuppression: Boolean;
+    SharedBoundaries: Boolean;
+    { Only extra probes for otherwise pruned paths. Negative means unlimited. }
+    MaxSoftBoundaryProbes: Integer;
     Trust: ITrustGraph;
     GraphRanker: IGraphRanker;
     property Count: Integer read GetCount;
     property NeedsTopology: Boolean read FNeedsTopology;
     function ProviderName(const AIndex: Integer): String;
+    function ProviderShare(const AIndex: Integer): Double;
     function IsBoundaryProvider(const AIndex: Integer): Boolean;
     function IsPrefixFluxProvider(const AIndex: Integer): Boolean;
   end;
 
   TStopDecision = record
+    Fused: Boolean;
     Learned: Double;
     Effective: Double;
     Exhausted: Boolean;
@@ -241,6 +247,9 @@ type
   TStopDecisions = array of TStopDecision;
 
   TStopTrace = record
+    SoftBoundaryProbes: Integer;
+    SoftBoundarySkipped: Integer;
+    BoundariesFused: Integer;
     Proposals: Integer;
     TopologyPasses: Integer;
     Steps: TStopDecisions;
@@ -260,6 +269,9 @@ procedure AddStopProvider(var APolicy: TStopPolicy; const AProvider: IStopProvid
 procedure EvaluateStopping(const APolicy: TStopPolicy; const AStep: TStopStep;
   const AParents: TStopStates; out AChildren: TStopStates; out ADecision: TStopDecision;
   const AResolved: TStopTrust = nil);
+function FuseStopBoundary(const APolicy: TStopPolicy;
+  const ATransition, ABoundary: TStopDecision;
+  out AFused: TStopDecision): Boolean;
 
 implementation
 
@@ -467,6 +479,15 @@ begin
   Result := FProviders[AIndex].Key;
 end;
 
+function TStopPolicy.ProviderShare(const AIndex: Integer): Double;
+begin
+  if (AIndex < 0) or (AIndex >= Count) then
+  begin
+    raise EArgumentOutOfRangeException.Create('Unknown stop provider index');
+  end;
+  Result := FProviders[AIndex].Share;
+end;
+
 function TStopPolicy.IsBoundaryProvider(const AIndex: Integer): Boolean;
 begin
   if (AIndex < 0) or (AIndex >= Count) then
@@ -522,6 +543,9 @@ var
   LPrefixFluxProvider: IStopPrefixFluxProvider;
   LKey: String;
   LVariant: String;
+  LFamily: String;
+  LMax: Double;
+  LTotal: Double;
 begin
   if (AProvider = nil) or IsNan(AWeight) or IsInfinite(AWeight) or (AWeight <= 0) then
   begin
@@ -568,6 +592,33 @@ begin
   APolicy.FProviders[LIndex].PrefixFluxProvider := Supports(AProvider,
     IStopPrefixFluxProvider, LPrefixFluxProvider);
   APolicy.FNeedsTopology := APolicy.FNeedsTopology or LNeedsTopology;
+  { Normalize only when a family grows. The hot path reads a single
+    share per vote and never calls into providers to resolve names. }
+  LFamily := AProvider.Name;
+  LMax := AWeight;
+  for LIndex := 0 to APolicy.Count - 1 do
+  begin
+    if APolicy.FProviders[LIndex].Provider.Name = LFamily then
+    begin
+      LMax := Max(LMax, APolicy.FProviders[LIndex].Weight);
+    end;
+  end;
+  LTotal := 0;
+  for LIndex := 0 to APolicy.Count - 1 do
+  begin
+    if APolicy.FProviders[LIndex].Provider.Name = LFamily then
+    begin
+      LTotal := LTotal + APolicy.FProviders[LIndex].Weight / LMax;
+    end;
+  end;
+  for LIndex := 0 to APolicy.Count - 1 do
+  begin
+    if APolicy.FProviders[LIndex].Provider.Name = LFamily then
+    begin
+      APolicy.FProviders[LIndex].Share :=
+        (APolicy.FProviders[LIndex].Weight / LMax) / LTotal;
+    end;
+  end;
 end;
 
 procedure ValidateProbability(const AValue: Double);
@@ -612,6 +663,91 @@ begin
   end;
   SetLength(ATarget, Length(ATarget) + 1);
   ATarget[High(ATarget)] := ACloudId;
+end;
+
+function SharedStopChance(const APolicy: TStopPolicy;
+  const ADecision: TStopDecision): Double;
+var
+  LIndex: Integer;
+  LMass: Double;
+  LSum: Double;
+  LVote: TStopVote;
+  LWeight: Double;
+begin
+  Result := ADecision.Learned;
+  if (APolicy.Mode = smSupported) and ((Result = 0) or (Result = 1)) then
+  begin
+    Exit;
+  end;
+  { The observed probability belongs to the emitted edge, never the
+    synthetic empty probe. Keep it as one prior even after calibration.
+    Each family starts with one unit, split among its configurations.
+    Missing evidence contributes neither numerator nor denominator. }
+  LMass := Ord(APolicy.UseLearnedPrior);
+  LSum := LMass * Result;
+  for LIndex := 0 to APolicy.Count - 1 do
+  begin
+    LVote := ADecision.Votes[LIndex];
+    if (LVote.Directive <> sdSoft) or (LVote.Confidence <= 0) then
+    begin
+      Continue;
+    end;
+    LWeight := APolicy.ProviderShare(LIndex) * LVote.Confidence * LVote.Trust;
+    LMass := LMass + LWeight;
+    LSum := LSum + LWeight * LVote.StopChance;
+  end;
+  if LMass > 0 then
+  begin
+    { A unanimous soft vote must still leave both supported paths
+      available for a later boundary observation and WFC propagation. }
+    Result := EnsureRange(LSum / LMass, 1.0e-9, 1.0 - 1.0e-9);
+  end;
+end;
+
+function FuseStopBoundary(const APolicy: TStopPolicy;
+  const ATransition, ABoundary: TStopDecision;
+  out AFused: TStopDecision): Boolean;
+var
+  LIndex: Integer;
+  LVote: TStopVote;
+begin
+  AFused := ATransition;
+  Result := False;
+  if not APolicy.SharedBoundaries or not APolicy.AllowSoftDirectives or
+    (Length(ATransition.Votes) <> APolicy.Count) or
+    (Length(ABoundary.Votes) <> APolicy.Count) or
+    ((APolicy.Mode = smSupported) and
+    ((ATransition.Learned = 0) or (ATransition.Learned = 1))) then
+  begin
+    Exit;
+  end;
+  { Match one outgoing observation to one incoming transition per
+    configuration. An abstaining probe cannot erase a valid transition
+    vote. In particular Bia retains its actual post-cost reading.
+    Neither the probe's placeholder prior nor its child states advance. }
+  for LIndex := 0 to APolicy.Count - 1 do
+  begin
+    if not APolicy.IsBoundaryProvider(LIndex) then
+    begin
+      Continue;
+    end;
+    LVote := ABoundary.Votes[LIndex];
+    if (LVote.Directive <> sdSoft) or (LVote.Confidence <= 0) then
+    begin
+      Continue;
+    end;
+    if not Result then
+    begin
+      AFused.Votes := Copy(ATransition.Votes);
+      Result := True;
+    end;
+    AFused.Votes[LIndex] := LVote;
+  end;
+  if Result then
+  begin
+    AFused.Fused := True;
+    AFused.Effective := SharedStopChance(APolicy, AFused);
+  end;
 end;
 
 procedure EvaluateStopping(const APolicy: TStopPolicy; const AStep: TStopStep;
@@ -817,7 +953,12 @@ begin
       end;
     end;
   end;
-  if (LScale > 0) and (AStep.Choice.Link.Value <> '') and
+  if APolicy.AllowSoftDirectives and APolicy.SharedBoundaries and
+    (AStep.Choice.Link.Value <> '') then
+  begin
+    ADecision.Effective := SharedStopChance(APolicy, ADecision);
+  end
+  else if (LScale > 0) and (AStep.Choice.Link.Value <> '') and
     not ((APolicy.Mode = smSupported) and
     ((ADecision.Learned = 0) or (ADecision.Learned = 1))) then
   begin

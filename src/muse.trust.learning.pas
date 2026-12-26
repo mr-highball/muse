@@ -45,6 +45,7 @@ type
       Reply: TReplyGraph;
       Trace: TStopTrace;
       Mode: TStopMode;
+      SharedBoundaries: Boolean;
     end;
     TAccumulator = class
     private
@@ -259,6 +260,8 @@ begin
   LPolicy.CaptureRegions := True;
   LPending := Default(TPending);
   LPending.Mode := LPolicy.Mode;
+  LPending.SharedBoundaries := LPolicy.SharedBoundaries and
+    LPolicy.AllowSoftDirectives;
   SetLength(LPending.Names, LPolicy.Count);
   SetLength(LPending.BoundaryProviders, LPolicy.Count);
   for LIndex := 0 to LPolicy.Count - 1 do
@@ -356,7 +359,7 @@ var
     Result := False;
   end;
 
-  procedure Observe(const AProvider: String; const ALoss: Int64);
+  procedure ObserveEdge(const AProvider: String; const ALoss: Int64);
   var
     LEdge: TTrustEdge;
     LRegion: TTrustRegion;
@@ -371,6 +374,19 @@ var
       LEdge.Id := LRegion.Id;
       LEdge.MinSpan := LRegion.Span;
       LDelta.Add(LEdge);
+    end;
+  end;
+
+  procedure Observe(const AProvider: String; const ALoss: Int64;
+    const AStop, AClassBalanced: Boolean);
+  var
+    LClass: String;
+  begin
+    ObserveEdge(AProvider, ALoss);
+    LClass := TrustClassProvider(AProvider, AStop);
+    if AClassBalanced and (LClass <> '') then
+    begin
+      ObserveEdge(LClass, ALoss);
     end;
   end;
 
@@ -431,7 +447,12 @@ begin
         Inc(LBudgetSkipped);
         Continue;
       end;
-      LCanScoreStep := (LDepth >= 0) and ((LPast.Mode <> smSupported) or
+      { A matching emitted transition carries a real prediction even if
+        the pinned Argo link had only one legal outcome. The same provider
+        also serves open Themis paths. Learn its calibration without changing
+        that link or granting credit for a synthetic empty transition. }
+      LCanScoreStep := (LDepth >= 0) and (LPast.SharedBoundaries or
+        (LPast.Mode <> smSupported) or
         ((LStep.Learned <> 0) and (LStep.Learned <> 1)) or
         HasHardDirectiveOrOverride(LStep));
       LStop := LOffset = Length(AExpected);
@@ -443,7 +464,23 @@ begin
         { A synthetic empty probe has a placeholder probability of one.
           Only actual boundary providers may earn credit on that probe.
           Prefer the observed prefix over a stripped transition vote. }
-        if (LProvider < Length(LBoundary.Votes)) and
+        if LStep.Fused and LCanScoreStep and
+          (LProvider < Length(LStep.Votes)) and
+          (LStep.Votes[LProvider].Confidence > 0) then
+        begin
+          { Shared-boundary generation already replaced the transition vote
+            with the applicable boundary vote. Score that one decision once. }
+          LVote := LStep.Votes[LProvider];
+          LRegions := LStep.Regions;
+          if LPast.BoundaryProviders[LProvider] and
+            (LProvider < Length(LBoundary.Votes)) and
+            (LBoundary.Votes[LProvider].Directive = sdSoft) and
+            (LBoundary.Votes[LProvider].Confidence > 0) then
+          begin
+            LRegions := LBoundary.Regions;
+          end;
+        end
+        else if (LProvider < Length(LBoundary.Votes)) and
           (LPast.BoundaryProviders[LProvider] or
           (LExplicitEnd and not LCanScoreStep)) and
           (LBoundary.Votes[LProvider].Confidence > 0) then
@@ -467,7 +504,9 @@ begin
         end;
         LObserved := True;
         LError := LVote.StopChance - Ord(LStop);
-        Observe(LPast.Names[LProvider], Round(Sqr(LError) * TrustLossScale));
+        Observe(LPast.Names[LProvider],
+          Round(Sqr(LError) * TrustLossScale), LStop,
+          LPast.SharedBoundaries);
         if (LStop and (LVote.StopChance > 0.5)) or
           (not LStop and (LVote.StopChance < 0.5)) then
         begin
@@ -489,7 +528,8 @@ begin
         begin
           LRegions := LStep.Regions;
         end;
-        Observe(TrustCoverage, Int64(Ord(not LCorrect)) * TrustLossScale);
+        ObserveEdge(TrustCoverage,
+          Int64(Ord(not LCorrect)) * TrustLossScale);
       end;
     end;
     FData.Merge(LDelta);

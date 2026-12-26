@@ -15,9 +15,11 @@ uses
   muse.context,
   muse.generation,
   muse.model,
+  muse.termination,
   muse.themis,
   muse.themis.graph,
-  muse.themis.links;
+  muse.themis.links,
+  muse.trust;
 
 type
   { Explicit operator binding. Only a matching service revision uses
@@ -29,13 +31,16 @@ type
     FJudge: TThemis;
     FGraph: TThemisGraph;
     FLinks: TThemisLinks;
+    FTrust: ITrustGraph;
     FLock: TRTLCriticalSection;
   public
-    constructor Create(const ABase, AModel, ARevision: String);
+    constructor Create(const ABase, AModel, ARevision: String;
+      const ATrustPath: String = '');
     destructor Destroy; override;
     function Matches(const AModelId, ARevision: String): Boolean;
-    function Generate(const APrompt: RawByteString; const AHistory: TMuseSpans;
-      const AOptions: TGenerationOptions): TReplyGraph;
+    function Generate(const AReader: TMuseReader; const APrompt: RawByteString;
+      const AHistory: TMuseSpans; const AOptions: TGenerationOptions;
+      const APolicy: TStopPolicy; out ATrace: TStopTrace): TReplyGraph;
   end;
 
 implementation
@@ -43,9 +48,12 @@ implementation
 uses
   Math,
   SysUtils,
-  muse.themis.generation;
+  muse.themis.generation,
+  muse.themis.stopping,
+  muse.trust.store;
 
-constructor TThemisEngine.Create(const ABase, AModel, ARevision: String);
+constructor TThemisEngine.Create(const ABase, AModel, ARevision: String;
+  const ATrustPath: String);
 begin
   inherited Create;
   InitCriticalSection(FLock);
@@ -55,6 +63,11 @@ begin
   end;
   FModel := AModel;
   FRevision := ARevision;
+  if ATrustPath <> '' then
+  begin
+    FTrust := OpenTrustGraph(ATrustPath);
+    CheckTrustRevision(FTrust, FModel, FRevision);
+  end;
   FJudge := TThemis.Load(ABase + '.profile');
   FGraph := TThemisGraph.Open(ABase + '.graph', FJudge.Identity);
   FLinks := TThemisLinks.Open(ABase + '.links', FGraph.SourceHash);
@@ -74,12 +87,21 @@ begin
   Result := (AModelId = FModel) and (ARevision = FRevision);
 end;
 
-function TThemisEngine.Generate(const APrompt: RawByteString;
-  const AHistory: TMuseSpans; const AOptions: TGenerationOptions): TReplyGraph;
+function TThemisEngine.Generate(const AReader: TMuseReader;
+  const APrompt: RawByteString; const AHistory: TMuseSpans;
+  const AOptions: TGenerationOptions; const APolicy: TStopPolicy;
+  out ATrace: TStopTrace): TReplyGraph;
 var
   LExtent: Integer;
   LReads: Int64;
+  LPolicy: TStopPolicy;
+  LStopping: TThemisStopping;
 begin
+  ATrace := Default(TStopTrace);
+  if (AReader = nil) or not Matches(AReader.ModelId, AReader.Revision) then
+  begin
+    raise EArgumentException.Create('Themis requires the matching pinned reader');
+  end;
   LExtent := Min(ThemisMaxExtent, Min(AOptions.MaxBytes, AOptions.MaxRounds));
   if LExtent <= 0 then
   begin
@@ -89,13 +111,28 @@ begin
   end
   else
   begin
+    LStopping := nil;
+    if APolicy.Count > 0 then
+    begin
+      LPolicy := APolicy;
+      if FTrust <> nil then
+      begin
+        LPolicy.Trust := FTrust;
+      end;
+      LStopping := TThemisStopping.Create(AReader, AOptions, LPolicy);
+    end;
     EnterCriticalSection(FLock);
     try
       LReads := FLinks.Reads;
       FLinks.Activate(APrompt, AHistory);
       LReads := FLinks.Reads - LReads;
       Result := ContinueThemis(FJudge, FGraph, APrompt, AHistory, LExtent,
-        AOptions.Seed, tmCombined, True, 1.0, FLinks, True, AOptions.MaxBacktracks);
+        AOptions.Seed, tmCombined, True, 1.0, FLinks, True,
+        AOptions.MaxBacktracks, LStopping);
+      if LStopping <> nil then
+      begin
+        ATrace := LStopping.Trace;
+      end;
       Inc(Result.Reads, LReads);
       if (Result.Diagnostics.Budget = gbBytes) and (AOptions.MaxRounds = LExtent)
         and (AOptions.MaxBytes > LExtent) then
@@ -104,6 +141,7 @@ begin
       end;
     finally
       LeaveCriticalSection(FLock);
+      LStopping.Free;
     end;
   end;
   Result.ModelId := FModel;

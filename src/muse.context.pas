@@ -29,10 +29,11 @@ const
 
 type
   IMuseContextGenerator = interface
-    ['{1EFB3760-8D35-4D29-A931-F8460AC1C49B}']
+    ['{B710A36D-22E9-42D1-A94C-790968A01037}']
     function Matches(const AModelId, ARevision: String): Boolean;
-    function Generate(const APrompt: RawByteString; const AHistory: TMuseSpans;
-      const AOptions: TGenerationOptions): TReplyGraph;
+    function Generate(const AReader: TMuseReader; const APrompt: RawByteString;
+      const AHistory: TMuseSpans; const AOptions: TGenerationOptions;
+      const APolicy: TStopPolicy; out ATrace: TStopTrace): TReplyGraph;
   end;
 
   TContextAuthor = (caCaller, caMuse);
@@ -718,7 +719,8 @@ begin
         independent generator instead receives the complete ordered frame
         history so repeated calls preserve the same conversational evidence. }
       LHistory := HistorySpans(ASnapshot.Frames, False);
-      LGraph := AGenerator.Generate(APrompt, LHistory, AOptions);
+      LGraph := AGenerator.Generate(AReader, APrompt, LHistory, AOptions,
+        APolicy, ATrace);
     end
     else if LSameRevision then
     begin
@@ -963,6 +965,7 @@ var
   LHistory: TMuseSpans;
   LIndex: Integer;
   LPrompt: RawByteString;
+  LTrace: TStopTrace;
 begin
   Result := False;
   ASnapshot := Default(TContextSnapshot);
@@ -1022,7 +1025,8 @@ begin
     if Assigned(AGenerator) and
         AGenerator.Matches(AReader.ModelId, AReader.Revision) then
     begin
-      LGraph := AGenerator.Generate(LPrompt, LHistory, AOptions);
+      LGraph := AGenerator.Generate(AReader, LPrompt, LHistory, AOptions,
+        DefaultGenerationPolicy(AReader, AOptions), LTrace);
     end
     else
     begin

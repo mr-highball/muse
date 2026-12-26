@@ -19,6 +19,9 @@ uses
   muse.generation,
   muse.rank,
   muse.termination,
+  muse.trust,
+  muse.trust.store,
+  muse.themis.stopping,
   muse.themis,
   muse.themis.graph,
   muse.themis.links,
@@ -28,6 +31,7 @@ uses
 const
   CLabels: array[TThemisMode] of String = ('raw', 'reinforced', 'ranked', 'combined');
   CLinked: array[TThemisMode] of String = ('before', 'wider', 'rotated', 'linked');
+  CJoint: array[TThemisMode] of String = ('linked', 'equal', 'pinned', 'calibrated');
   CCapacity = 1 shl 22;
 
 type
@@ -274,6 +278,13 @@ var
   LTrace: TStopTrace;
   LSize: Integer;
   LUseAtlas: Boolean;
+  LJoint: Boolean;
+  LStopping: TThemisStopping;
+  LJointTrust: ITrustGraph;
+  LTime: QWord;
+  LDecision: TStopDecision;
+  LVoter: Integer;
+  LActive: array of Integer;
   LLabel: String;
 begin
   LAtlas := nil;
@@ -286,6 +297,7 @@ begin
   LDepthTotal := 0;
   LAvailable := 0;
   LUseAtlas := ParamStr(1) = 'argo';
+  LJoint := ParamStr(1) = 'joint';
   LRows := StrToInt(ParamStr(5));
   LExtent := StrToInt(ParamStr(6));
   if (LRows < 1) or (LRows > 4096) or (LExtent < 1) or (LExtent > ThemisMaxExtent) or
@@ -330,7 +342,20 @@ begin
       end;
       LRank := OpenThemisRanker(ParamStr(2), ParamStr(3), LAtlas.ModelId, LAtlas.Revision);
     end;
-    if ParamStr(1) = 'linked' then
+    if LJoint then
+    begin
+      LAtlas := TArgoStore.Create(ParamStr(9), ParamStr(10), 64);
+      if LAtlas.OpenStatus <> rsReady then
+      begin
+        raise EReadError.Create(LAtlas.LastError);
+      end;
+      if ParamStr(11) <> '-' then
+      begin
+        LJointTrust := OpenTrustGraph(ParamStr(11));
+        CheckTrustRevision(LJointTrust, LAtlas.ModelId, LAtlas.Revision);
+      end;
+    end;
+    if (ParamStr(1) = 'linked') or LJoint then
     begin
       LLinks := TThemisLinks.Open(ParamStr(8), AGraph.SourceHash);
     end;
@@ -367,7 +392,70 @@ begin
         for LMode := Low(TThemisMode) to High(TThemisMode) do
         begin
           LLabel := CLabels[LMode];
-          if LLinks <> nil then
+          if LJoint then
+          begin
+            if (LMode = tmCombined) and (LJointTrust = nil) then
+            begin
+              Continue;
+            end;
+            LLabel := CJoint[LMode];
+            LTime := GetTickCount64;
+            LLinks.Activate(LPrompt, nil);
+            LStopping := nil;
+            LPolicy := DefaultGenerationPolicy(LAtlas, LOptions);
+            if LMode = tmReinforced then
+            begin
+              LPolicy.Trust := nil;
+            end
+            else if LMode = tmCombined then
+            begin
+              LPolicy.Trust := LJointTrust;
+            end;
+            if LMode <> tmRaw then
+            begin
+              LStopping := TThemisStopping.Create(LAtlas, LOptions, LPolicy);
+            end;
+            try
+              LReply := ContinueThemis(AJudge, AGraph, LPrompt, nil, LExtent,
+                42, tmCombined, True, AExposureWeight, LLinks, True,
+                LOptions.MaxBacktracks, LStopping);
+              LTrace := Default(TStopTrace);
+              if LStopping <> nil then
+              begin
+                LTrace := LStopping.Trace;
+              end;
+              Write('joint id=', LIndex, ' mode=', LLabel, ' ms=',
+                GetTickCount64 - LTime, ' reads=', LReply.Reads,
+                ' fused=', LTrace.BoundariesFused, ' passes=', LTrace.TopologyPasses,
+                ' bytes=', Length(LReply.Output), ' active=');
+              LActive := nil;
+              SetLength(LActive, LPolicy.Count);
+              for LDecision in LTrace.Steps do
+              begin
+                for LVoter := 0 to High(LDecision.Votes) do
+                begin
+                  if (LDecision.Votes[LVoter].Confidence > 0) and
+                    (LDecision.Votes[LVoter].Directive = sdSoft) then
+                  begin
+                    Inc(LActive[LVoter]);
+                  end;
+                end;
+              end;
+              for LVoter := 0 to High(LActive) do
+              begin
+                if LVoter > 0 then
+                begin
+                  Write(',');
+                end;
+                Write(LActive[LVoter]);
+              end;
+              WriteLn;
+              Flush(Output);
+            finally
+              LStopping.Free;
+            end;
+          end
+          else if LLinks <> nil then
           begin
             LLabel := CLinked[LMode];
             if LMode = tmRaw then
@@ -500,6 +588,10 @@ begin
       begin
         LLabel := CLinked[LMode];
       end;
+      if LJoint then
+      begin
+        LLabel := CJoint[LMode];
+      end;
       Summary(LLabel, LStats[LMode]);
       SharedSpans(LLabel, LOutputs[LMode]);
     end;
@@ -524,7 +616,7 @@ begin
   while LArguments > 0 do
   begin
     if (Copy(ParamStr(LArguments), 1, 9) = '--prompt=') and
-      (ParamStr(1) = 'linked') then
+      ((ParamStr(1) = 'linked') or (ParamStr(1) = 'joint')) then
     begin
       LPromptSize := StrToInt(Copy(ParamStr(LArguments), 10, MaxInt));
     end
@@ -547,11 +639,13 @@ begin
   if not (((ParamStr(1) = 'sample') and (LArguments = 5)) or
     (((ParamStr(1) = 'run') or (ParamStr(1) = 'adaptive')) and (LArguments = 7)) or
     ((ParamStr(1) = 'linked') and (LArguments = 8)) or
+    ((ParamStr(1) = 'joint') and (LArguments = 11)) or
     ((ParamStr(1) = 'argo') and (LArguments = 9))) then
   begin
     WriteLn('muse.themisbench sample PROFILE GRAPH PROMPT_HEX EXTENT [--strong-discount]');
     WriteLn('muse.themisbench run|adaptive PROFILE GRAPH DEVELOPMENT ROWS EXTENT NEW.tsv [--midpoint] [--strong-discount]');
     WriteLn('muse.themisbench linked PROFILE GRAPH DEV ROWS EXTENT NEW.tsv LINKS [--midpoint] [--prompt=N]');
+    WriteLn('muse.themisbench joint PROFILE GRAPH DEV ROWS EXTENT NEW.tsv LINKS ARGO_ROOT REVISION TRUST_OR_DASH [--midpoint] [--prompt=N]');
     WriteLn('muse.themisbench argo PROFILE GRAPH DEVELOPMENT ROWS EXTENT NEW.tsv ARGO_ROOT REVISION [--midpoint]');
     if ParamCount > 0 then
     begin

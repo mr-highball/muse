@@ -23,9 +23,15 @@ type
   end;
 
 const
-  DefaultBiaVariants: array[0..1] of TDefaultBiaVariant = (
-    (InitialEnergy: 0.5; ByteCost: 1.0; RechargeDecay: 0.2; Weight: 0.5),
-    (InitialEnergy: 1.5; ByteCost: 1.0; RechargeDecay: 0.7; Weight: 0.5)
+  DefaultBiaLevels: array[0..4] of String = (
+    'low', 'medium-low', 'medium', 'medium-high', 'high'
+  );
+  DefaultBiaVariants: array[0..4] of TDefaultBiaVariant = (
+    (InitialEnergy: 0.5; ByteCost: 1.0; RechargeDecay: 0.20; Weight: 0.2),
+    (InitialEnergy: 1.5; ByteCost: 1.0; RechargeDecay: 0.70; Weight: 0.2),
+    (InitialEnergy: 4.0; ByteCost: 1.0; RechargeDecay: 0.82; Weight: 0.2),
+    (InitialEnergy: 12.0; ByteCost: 1.0; RechargeDecay: 0.92; Weight: 0.2),
+    (InitialEnergy: 48.0; ByteCost: 1.0; RechargeDecay: 0.98; Weight: 0.2)
   );
 
 function DefaultStoppingPolicy: TStopPolicy;
@@ -56,9 +62,12 @@ var
   LVariant: TDefaultBiaVariant;
 begin
   { Keep the calibrated membership stable when another provider unit is
-    linked. Both instances draw from a single unit of Bia family weight. }
+    linked. All instances draw from a single unit of Bia family weight. }
   Result := Default(TStopPolicy);
   Result.AllowSoftDirectives := True;
+  Result.SharedBoundaries := True;
+  Result.SoftByteSuppression := True;
+  Result.MaxSoftBoundaryProbes := 8;
   Result.UseLearnedPrior := True;
   LBia := DefaultBiaOptions;
   for LVariant in DefaultBiaVariants do

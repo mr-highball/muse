@@ -152,6 +152,7 @@ var
   LThemisGenerator: IMuseContextGenerator;
   LThemisModel: String;
   LThemisRevision: String;
+  LThemisTrust: String;
   LWebRoot: String;
 
 begin
@@ -164,6 +165,7 @@ begin
   LThemisBase := ArgumentValue('--themis-base');
   LThemisModel := ArgumentValue('--themis-model');
   LThemisRevision := ArgumentValue('--themis-revision');
+  LThemisTrust := ArgumentValue('--themis-trust');
 
   RequireValue('--root', LRoot);
   RequireValue('--port', LPortText);
@@ -207,7 +209,11 @@ begin
   begin
     raise EArgumentException.Create('Missing --themis-revision value');
   end;
-  if ((LThemisBase <> '') or (LThemisModel <> '') or
+  if HasArgument('--themis-trust') and (LThemisTrust = '') then
+  begin
+    raise EArgumentException.Create('Missing --themis-trust value');
+  end;
+  if ((LThemisTrust <> '') or (LThemisBase <> '') or (LThemisModel <> '') or
       (LThemisRevision <> '')) and ((LThemisBase = '') or
       (LThemisModel = '') or (LThemisRevision = '')) then
   begin
@@ -239,7 +245,7 @@ begin
   if LThemisBase <> '' then
   begin
     LThemisGenerator := TThemisEngine.Create(LThemisBase, LThemisModel,
-      LThemisRevision);
+      LThemisRevision, LThemisTrust);
   end;
   LService := TMuseService.Create(LRoot, LHasher, LCacheCapacity);
   LService.ContextGenerator := LThemisGenerator;
