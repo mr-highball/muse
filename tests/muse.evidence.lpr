@@ -1296,6 +1296,105 @@ begin
   end;
 end;
 
+procedure CheckRankedEndSpansOptIn;
+var
+  LDefault: TLearningResult;
+  LHasLateDefault: Boolean;
+  LHasLateRanked: Boolean;
+  LHasOneByteRanked: Boolean;
+  LI: Integer;
+  LLink: TLinkEvidence;
+  LLimits: TLearningLimits;
+  LRanked: TLearningResult;
+  LSources: array of TLearningSource;
+  LStreams: array of TMemoryStream;
+  LText: RawByteString;
+  LA: Byte;
+  LB: Byte;
+begin
+  Check(not DefaultLearningLimits.RankedEndSpans,
+    'RankedEndSpans must default to False');
+  { Build 520 unique 2-byte early EOF suffixes (filling the 512-slot FIFO)
+    followed by 12 occurrences of recurring late EOF suffix 'Q:E:'. }
+  SetLength(LSources, 532);
+  SetLength(LStreams, 532);
+  try
+    for LI := 0 to 519 do
+    begin
+      LA := Byte(Ord('a') + (LI div 20));
+      LB := Byte(Ord('a') + (LI mod 20));
+      LText := 'xxx' + AnsiChar(LA) + AnsiChar(LB);
+      LStreams[LI] := TMemoryStream.Create;
+      LStreams[LI].WriteBuffer(LText[1], Length(LText));
+      LStreams[LI].Position := 0;
+      LSources[LI] := Default(TLearningSource);
+      LSources[LI].ContentId := 'early-' + IntToStr(LI);
+      LSources[LI].Selected := True;
+      LSources[LI].Stream := LStreams[LI];
+    end;
+    LText := 'Z!Q:E:';
+    for LI := 520 to 531 do
+    begin
+      LStreams[LI] := TMemoryStream.Create;
+      LStreams[LI].WriteBuffer(LText[1], Length(LText));
+      LStreams[LI].Position := 0;
+      LSources[LI] := Default(TLearningSource);
+      LSources[LI].ContentId := 'late-' + IntToStr(LI);
+      LSources[LI].Selected := True;
+      LSources[LI].Stream := LStreams[LI];
+    end;
+
+    LLimits := DefaultLearningLimits;
+    LLimits.MaxEvidence := 1024;
+    LLimits.MaxLinks := 1024;
+    LLimits.Workers := 1;
+    LDefault := LearnIslands(LSources, LLimits);
+
+    for LI := 0 to High(LStreams) do
+    begin
+      LStreams[LI].Position := 0;
+    end;
+    LLimits.RankedEndSpans := True;
+    LRanked := LearnIslands(LSources, LLimits);
+  finally
+    for LI := 0 to High(LStreams) do
+    begin
+      LStreams[LI].Free;
+    end;
+  end;
+
+  LHasLateDefault := False;
+  for LLink in LDefault.LinkEvidence do
+  begin
+    if (LLink.Value = '') and (LLink.Cue = 'Q:E:') then
+    begin
+      LHasLateDefault := True;
+      Break;
+    end;
+  end;
+  LHasLateRanked := False;
+  LHasOneByteRanked := False;
+  for LLink in LRanked.LinkEvidence do
+  begin
+    if (LLink.Value = '') and (LLink.Cue = 'Q:E:') and (LLink.Support = 12) then
+    begin
+      LHasLateRanked := True;
+    end;
+    if (LLink.Value = '') and (Length(LLink.Cue) = 1) and (LLink.Support > 0) then
+    begin
+      LHasOneByteRanked := True;
+    end;
+  end;
+  Check(LDefault.Adaptive and LRanked.Adaptive,
+    'CheckRankedEndSpansOptIn must exercise adaptive TCorpus path');
+  Check(not LHasLateDefault,
+    'Default FIFO path unexpectedly admitted late suffix beyond 512 slots');
+  Check(LHasLateRanked,
+    'RankedEndSpans=True failed to retain recurring late EOF suffix Q:E:');
+  Check(LHasOneByteRanked,
+    'RankedEndSpans=True starved 1-byte ADict.Ends links');
+end;
+
 begin
   CheckRollingEvidence;
   CheckConditionalLinks;
@@ -1309,6 +1408,7 @@ begin
   CheckSpatialArithmetic;
   CheckSymmetricWlGeometry;
   CheckLarge64BitStreamBoundaries;
+  CheckRankedEndSpansOptIn;
   if ParamCount = 1 then
   begin
     MeasurePrefix(ParamStr(1));

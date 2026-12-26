@@ -1173,7 +1173,14 @@ begin
   end;
   { Detect recurring multi-byte EOF suffixes and ambiguous non-ubiquitous 1B
     cues before allocating local vs distal link budgets. }
-  LEndSpanLimit := Min(32, LBudget div 32);
+  if AData.Limits.RankedEndSpans then
+  begin
+    LEndSpanLimit := Min(64, LBudget div 16);
+  end
+  else
+  begin
+    LEndSpanLimit := Min(32, LBudget div 32);
+  end;
   for I := 0 to High(AEndSpans) do
   begin
     if (AEndSpans[I].Mass >= 2) and (AEndSpans[I].Key.Width >= 2) and
@@ -1181,6 +1188,18 @@ begin
     begin
       Inc(AReserveEnd);
     end;
+  end;
+  if AData.Limits.RankedEndSpans then
+  begin
+    LCount := 0;
+    for I := 0 to 255 do
+    begin
+      if (AEndCounts[I] > 0) and (ADict.Unigrams[I] >= 0) then
+      begin
+        Inc(LCount);
+      end;
+    end;
+    Inc(AReserveEnd, Min(LCount, Min(64, LBudget div 16)));
   end;
   LMultiCueCount := 0;
   if (AData.Limits.MaxDistance > 2) and (ADict.Width >= 3) then
@@ -1265,7 +1284,14 @@ begin
   LDeferredCount := 0;
   { Reserve recurring multi-byte EOF suffix spans (e.g. deliberate empty 'E:')
     before noise bigrams fill MaxEvidence. }
-  LEndSpanLimit := Min(32, LMax div 16);
+  if AData.Limits.RankedEndSpans then
+  begin
+    LEndSpanLimit := Min(64, LMax div 16);
+  end
+  else
+  begin
+    LEndSpanLimit := Min(32, LMax div 16);
+  end;
   LCount := 0;
   for I := 0 to High(AEndSpans) do
   begin
@@ -1592,6 +1618,9 @@ var
   LByte: Integer;
   LPair: Integer;
   LId: Integer;
+  LMultiAdded: Integer;
+  LMultiCap: Integer;
+  LByteReserve: Integer;
 
   function NewEndLink(const ACue: Integer): Integer;
   begin
@@ -1606,10 +1635,26 @@ begin
   { Admit recurring multi-byte EOF cues (e.g. 'E:' with StopChance=1.0)
     followed by 1-byte immediate end-of-source evidence. }
   ADict.EndStart := ADict.LinkCount;
+  LMultiAdded := 0;
+  LByteReserve := 0;
+  LMultiCap := High(Integer);
+  if AData.Limits.RankedEndSpans then
+  begin
+    for I := 0 to 255 do
+    begin
+      if (AEndCounts[I] > 0) and (ADict.Unigrams[I] >= 0) then
+      begin
+        Inc(LByteReserve);
+      end;
+    end;
+    LByteReserve := Min(LByteReserve, Min(64, AData.Limits.MaxLinks div 16));
+    LMultiCap := Min(64, AData.Limits.MaxLinks div 16);
+  end;
   for I := 0 to High(AEndSpans) do
   begin
     if (AEndSpans[I].Mass < 2) or (AEndSpans[I].Key.Width < 2) or
-      (ADict.LinkCount >= AData.Limits.MaxLinks) then
+      (LMultiAdded >= LMultiCap) or
+      (ADict.LinkCount >= AData.Limits.MaxLinks - LByteReserve) then
     begin
       Continue;
     end;
@@ -1631,6 +1676,7 @@ begin
     if (LId >= 0) and (ADict.SpanEnds[LId] = 0) then
     begin
       ADict.SpanEnds[LId] := 1 + NewEndLink(LId);
+      Inc(LMultiAdded);
     end;
   end;
   LHeap := nil;
@@ -2273,14 +2319,129 @@ var
   LTrials: TCounts;
   LStride: Integer;
   LMaxLeft: Integer;
+  LEndSpanHash: array of Integer;
+
+  function HashWordKey(const AKey: TWordKey): Cardinal;
+  var
+    LI: Integer;
+    LHash: QWord;
+  begin
+    LHash := QWord(2166136261);
+    LHash := ((LHash xor QWord(AKey.Width)) * QWord(16777619)) and QWord($FFFFFFFF);
+    for LI := 0 to AKey.Width - 1 do
+    begin
+      LHash := ((LHash xor QWord(AKey.Bytes[LI])) * QWord(16777619)) and QWord($FFFFFFFF);
+    end;
+    Result := Cardinal(LHash);
+  end;
+
+  procedure SortEndSpans(const ALeft, ARight: Integer);
+  var
+    LI: Integer;
+    LJ: Integer;
+    LPivot: TCandidate;
+    LSwap: TCandidate;
+
+    function BetterEnd(const AFirst, ASecond: TCandidate): Boolean;
+    var
+      LCmp: Integer;
+    begin
+      if AFirst.Mass <> ASecond.Mass then
+      begin
+        Exit(AFirst.Mass > ASecond.Mass);
+      end;
+      if AFirst.Key.Width <> ASecond.Key.Width then
+      begin
+        Exit(AFirst.Key.Width > ASecond.Key.Width);
+      end;
+      LCmp := CompareKey(AFirst.Key, ASecond.Key);
+      Result := LCmp < 0;
+    end;
+
+  begin
+    LI := ALeft;
+    LJ := ARight;
+    LPivot := LEndSpans[(ALeft + ARight) div 2];
+    repeat
+      while BetterEnd(LEndSpans[LI], LPivot) do
+      begin
+        Inc(LI);
+      end;
+      while BetterEnd(LPivot, LEndSpans[LJ]) do
+      begin
+        Dec(LJ);
+      end;
+      if LI <= LJ then
+      begin
+        LSwap := LEndSpans[LI];
+        LEndSpans[LI] := LEndSpans[LJ];
+        LEndSpans[LJ] := LSwap;
+        Inc(LI);
+        Dec(LJ);
+      end;
+    until LI > LJ;
+    if ALeft < LJ then
+    begin
+      SortEndSpans(ALeft, LJ);
+    end;
+    if LI < ARight then
+    begin
+      SortEndSpans(LI, ARight);
+    end;
+  end;
 
   procedure AddEndSpan(const AKey: TWordKey);
+  const
+    CRankedEndHashSize = 32768;
+    CRankedEndHashMask = CRankedEndHashSize - 1;
+    CRankedEndCap = 16384;
   var
     LI: Integer;
     LW: Integer;
     LSub: TWordKey;
     LFound: Boolean;
+    LSlot: Integer;
+    LEntry: Integer;
   begin
+    if AData.Limits.RankedEndSpans then
+    begin
+      if Length(LEndSpanHash) = 0 then
+      begin
+        SetLength(LEndSpanHash, CRankedEndHashSize);
+      end;
+      for LW := 2 to AKey.Width do
+      begin
+        LSub := Default(TWordKey);
+        LSub.Width := Byte(LW);
+        Move(AKey.Bytes[AKey.Width - LW], LSub.Bytes[0], LW);
+        LSlot := Integer(HashWordKey(LSub) and CRankedEndHashMask);
+        while True do
+        begin
+          LEntry := LEndSpanHash[LSlot];
+          if LEntry = 0 then
+          begin
+            if Length(LEndSpans) < CRankedEndCap then
+            begin
+              LI := Length(LEndSpans);
+              SetLength(LEndSpans, LI + 1);
+              LEndSpans[LI].Key := LSub;
+              LEndSpans[LI].Mass := 1;
+              LEndSpans[LI].Score := 1;
+              LEndSpanHash[LSlot] := LI + 1;
+            end;
+            Break;
+          end;
+          if CompareKey(LEndSpans[LEntry - 1].Key, LSub) = 0 then
+          begin
+            Inc(LEndSpans[LEntry - 1].Mass);
+            LEndSpans[LEntry - 1].Score := LEndSpans[LEntry - 1].Mass;
+            Break;
+          end;
+          LSlot := (LSlot + 1) and CRankedEndHashMask;
+        end;
+      end;
+      Exit;
+    end;
     for LW := 2 to AKey.Width do
     begin
       LSub := Default(TWordKey);
@@ -2814,6 +2975,7 @@ begin
   SetLength(LPairs, CChannels);
   SetLength(LEndCounts, 256);
   LEndSpans := nil;
+  LEndSpanHash := nil;
   LSkips := nil;
   LMultiHits := nil;
   LMultiHitCount := 0;
@@ -2826,6 +2988,15 @@ begin
     try
       RunPass(wpDiscover);
       AData.EvidenceBytes := LDisk.Size;
+      if AData.Limits.RankedEndSpans and (Length(LEndSpans) > 1) then
+      begin
+        SortEndSpans(0, High(LEndSpans));
+        if Length(LEndSpans) > 512 then
+        begin
+          SetLength(LEndSpans, 512);
+        end;
+        LEndSpanHash := nil;
+      end;
       BuildDictionary(AData, LDict, LBytesSeen, LPairs, LEndCounts,
         LEndSpans, LSkips, LStride, LDisk, LRuns, LReserveEnd, LReserveMulti);
     finally

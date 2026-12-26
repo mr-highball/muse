@@ -213,6 +213,7 @@ type
     UseSpatialBias: Boolean;
     UseInCollapse: Boolean;
     UseScoring: Boolean;
+    PromptPriority: Boolean;
   end;
 
   TCloudMask = record

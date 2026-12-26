@@ -21,6 +21,7 @@ type
     Islands: Integer;
     Links: Integer;
     Depth: Integer;
+    PromptPriority: Boolean;
   end;
 
   TReadCause = (rcPrompt, rcHistory, rcOutput, rcBridge);
@@ -673,11 +674,26 @@ var
     end;
     LCursors[1].Frame := High(APartial);
     LCursors[2].Frame := High(AHistory);
-    repeat
-      LWork := NextMatch(LCursors[0], rcPrompt, LPrompt);
-      LWork := NextMatch(LCursors[1], rcOutput, APartial) or LWork;
-      LWork := NextMatch(LCursors[2], rcHistory, AHistory) or LWork;
-    until not LWork;
+    if ALimits.PromptPriority then
+    begin
+      repeat
+        LWork := NextMatch(LCursors[0], rcPrompt, LPrompt);
+        LWork := NextMatch(LCursors[1], rcOutput, APartial) or LWork;
+      until not LWork;
+      LCursors[2].Remaining := Max(Int64(LMaxWidth),
+        (Int64(ALimits.Probes) div 4) * LMaxWidth);
+      while NextMatch(LCursors[2], rcHistory, AHistory) do
+      begin
+      end;
+    end
+    else
+    begin
+      repeat
+        LWork := NextMatch(LCursors[0], rcPrompt, LPrompt);
+        LWork := NextMatch(LCursors[1], rcOutput, APartial) or LWork;
+        LWork := NextMatch(LCursors[2], rcHistory, AHistory) or LWork;
+      until not LWork;
+    end;
   end;
 
   procedure EnqueueCloudHints;
@@ -878,7 +894,15 @@ var
             Continue;
           end;
         end;
-        LEvent.Weight := 3.0 + (LLink.Weight / 1000000.0);
+        if ALimits.PromptPriority and
+          ((LHyp.Cause = ccHistory) or (LLink.Scope = clsHistory)) then
+        begin
+          LEvent.Weight := 1.5 + 0.4 * (LLink.Weight / 1000000.0);
+        end
+        else
+        begin
+          LEvent.Weight := 3.0 + (LLink.Weight / 1000000.0);
+        end;
         Enqueue(LEvent);
       end;
     end;

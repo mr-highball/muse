@@ -6629,24 +6629,41 @@ begin
     SortCands(LHistoryCands);
     if ALimits.Clouds > 0 then
     begin
-      if Length(LHistoryCands) > 0 then
+      if ALimits.PromptPriority then
       begin
-        LHistoryQuota := Min(Length(LHistoryCands), Max(4, ALimits.Clouds div 3));
-      end
-      else
-      begin
-        LHistoryQuota := 0;
-      end;
-      if Length(LInteriorCands) > 0 then
-      begin
-        LInteriorQuota := Min(Length(LInteriorCands),
+        if Length(LHistoryCands) > 0 then
+        begin
+          LHistoryQuota := Min(Length(LHistoryCands), Max(2, ALimits.Clouds div 8));
+        end
+        else
+        begin
+          LHistoryQuota := 0;
+        end;
+        LSuffixQuota := Min(Length(LSuffixCands),
           Max(4, (ALimits.Clouds - LHistoryQuota) div 2));
+        LInteriorQuota := Max(0, ALimits.Clouds - LSuffixQuota - LHistoryQuota);
       end
       else
       begin
-        LInteriorQuota := 0;
+        if Length(LHistoryCands) > 0 then
+        begin
+          LHistoryQuota := Min(Length(LHistoryCands), Max(4, ALimits.Clouds div 3));
+        end
+        else
+        begin
+          LHistoryQuota := 0;
+        end;
+        if Length(LInteriorCands) > 0 then
+        begin
+          LInteriorQuota := Min(Length(LInteriorCands),
+            Max(4, (ALimits.Clouds - LHistoryQuota) div 2));
+        end
+        else
+        begin
+          LInteriorQuota := 0;
+        end;
+        LSuffixQuota := Max(1, ALimits.Clouds - LHistoryQuota - LInteriorQuota);
       end;
-      LSuffixQuota := Max(1, ALimits.Clouds - LHistoryQuota - LInteriorQuota);
     end
     else
     begin

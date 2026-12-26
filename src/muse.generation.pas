@@ -29,6 +29,9 @@ type
     { A native comparison override for one call, like an explicit policy.
       Service requests and stored context options do not carry policies. }
     BaselineStopping: Boolean;
+    { Opt-in (default False): fix HasUngroundedCycle off-by-one at MaxSpan-1
+      and ground prompt-initiated repeated runs against output copies. }
+    GroundPromptRuns: Boolean;
   end;
 
   TGenerationReason = (grNoEvidence, grComplete, grBudget, grContradiction,
@@ -1541,17 +1544,22 @@ end;
 function HasUngroundedCycle(const AActive: TActivation;
   const AFullText, AOutputText: RawByteString; const ANode: TReplyNode;
   const ASignal: TCloudCandidateSignal; const AMaxSpan: Integer;
-  out ACycleLen: Integer): Boolean;
+  out ACycleLen: Integer; const AGroundPromptRuns: Boolean = False): Boolean;
 var
   LCopies: Integer;
   LFullLen: Integer;
   LGroundLen: Integer;
+  LMaxCue: Integer;
   LMaxPeriod: Integer;
   LMinCopies: Integer;
   LOffset: Integer;
+  LOutCopies: Integer;
   LOutLen: Integer;
   LPeriod: Integer;
+  LPromptCopies: Integer;
+  LPromptLen: Integer;
   LRun: RawByteString;
+  LRunLen: Integer;
   LTailPos: Integer;
 begin
   Result := False;
@@ -1562,6 +1570,8 @@ begin
   begin
     Exit;
   end;
+  LMaxCue := Max(1, AMaxSpan - Length(ANode.Value));
+  LPromptLen := LFullLen - LOutLen;
   LMaxPeriod := Min(24, Min(LOutLen, LFullLen div 2));
   for LPeriod := 1 to LMaxPeriod do
   begin
@@ -1595,17 +1605,53 @@ begin
     begin
       Continue;
     end;
-    if LPeriod = 1 then
+    if AGroundPromptRuns then
     begin
-      LGroundLen := Min(Max(4, AMaxSpan), LCopies - 1);
-    end
-    else if LPeriod = 2 then
-    begin
-      LGroundLen := Min(Max(4, AMaxSpan), (LCopies - 1) * 2);
+      if LPeriod = 1 then
+      begin
+        LGroundLen := Min(Max(4, LMaxCue), LCopies - 1);
+      end
+      else if LPeriod = 2 then
+      begin
+        LGroundLen := Min(Max(4, LMaxCue), (LCopies - 1) * 2);
+      end
+      else
+      begin
+        LGroundLen := Min(Max(4, LMaxCue), LPeriod);
+      end;
+      { Check if APrompt itself already ended in >= 2 copies of the same unit. }
+      LPromptCopies := 0;
+      LOffset := LPromptLen - LPeriod + 1;
+      while (LOffset >= 1) and
+        CompareMem(@AFullText[LOffset], @AFullText[LTailPos], LPeriod) do
+      begin
+        Inc(LPromptCopies);
+        Dec(LOffset, LPeriod);
+      end;
+      if LPromptCopies >= 2 then
+      begin
+        LOutCopies := Max(0, LCopies - LPromptCopies);
+        if LOutCopies < LMinCopies then
+        begin
+          Continue;
+        end;
+        LGroundLen := Min(LGroundLen, Max(4, LOutCopies * LPeriod));
+      end;
     end
     else
     begin
-      LGroundLen := Min(Max(4, AMaxSpan), LPeriod);
+      if LPeriod = 1 then
+      begin
+        LGroundLen := Min(Max(4, AMaxSpan), LCopies - 1);
+      end
+      else if LPeriod = 2 then
+      begin
+        LGroundLen := Min(Max(4, AMaxSpan), (LCopies - 1) * 2);
+      end
+      else
+      begin
+        LGroundLen := Min(Max(4, AMaxSpan), LPeriod);
+      end;
     end;
     if (Length(ANode.Cue) >= LGroundLen) or (ANode.Given <> '') or
       (ASignal.Matched and ASignal.IsSequence and
@@ -1613,8 +1659,12 @@ begin
     begin
       Continue;
     end;
-    LRun := Copy(AFullText, LFullLen - LCopies * LPeriod + 1,
-      LCopies * LPeriod);
+    LRunLen := LCopies * LPeriod;
+    if AGroundPromptRuns and (LRunLen > AMaxSpan) then
+    begin
+      LRunLen := AMaxSpan;
+    end;
+    LRun := Copy(AFullText, LFullLen - LRunLen + 1, LRunLen);
     if HasActiveRunEvidence(AActive, AFullText, ANode.Value, LRun) then
     begin
       Continue;
@@ -2086,7 +2136,7 @@ var
       LScore := LScore * 0.05;
     end;
     if (AParent >= 0) and HasUngroundedCycle(AActive, LFullText, LNextText,
-      LNode, LSignal, AReader.MaxSpan, LCycleLen) then
+      LNode, LSignal, AReader.MaxSpan, LCycleLen, AOptions.GroundPromptRuns) then
     begin
       if not AStop then
       begin

@@ -36,6 +36,7 @@ type
     MaxLinks: Integer;
     MaxProvenance: Integer;
     Workers: Integer;
+    RankedEndSpans: Boolean;
   end;
 
   TSourceContribution = record
@@ -242,19 +243,22 @@ end;
 
 function DefaultLearningLimits: TLearningLimits;
 begin
+  Result := Default(TLearningLimits);
   Result.MaxSpan := DefaultMaximumSpan;
   Result.MaxDistance := DefaultMaximumDistance;
   Result.MaxEvidence := DefaultMaximumEvidence;
   Result.MaxLinks := DefaultMaximumLinks;
   Result.MaxProvenance := 8;
   Result.Workers := 2;
+  Result.RankedEndSpans := False;
 end;
 
 function EffectiveLearningLimits(const ALimits: TLearningLimits): TLearningLimits;
 begin
   Result := DefaultLearningLimits;
   if (ALimits.MaxSpan = 0) and (ALimits.MaxDistance = 0) and (ALimits.MaxEvidence = 0)
-    and (ALimits.MaxLinks = 0) and (ALimits.MaxProvenance = 0) and (ALimits.Workers = 0) then
+    and (ALimits.MaxLinks = 0) and (ALimits.MaxProvenance = 0) and (ALimits.Workers = 0)
+    and (not ALimits.RankedEndSpans) then
   begin
     Exit;
   end;
@@ -284,6 +288,7 @@ begin
   begin
     Result.Workers := ALimits.Workers;
   end;
+  Result.RankedEndSpans := ALimits.RankedEndSpans;
 end;
 
 function Bucket(const ALeft, ARight, AMask: Integer): Integer; inline;

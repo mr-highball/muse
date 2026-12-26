@@ -208,6 +208,7 @@ type
     CaptureRegions: Boolean;
     AllowSoftDirectives: Boolean;
     UseLearnedPrior: Boolean;
+    SoftByteSuppression: Boolean;
     Trust: ITrustGraph;
     property Count: Integer read GetCount;
     property NeedsTopology: Boolean read FNeedsTopology;
@@ -802,13 +803,16 @@ begin
       ADecision.LivelockDetected := True;
     end;
   end;
-  for LWord := 0 to 3 do
+  if not (APolicy.AllowSoftDirectives and APolicy.SoftByteSuppression) then
   begin
-    ADecision.SuppressedBytes[LWord] :=
-      LSuppressedUnion[LWord] and (not LWitnessedUnion[LWord]);
-    if ADecision.SuppressedBytes[LWord] <> 0 then
+    for LWord := 0 to 3 do
     begin
-      ADecision.HasSuppressedBytes := True;
+      ADecision.SuppressedBytes[LWord] :=
+        LSuppressedUnion[LWord] and (not LWitnessedUnion[LWord]);
+      if ADecision.SuppressedBytes[LWord] <> 0 then
+      begin
+        ADecision.HasSuppressedBytes := True;
+      end;
     end;
   end;
   if (LScale > 0) and (AStep.Choice.Link.Value <> '') and

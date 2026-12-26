@@ -17,8 +17,10 @@ uses
   muse.context,
   muse.generation,
   muse.lazyprovider,
+  muse.lookup,
   muse.model,
   muse.stop.ensemble,
+  muse.stop.negspace,
   muse.termination,
   muse.training,
   muse.trust,
@@ -181,6 +183,172 @@ begin
   {$ENDIF}
 end;
 
+procedure CheckStage5OptInInference;
+var
+  LAct: TActivation;
+  LChild: TStopStates;
+  LDec: TStopDecision;
+  LHasPromptCloud: Boolean;
+  LHasPromptIsland: Boolean;
+  LI: Integer;
+  LModel: TMuseModel;
+  LOpts: TGenerationOptions;
+  LPolicy: TStopPolicy;
+  LReader: TMemoryModelReader;
+  LReplyDef: TReplyGraph;
+  LReplyOpt: TReplyGraph;
+  LReplyUn: TReplyGraph;
+  LStep: TStopStep;
+begin
+  { 1. Verify all Stage 5 opt-in flags default strictly to False. }
+  LOpts := DefaultGenerationOptions;
+  LPolicy := DefaultStoppingPolicy;
+  Check(not LOpts.GroundPromptRuns, 'GroundPromptRuns must default to False');
+  Check(not LOpts.Lookup.PromptPriority, 'Lookup.PromptPriority must default to False');
+  Check(not LOpts.CloudLookup.PromptPriority,
+    'CloudLookup.PromptPriority must default to False');
+  Check(not LPolicy.SoftByteSuppression, 'SoftByteSuppression must default to False');
+
+  { 2. P3a (GroundPromptRuns): 15-byte dash cue on 24-dash prompt. }
+  LModel := Default(TMuseModel);
+  SetLength(LModel.Islands, 3);
+  LModel.Islands[0].Id := 1;
+  SetLength(LModel.Islands[0].Spans, 1);
+  LModel.Islands[0].Spans[0] := '---------------';
+  SetLength(LModel.Islands[0].Links, 1);
+  LModel.Islands[0].Links[0].Cue := '---------------';
+  LModel.Islands[0].Links[0].Value := '-';
+  LModel.Islands[0].Links[0].Target := 2;
+  LModel.Islands[0].Links[0].Support := 100;
+  LModel.Islands[0].Links[0].Conflict := 1;
+  LModel.Islands[0].Links[0].Stops := 0;
+
+  LModel.Islands[1].Id := 2;
+  SetLength(LModel.Islands[1].Spans, 1);
+  LModel.Islands[1].Spans[0] := '-';
+
+  LModel.Islands[2].Id := 3;
+  SetLength(LModel.Islands[2].Spans, 1);
+  LModel.Islands[2].Spans[0] := 'b';
+  SetLength(LModel.Islands[2].Links, 1);
+  LModel.Islands[2].Links[0].Cue := 'b';
+  LModel.Islands[2].Links[0].Value := 'b';
+  LModel.Islands[2].Links[0].Target := 3;
+  LModel.Islands[2].Links[0].Support := 100;
+  LModel.Islands[2].Links[0].Conflict := 1;
+  LModel.Islands[2].Links[0].Stops := 0;
+
+  LReader := TMemoryModelReader.Create('p3a-test', 'r1', LModel, 16);
+  try
+    LOpts := BaselineGenerationOptions;
+    LOpts.MaxRounds := 6;
+    LOpts.MaxBytes := 6;
+    LReplyDef := Generate(LReader, '------------------------', nil, LOpts);
+    Check(Length(LReplyDef.Output) < 6,
+      'Default HasUngroundedCycle unexpectedly allowed MaxSpan-1 dash run');
+
+    LOpts.GroundPromptRuns := True;
+    LReplyOpt := Generate(LReader, '------------------------', nil, LOpts);
+    Check(LReplyOpt.Output = '------',
+      'GroundPromptRuns=True failed to ground 15-byte prompt dash run');
+
+    { Ungrounded 1-byte output cycle on non-repeating prompt must still trigger. }
+    LReplyUn := Generate(LReader, 'ab', nil, LOpts);
+    Check(Length(LReplyUn.Output) < 6,
+      'GroundPromptRuns=True failed to catch ungrounded output-only 1-byte loop');
+  finally
+    LReader.Free;
+  end;
+
+  { 3. P3b (SoftByteSuppression): respects AllowSoftDirectives in smSoft only. }
+  LPolicy := Default(TStopPolicy);
+  LPolicy.AllowSoftDirectives := True;
+  AddStopProvider(LPolicy, NegativeSpaceStopProvider, 1.0);
+  LStep := Default(TStopStep);
+  LStep.Choice.Source := 1;
+  LStep.Choice.Link.Cue := ':\n';
+  LStep.Choice.Link.Value := '>';
+  LStep.Choice.Link.Support := 10;
+  LStep.SourceIslandNegSpace.TotalExposures := 20;
+  LStep.SourceIslandNegSpace.SeenFollowers[Ord(#10) shr 6] :=
+    LStep.SourceIslandNegSpace.SeenFollowers[Ord(#10) shr 6] or
+    (QWord(1) shl (Ord(#10) and 63));
+  LStep.SourceIslandNegSpace.SeenFollowers[Ord('>') shr 6] :=
+    LStep.SourceIslandNegSpace.SeenFollowers[Ord('>') shr 6] or
+    (QWord(1) shl (Ord('>') and 63));
+  SetLength(LStep.ActiveClouds, 1);
+  LStep.ActiveClouds[0].CloudId := 10;
+  LStep.ActiveClouds[0].HasNegSpace := True;
+  LStep.ActiveClouds[0].NegSpaceFlags := CNegSpaceFlagValidatedLocal;
+  LStep.ActiveClouds[0].NegSpace.TotalExposures := 10;
+  LStep.ActiveClouds[0].NegSpace.EofExposures := 0;
+  LStep.ActiveClouds[0].NegSpace.SeenFollowers[Ord(#10) shr 6] :=
+    QWord(1) shl (Ord(#10) and 63);
+
+  EvaluateStopping(LPolicy, LStep, nil, LChild, LDec);
+  Check(LDec.HasSuppressedBytes,
+    'Default soft policy must preserve legacy SuppressedBytes parity');
+
+  LPolicy.SoftByteSuppression := True;
+  EvaluateStopping(LPolicy, LStep, nil, LChild, LDec);
+  Check(not LDec.HasSuppressedBytes,
+    'SoftByteSuppression=True must suppress hard byte filtering in smSoft');
+
+  LPolicy.AllowSoftDirectives := False;
+  EvaluateStopping(LPolicy, LStep, nil, LChild, LDec);
+  Check(LDec.HasSuppressedBytes,
+    'SoftByteSuppression=True must keep hard byte suppression in smHard');
+
+  { 4. P3c (PromptPriority): prompt island/cloud admitted ahead of history. }
+  LModel := Default(TMuseModel);
+  SetLength(LModel.Islands, 4);
+  SetLength(LModel.Clouds, 4);
+  for LI := 0 to 3 do
+  begin
+    LModel.Islands[LI].Id := Cardinal(LI + 1);
+    SetLength(LModel.Islands[LI].Spans, 1);
+    LModel.Islands[LI].Spans[0] :=
+      RawByteString(AnsiChar(Ord('a') + LI)) + RawByteString(AnsiChar(Ord('a') + LI));
+    LModel.Clouds[LI].Id := Cardinal(LI + 1);
+    LModel.Clouds[LI].Kind := ckSequence;
+    LModel.Clouds[LI].Sequence := LModel.Islands[LI].Spans[0];
+    SetLength(LModel.Clouds[LI].Members, 1);
+    LModel.Clouds[LI].Members[0].IslandId := LModel.Islands[LI].Id;
+    LModel.Clouds[LI].Members[0].Span := LModel.Islands[LI].Spans[0];
+    LModel.Clouds[LI].Members[0].Ordinal := 0;
+  end;
+  LReader := TMemoryModelReader.Create('p3c-test', 'r1', LModel, 16);
+  try
+    LOpts := DefaultGenerationOptions;
+    LOpts.Lookup.Islands := 2;
+    LOpts.Lookup.PromptPriority := True;
+    LOpts.CloudLookup.Clouds := 2;
+    LOpts.CloudLookup.PromptPriority := True;
+    LAct := Explore(LReader, 'dd', ['aa', 'bb', 'cc'], nil,
+      LOpts.Lookup, LOpts.Mask, LOpts.CloudLookup, LOpts.CloudMask);
+    LHasPromptIsland := False;
+    for LI := 0 to High(LAct.Islands) do
+    begin
+      if LAct.Islands[LI].Id = 4 then
+      begin
+        LHasPromptIsland := True;
+      end;
+    end;
+    LHasPromptCloud := False;
+    for LI := 0 to High(LAct.Clouds.Clouds) do
+    begin
+      if LAct.Clouds.Clouds[LI].Id = 4 then
+      begin
+        LHasPromptCloud := True;
+      end;
+    end;
+    Check(LHasPromptIsland and LHasPromptCloud,
+      'PromptPriority=True failed to prioritize prompt island/cloud over history');
+  finally
+    LReader.Free;
+  end;
+end;
+
 procedure CheckCleanup(const ARoot: String);
 var
   LError: String;
@@ -194,6 +362,7 @@ begin
   Check(ParamCount = 1, 'Supply a fresh test directory');
   CheckRegistry;
   CheckDefaults(ParamStr(1));
+  CheckStage5OptInInference;
   CheckCleanup(ParamStr(1));
   WriteLn('PASS lazy provider registry and calibrated default generation');
 end.
