@@ -146,8 +146,10 @@ per field is 1 MiB. Column order is flexible. Use one row per case per mode.
 The viewer cannot verify that two exports came from the same model or
 suite. Use the experiment manifests to confirm provenance. Repeated keys,
 unmatched cases and conflicting labels stay visible outside the paired
-totals. An unrelated input TSV can cause conflicts. Remove it or select the
-original evaluation file. Use only data you have permission to inspect.
+totals. When available, prompt and history bytes must agree across files.
+Any conflicting truncation or censorship flag also excludes the pair, even
+if a run exports only one of those flags. Use the original evaluation file
+and only data you have permission to inspect.
 
 A **win** gains an exact completed reply. A **regression** loses one.
 Only rows with a witnessed end and explicit evidence that the reference

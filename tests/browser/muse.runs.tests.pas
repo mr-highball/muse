@@ -66,6 +66,25 @@ begin
   Check((LPairs[0].Outcome = rrChanged) and (not LPairs[0].IsEnd),
     'Plain Neon report promoted an unqualified exact result');
 
+  Check(ParseRunReport(Header + #9'truncated'#10 +
+    'one'#9'g'#9'd'#9'k'#9'0102'#9'0102'#9'grComplete'#9'gbNone'#9'1'#9'1'#9'2'#9'7'#9'1',
+    False, LTest, LError), LError);
+  Check(CompareRuns(LBase, LTest, LInputs, LPairs, LError), LError);
+  Check((LPairs[0].Outcome = rrConflict) and (not LPairs[0].IsEnd),
+    'Companion input overrode a truncated candidate');
+  Check(ParseRunReport(Header + #9'censored'#10 +
+    'one'#9'g'#9'd'#9'k'#9'0102'#9'0102'#9'grComplete'#9'gbNone'#9'1'#9'1'#9'2'#9'7'#9'1',
+    False, LTest, LError), LError);
+  Check(CompareRuns(LTest, LBase, LInputs, LPairs, LError), LError);
+  Check((LPairs[0].Outcome = rrConflict) and (not LPairs[0].IsEnd),
+    'Companion input overrode a censored baseline');
+  Check(ParseRunReport(Header + #9'history_hex'#10 +
+    'one'#9'g'#9'd'#9'k'#9'0102'#9'0102'#9'grComplete'#9'gbNone'#9'1'#9'1'#9'2'#9'7'#9'CC',
+    False, LTest, LError), LError);
+  Check(CompareRuns(LBase, LTest, LInputs, LPairs, LError), LError);
+  Check((LPairs[0].Outcome = rrConflict) and (not LPairs[0].IsEnd),
+    'Different questions in history were paired');
+
   Check(ParseRunReport(Header + #10 +
     'one'#9'g'#9'd'#9'k'#9'0102'#9'0102'#9'other'#9'gbNone'#9'0'#9'1'#9'2'#9'7',
     False, LTest, LError), LError);

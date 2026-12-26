@@ -45,7 +45,10 @@ type
     Early: String;
     Overrun: String;
     ModeKey: String;
+    Truncated: String;
+    Censored: String;
     HasPrompt: Boolean;
+    HasHistory: Boolean;
     TrueEnd: Boolean;
     EndQualified: Boolean;
     Exact: Boolean;
@@ -58,7 +61,6 @@ type
     Format: TRunFormat;
     Rows: TRunRows;
     Modes: TRunModes;
-    EndFlagsComplete: Boolean;
   end;
 
   TRunResult = (rrWin, rrLoss, rrChanged, rrSame, rrOnlyA, rrOnlyB,
@@ -546,8 +548,6 @@ begin
           AError := 'Neon TSV is missing required column: ' + AError;
           Exit(False);
         end;
-        AReport.EndFlagsComplete := (C('truncated') >= 0) and
-          (C('censored') >= 0);
       end
       else if (C('index') >= 0) and (C('offset') >= 0) and
         (C('reference_hex') >= 0) and (C('match') >= 0) then
@@ -632,6 +632,11 @@ begin
       LRow.Domain := V('domain');
       LRow.Kind := V('record_kind');
       LRow.ExpectedHex := UpperCase(V('expected_hex'));
+      LRow.Truncated := V('truncated');
+      LRow.Censored := V('censored');
+      LRow.TrueEnd := IsOne(V('true_end'));
+      LRow.EndQualified := LRow.TrueEnd and (LRow.Truncated = '0') and
+        (LRow.Censored = '0');
       if AReport.Format = rfNeon then
       begin
         if not ValidFlag(V('exact_match')) or
@@ -652,9 +657,6 @@ begin
           Exit(False);
         end;
         LRow.Exact := IsOne(V('exact_match'));
-        LRow.TrueEnd := IsOne(V('true_end'));
-        LRow.EndQualified := LRow.TrueEnd and AReport.EndFlagsComplete and
-          (V('truncated') = '0') and (V('censored') = '0');
         LRow.Latency := V('latency_us');
         if LRow.Latency <> '' then
         begin
@@ -678,9 +680,6 @@ begin
           AError := 'line ' + IntToStr(LLineNo) + ': invalid input flag';
           Exit(False);
         end;
-        LRow.TrueEnd := IsOne(V('true_end'));
-        LRow.EndQualified := LRow.TrueEnd and (V('truncated') = '0') and
-          (V('censored') = '0');
       end;
     end;
     if (LRow.Id = '') or (Length(LRow.Id) > 1024) then
@@ -698,6 +697,7 @@ begin
     end;
     LRow.ExpectedHex := LExpected;
     LRow.HasPrompt := C('prompt_hex') >= 0;
+    LRow.HasHistory := C('history_hex') >= 0;
     LRow.Reason := V('reason');
     LRow.Budget := V('budget_kind');
     if LRow.Budget = '' then
@@ -772,18 +772,18 @@ begin
     (ALeft.TrueEnd <> ARight.TrueEnd) then
   begin
     Exit('group, domain, kind, prompt, reference or true_end mismatch');
-  end;
-end;
-
-function InputMetadataIssue(const ARun, AInput: TRunRow): String;
-begin
-  Result := '';
-  if (ARun.GroupId <> AInput.GroupId) or
-    (ARun.Domain <> AInput.Domain) or (ARun.Kind <> AInput.Kind) or
-    (ARun.ExpectedHex <> AInput.ExpectedHex) or
-    (ARun.TrueEnd <> AInput.TrueEnd) then
+  end
+  else if ALeft.HasHistory and ARight.HasHistory and
+    (ALeft.HistoryHex <> ARight.HistoryHex) then
   begin
-    Result := 'companion group, domain, kind, reference, or true_end mismatch';
+    Exit('history mismatch');
+  end
+  else if ((ALeft.Truncated <> '') and (ARight.Truncated <> '') and
+    (ALeft.Truncated <> ARight.Truncated)) or
+    ((ALeft.Censored <> '') and (ARight.Censored <> '') and
+    (ALeft.Censored <> ARight.Censored)) then
+  begin
+    Exit('truncated or censored flag mismatch');
   end;
 end;
 
@@ -871,18 +871,16 @@ begin
       else
       begin
         LInput := LInputIndex[LInputFirst].RowIndex;
-        LIssue := InputMetadataIssue(ABase.Rows[LI], AInputs.Rows[LInput]);
-        if (LIssue = '') and AInputs.Rows[LInput].HasPrompt and
-          ((ABase.Rows[LI].HasPrompt and
-          (ABase.Rows[LI].PromptHex <> AInputs.Rows[LInput].PromptHex)) or
-          (ATest.Rows[LJ].HasPrompt and
-          (ATest.Rows[LJ].PromptHex <> AInputs.Rows[LInput].PromptHex))) then
+        LIssue := MetadataIssue(ABase.Rows[LI], AInputs.Rows[LInput], rfNeon);
+        if LIssue = '' then
         begin
-          LIssue := 'companion prompt mismatch';
+          LIssue := MetadataIssue(ATest.Rows[LJ], AInputs.Rows[LInput], rfNeon);
         end;
-        LIsEnd := (LIssue = '') and AInputs.Rows[LInput].EndQualified and
-          (not ABase.EndFlagsComplete or ABase.Rows[LI].EndQualified) and
-          (not ATest.EndFlagsComplete or ATest.Rows[LJ].EndQualified);
+        if LIssue <> '' then
+        begin
+          LIssue := 'companion ' + LIssue;
+        end;
+        LIsEnd := (LIssue = '') and AInputs.Rows[LInput].EndQualified;
       end;
     end
     else if LIssue = '' then
