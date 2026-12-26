@@ -16,7 +16,11 @@ uses
   muse.generation,
   muse.rank,
   muse.themis,
-  muse.themis.graph;
+  muse.themis.graph,
+  muse.themis.links;
+
+const
+  ThemisMaxExtent = 256;
 
 type
   TThemisMode = (tmRaw, tmReinforced, tmRanked, tmCombined);
@@ -32,7 +36,9 @@ function OpenThemisRanker(const AProfile, AGraph, AModelId,
 function ContinueThemis(const AJudge: TThemis; const AGraph: TThemisGraph;
   const APrompt: RawByteString; const AHistory: TMuseSpans;
   const AExtent: Integer; const ASeed: Cardinal; const AMode: TThemisMode;
-  const AAdaptive: Boolean = False; const AExposureWeight: Double = 1.0): TReplyGraph;
+  const AAdaptive: Boolean = False; const AExposureWeight: Double = 1.0;
+  const ALinks: TThemisLinks = nil; const AUseCues: Boolean = True;
+  const ABacktracks: Integer = 64): TReplyGraph;
 
 implementation
 
@@ -113,9 +119,11 @@ end;
 function ContinueThemis(const AJudge: TThemis; const AGraph: TThemisGraph;
   const APrompt: RawByteString; const AHistory: TMuseSpans;
   const AExtent: Integer; const ASeed: Cardinal; const AMode: TThemisMode;
-  const AAdaptive: Boolean; const AExposureWeight: Double): TReplyGraph;
+  const AAdaptive: Boolean; const AExposureWeight: Double;
+  const ALinks: TThemisLinks; const AUseCues: Boolean;
+  const ABacktracks: Integer): TReplyGraph;
 const
-  CWidth = 3;
+  CMaximumWidth = 3;
 type
   TBranch = record
     Bytes: RawByteString;
@@ -123,13 +131,19 @@ type
     Score: Double;
     LogSupport: Double;
     Exposure: Double;
+    Echo: Double;
     Judgment: Double;
     Choice: TThemisChoice;
   end;
 var
   LBranches: array of TBranch;
   LStates: TPathStates;
-  LProposals: array[0..4 * CWidth - 1] of TBranch;
+  LProposals: array[0..ThemisShortlist * CMaximumWidth - 1] of TBranch;
+  LWidth: Integer;
+  LSpan: Integer;
+  LPenalty: Double;
+  LShort: Integer;
+  LInitialLinkReads: Int64;
   LStart: Integer;
   LCount: Integer;
   LDepth: Integer;
@@ -152,6 +166,16 @@ var
   LBestUtility: Double;
   LPreferredCount: Integer;
   LPreferredStart: Integer;
+
+  function Domain(const AContext: RawByteString): TThemisChoices;
+  begin
+    Result := AGraph.Choices(AContext, LReinforced);
+    if ALinks <> nil then
+    begin
+      Result := ALinks.Choices(AContext, Result, AUseCues);
+    end;
+  end;
+
 begin
   if IsNan(AExposureWeight) or (AExposureWeight < 0) or (AExposureWeight > 12) then
   begin
@@ -159,9 +183,9 @@ begin
   end;
   if not Assigned(AJudge) or not AJudge.Frozen or (AGraph = nil) or
     (AGraph.Profile <> AJudge.Identity) or (AExtent < 1) or
-    (AExtent > ThemisWindow) or (AExtent * CWidth > MaximumPathStates) then
+    (AExtent > ThemisMaxExtent) or (ABacktracks < 0) then
   begin
-    raise EArgumentException.Create('Expected matching Themis graph and an extent of 1..128 bytes');
+    raise EArgumentException.Create('Expected matching Themis graph and an extent of 1..256 bytes');
   end;
   Result := Default(TReplyGraph);
   Result.ModelId := AGraph.SourceHash;
@@ -171,7 +195,15 @@ begin
   LInitialReads := AGraph.PageReads;
   LUseJudge := AMode in [tmRanked, tmCombined];
   LReinforced := AMode in [tmReinforced, tmCombined];
-  SetLength(LBranches, AExtent * CWidth);
+  { Retain multiple live paths even at 256 layers without increasing
+    the shared native solver's state bound. }
+  LWidth := Min(CMaximumWidth, MaximumPathStates div AExtent);
+  LInitialLinkReads := 0;
+  if ALinks <> nil then
+  begin
+    LInitialLinkReads := ALinks.Reads;
+  end;
+  SetLength(LBranches, AExtent * LWidth);
   SetLength(LStates, Length(LBranches));
   for LIndex := 0 to High(LProposals) do
   begin
@@ -192,7 +224,7 @@ begin
       begin
         LPrefix := LBranches[LParent].Bytes;
       end;
-      LChoices := AGraph.Choices(APrompt + LPrefix, LReinforced);
+      LChoices := Domain(APrompt + LPrefix);
       for LChoice in LChoices do
       begin
         LProposal := Default(TBranch);
@@ -205,8 +237,17 @@ begin
         begin
           LProposal.Exposure := LProposal.Exposure + LBranches[LParent].Exposure;
           LProposal.LogSupport := LProposal.LogSupport + LBranches[LParent].LogSupport;
+          LProposal.Echo := LBranches[LParent].Echo;
         end;
-        if LUseJudge then
+        { Long horizons keep per-byte propagation but refresh the
+          expensive joint vote in groups. All siblings inherit exactly
+          the same previous reward between assessments. }
+        if LUseJudge and (ALinks <> nil) and (LDepth >= 48) and
+          ((LDepth + 1) mod 6 <> 0) and (LDepth + 1 < AExtent) then
+        begin
+          LProposal.Judgment := LBranches[LParent].Judgment;
+        end
+        else if LUseJudge then
         begin
           LProposal.Judgment := AJudge.Judge(AGraph.Frame(APrompt, AHistory,
             BytePath(LProposal.Bytes), False));
@@ -215,7 +256,24 @@ begin
         { No summing the same quality reward at every byte. Beam entries
           compete at equal lengths. The same soft discount for entering a
           very common context is applied in every arm, including raw. }
-        LProposal.Score := (LProposal.LogSupport - AExposureWeight * LProposal.Exposure) /
+        if (ALinks <> nil) and (LDepth >= 6) then
+        begin
+          { Discount repeated internal spans gradually. A witnessed run
+            can still outweigh the cost. No byte class is special. }
+          LSpan := Min(12, LDepth);
+          LPenalty := 0;
+          for LShort := 6 to LSpan do
+          begin
+            if Pos(Copy(LProposal.Bytes, LDepth + 2 - LShort, LShort), LPrefix) = 0 then
+            begin
+              Break;
+            end;
+            LPenalty := LPenalty + 0.18;
+          end;
+          LProposal.Echo := LProposal.Echo + LPenalty;
+        end;
+        LProposal.Score := (LProposal.LogSupport - AExposureWeight * LProposal.Exposure -
+          LProposal.Echo) /
           Sqrt(LDepth + 1.0) +
           LProposal.Judgment;
         LNext := LLive;
@@ -235,7 +293,7 @@ begin
     Result.Rounds := LDepth + 1;
     LStart := LCount;
     LBest := LProposals[0].Score;
-    for LIndex := 0 to Min(CWidth, LLive) - 1 do
+    for LIndex := 0 to Min(LWidth, LLive) - 1 do
     begin
       LBranches[LCount] := LProposals[LIndex];
       LParent := LBranches[LCount].Parent;
@@ -252,6 +310,13 @@ begin
       Compare every reachable depth, retaining all competitors there.
       This chooses a useful span and never claims an observed end. }
     LUtility := Ln(Result.Rounds) + LProposals[0].LogSupport / Sqrt(Result.Rounds);
+    if ALinks <> nil then
+    begin
+      { The expanded distribution retains substantially more alternatives.
+        Score the horizon separately from the relative branch weights. }
+      LUtility := Ln(Result.Rounds) + (0.36 * LProposals[0].LogSupport -
+        LProposals[0].Echo) / Sqrt(Result.Rounds);
+    end;
     if LUseJudge then
     begin
       { Positive margins indicate support. Diminishing returns prevent
@@ -281,7 +346,7 @@ begin
   begin
     LStates[LIndex].Terminal := True;
   end;
-  LState := CollapsePaths(LStates, ASeed, 64, LLeaf);
+  LState := CollapsePaths(LStates, ASeed, ABacktracks, LLeaf);
   if LState <> csResolved then
   begin
     Result.Reason := grContradiction;
@@ -318,7 +383,7 @@ begin
     LPrefix := APrompt + Copy(Result.Output, 1, LIndex);
     Result.Nodes[LIndex].Cue := Copy(LPrefix,
       Length(LPrefix) - LBranches[LLeaf].Choice.Depth + 1, LBranches[LLeaf].Choice.Depth);
-    LChoices := AGraph.Choices(LPrefix, LReinforced);
+    LChoices := Domain(LPrefix);
     SetLength(Result.Nodes[LIndex].Domain, Length(LChoices));
     for LOther := 0 to High(LChoices) do
     begin
@@ -327,6 +392,10 @@ begin
     LLeaf := LStates[LLeaf].Parent;
   end;
   Result.Reads := AGraph.PageReads - LInitialReads;
+  if ALinks <> nil then
+  begin
+    Inc(Result.Reads, ALinks.Reads - LInitialLinkReads);
+  end;
 end;
 
 end.

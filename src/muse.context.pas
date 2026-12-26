@@ -28,6 +28,13 @@ const
   MaximumContextActiveClouds = 256;
 
 type
+  IMuseContextGenerator = interface
+    ['{1EFB3760-8D35-4D29-A931-F8460AC1C49B}']
+    function Matches(const AModelId, ARevision: String): Boolean;
+    function Generate(const APrompt: RawByteString; const AHistory: TMuseSpans;
+      const AOptions: TGenerationOptions): TReplyGraph;
+  end;
+
   TContextAuthor = (caCaller, caMuse);
 
   TContextFrame = record
@@ -123,6 +130,19 @@ function ContinueContextReferenceWithStopping(const AReader: TMuseReader;
 function RebindContext(const AReader: TMuseReader;
   const AOptions: TGenerationOptions; const APrior: TContextSnapshot;
   out ASnapshot: TContextSnapshot;
+  out ADiagnostic: TContextDiagnostic): Boolean;
+function StartContextWithGenerator(const AReader: TMuseReader;
+  const APrompt: RawByteString; const AOptions: TGenerationOptions;
+  const AGenerator: IMuseContextGenerator; out ASnapshot: TContextSnapshot;
+  out ADiagnostic: TContextDiagnostic): Boolean;
+function ContinueContextWithGenerator(const AReader: TMuseReader;
+  const APrompt: RawByteString; const AOptions: TGenerationOptions;
+  const APrior: TContextSnapshot; const AGenerator: IMuseContextGenerator;
+  out ASnapshot: TContextSnapshot;
+  out ADiagnostic: TContextDiagnostic): Boolean;
+function RebindContextWithGenerator(const AReader: TMuseReader;
+  const AOptions: TGenerationOptions; const APrior: TContextSnapshot;
+  const AGenerator: IMuseContextGenerator; out ASnapshot: TContextSnapshot;
   out ADiagnostic: TContextDiagnostic): Boolean;
 function MigrateContextSnapshot(const ASource: TContextSnapshot;
   out AMigrated: TContextSnapshot;
@@ -618,7 +638,7 @@ end;
 function GeneratedContext(const AReader: TMuseReader;
   const APrompt: RawByteString; const AOptions: TGenerationOptions;
   const APrior: TContextSnapshot; const AHasPrior: Boolean;
-  const APolicy: TStopPolicy;
+  const APolicy: TStopPolicy; const AGenerator: IMuseContextGenerator;
   out ASnapshot: TContextSnapshot;
   out ADiagnostic: TContextDiagnostic; out ATrace: TStopTrace): Boolean;
 var
@@ -691,7 +711,16 @@ begin
   end;
   LSameRevision := AHasPrior and not ADiagnostic.Rebound;
   try
-    if LSameRevision then
+    if Assigned(AGenerator) and
+        AGenerator.Matches(AReader.ModelId, AReader.Revision) then
+    begin
+      { ContinueGraph normally adds the preceding output graph itself. An
+        independent generator instead receives the complete ordered frame
+        history so repeated calls preserve the same conversational evidence. }
+      LHistory := HistorySpans(ASnapshot.Frames, False);
+      LGraph := AGenerator.Generate(APrompt, LHistory, AOptions);
+    end
+    else if LSameRevision then
     begin
       LHistory := HistorySpans(ASnapshot.Frames, True);
       LGraph := ContinueGraphWithStopping(AReader, APrompt, LHistory,
@@ -811,7 +840,7 @@ var
 begin
   LEmpty := Default(TContextSnapshot);
   Result := GeneratedContext(AReader, APrompt, AOptions, LEmpty, False,
-    APolicy, ASnapshot, ADiagnostic, ATrace);
+    APolicy, nil, ASnapshot, ADiagnostic, ATrace);
 end;
 
 function ContinueContext(const AReader: TMuseReader;
@@ -841,7 +870,42 @@ begin
     Exit(False);
   end;
   Result := GeneratedContext(AReader, APrompt, AOptions, APrior, True,
-    APolicy, ASnapshot, ADiagnostic, ATrace);
+    APolicy, nil, ASnapshot, ADiagnostic, ATrace);
+end;
+
+function StartContextWithGenerator(const AReader: TMuseReader;
+  const APrompt: RawByteString; const AOptions: TGenerationOptions;
+  const AGenerator: IMuseContextGenerator; out ASnapshot: TContextSnapshot;
+  out ADiagnostic: TContextDiagnostic): Boolean;
+var
+  LEmpty: TContextSnapshot;
+  LTrace: TStopTrace;
+begin
+  LEmpty := Default(TContextSnapshot);
+  Result := GeneratedContext(AReader, APrompt, AOptions, LEmpty, False,
+    DefaultGenerationPolicy(AReader, AOptions), AGenerator, ASnapshot,
+    ADiagnostic, LTrace);
+end;
+
+function ContinueContextWithGenerator(const AReader: TMuseReader;
+  const APrompt: RawByteString; const AOptions: TGenerationOptions;
+  const APrior: TContextSnapshot; const AGenerator: IMuseContextGenerator;
+  out ASnapshot: TContextSnapshot;
+  out ADiagnostic: TContextDiagnostic): Boolean;
+var
+  LTrace: TStopTrace;
+begin
+  if APrior.Reference = '' then
+  begin
+    ASnapshot := Default(TContextSnapshot);
+    ADiagnostic := Default(TContextDiagnostic);
+    ADiagnostic.Status := csMissing;
+    ADiagnostic.Message := 'Prior graph reference is missing';
+    Exit(False);
+  end;
+  Result := GeneratedContext(AReader, APrompt, AOptions, APrior, True,
+    DefaultGenerationPolicy(AReader, AOptions), AGenerator, ASnapshot,
+    ADiagnostic, LTrace);
 end;
 
 function ContinueContextReference(const AReader: TMuseReader;
@@ -882,6 +946,16 @@ end;
 
 function RebindContext(const AReader: TMuseReader;
   const AOptions: TGenerationOptions; const APrior: TContextSnapshot;
+  out ASnapshot: TContextSnapshot;
+  out ADiagnostic: TContextDiagnostic): Boolean;
+begin
+  Result := RebindContextWithGenerator(AReader, AOptions, APrior, nil,
+    ASnapshot, ADiagnostic);
+end;
+
+function RebindContextWithGenerator(const AReader: TMuseReader;
+  const AOptions: TGenerationOptions; const APrior: TContextSnapshot;
+  const AGenerator: IMuseContextGenerator;
   out ASnapshot: TContextSnapshot;
   out ADiagnostic: TContextDiagnostic): Boolean;
 var
@@ -945,7 +1019,15 @@ begin
   end;
   LPrompt := APrior.Frames[Length(APrior.Frames) - 2].Bytes;
   try
-    LGraph := Generate(AReader, LPrompt, LHistory, AOptions);
+    if Assigned(AGenerator) and
+        AGenerator.Matches(AReader.ModelId, AReader.Revision) then
+    begin
+      LGraph := AGenerator.Generate(LPrompt, LHistory, AOptions);
+    end
+    else
+    begin
+      LGraph := Generate(AReader, LPrompt, LHistory, AOptions);
+    end;
   except
     on LException: ERangeError do
     begin

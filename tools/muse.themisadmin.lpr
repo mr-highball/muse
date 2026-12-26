@@ -14,6 +14,7 @@ uses
   muse.themis,
   muse.themis.types,
   muse.themis.graph,
+  muse.themis.links,
   muse.themis.learning;
 
 procedure Usage;
@@ -22,7 +23,9 @@ begin
   WriteLn('muse.themisadmin pretrain CORPUS BYTES PAIRS NEW.profile [KNOWN.tsv] [--examples]');
   WriteLn('muse.themisadmin inspect PROFILE');
   WriteLn('muse.themisadmin learn PROFILE CORPUS BYTES NEW.graph [BITS]');
-  WriteLn('muse.themisadmin verify PROFILE GRAPH');
+  WriteLn('muse.themisadmin link PROFILE GRAPH CORPUS NEW.links');
+  WriteLn('  Stores the training prefix inside the private link index.');
+  WriteLn('muse.themisadmin verify PROFILE GRAPH [LINKS]');
 end;
 
 procedure Progress(const ADone, ATotal: Int64);
@@ -36,6 +39,7 @@ var
   LBits: Integer;
   LCommand: String;
   LGraph: TThemisGraph;
+  LLinks: TThemisLinks;
   LIndex: Integer;
   LJudge: TThemis;
   LStats: TThemisStats;
@@ -79,7 +83,8 @@ begin
   end
   else if ((LCommand = 'inspect') and (ParamCount = 2)) or
     ((LCommand = 'learn') and (ParamCount in [5, 6])) or
-    ((LCommand = 'verify') and (ParamCount = 3)) then
+    ((LCommand = 'link') and (ParamCount = 5)) or
+    ((LCommand = 'verify') and (ParamCount in [3, 4])) then
   begin
     LJudge := TThemis.Load(ParamStr(2));
   end
@@ -122,7 +127,7 @@ begin
       WriteLn('observed=', LStats.Observed, ' windows=', LStats.Windows,
         ' adjusted_bytes=', LStats.Reinforced, ' source=', LStats.SourceHash);
     end
-    else if LCommand = 'verify' then
+    else if (LCommand = 'verify') or (LCommand = 'link') then
     begin
       LGraph := TThemisGraph.Open(ParamStr(3), LJudge.Identity);
       try
@@ -135,6 +140,20 @@ begin
         WriteLn('context_replacements=', LGraph.Replaced,
           ' dropped_context_observations=', LGraph.Dropped, ' relations=',
           LGraph.Relations.Count, ' omitted_relations=', LGraph.Relations.Omitted);
+        if LCommand = 'link' then
+        begin
+          LearnThemisLinks(ParamStr(4), LGraph.Total, LGraph.SourceHash, ParamStr(5));
+        end;
+        if ParamCount >= 4 then
+        begin
+          LLinks := TThemisLinks.Open(ParamStr(ParamCount), LGraph.SourceHash);
+          try
+            LLinks.Verify;
+            WriteLn('verified link pages=', LLinks.Reads);
+          finally
+            LLinks.Free;
+          end;
+        end;
       finally
         LGraph.Free;
       end;

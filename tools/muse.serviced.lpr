@@ -16,9 +16,11 @@ uses
   Classes,
   SysUtils,
   fphttpserver,
+  muse.context,
   muse.service,
   muse.service.crypto,
-  muse.service.http;
+  muse.service.http,
+  muse.themis.engine;
 
 function ArgumentValue(const AName: String): String;
 var
@@ -146,6 +148,10 @@ var
   LRoot: String;
   LServer: TFPHTTPServer;
   LService: TMuseService;
+  LThemisBase: String;
+  LThemisGenerator: IMuseContextGenerator;
+  LThemisModel: String;
+  LThemisRevision: String;
   LWebRoot: String;
 
 begin
@@ -155,6 +161,9 @@ begin
   LWebRoot := ArgumentValue('--web-root');
   LBootstrapUser := ArgumentValue('--bootstrap-admin');
   LBootstrapPasswordFile := ArgumentValue('--bootstrap-password-file');
+  LThemisBase := ArgumentValue('--themis-base');
+  LThemisModel := ArgumentValue('--themis-model');
+  LThemisRevision := ArgumentValue('--themis-revision');
 
   RequireValue('--root', LRoot);
   RequireValue('--port', LPortText);
@@ -186,6 +195,25 @@ begin
   begin
     raise EArgumentException.Create('Missing --web-root value');
   end;
+  if HasArgument('--themis-base') and (LThemisBase = '') then
+  begin
+    raise EArgumentException.Create('Missing --themis-base value');
+  end;
+  if HasArgument('--themis-model') and (LThemisModel = '') then
+  begin
+    raise EArgumentException.Create('Missing --themis-model value');
+  end;
+  if HasArgument('--themis-revision') and (LThemisRevision = '') then
+  begin
+    raise EArgumentException.Create('Missing --themis-revision value');
+  end;
+  if ((LThemisBase <> '') or (LThemisModel <> '') or
+      (LThemisRevision <> '')) and ((LThemisBase = '') or
+      (LThemisModel = '') or (LThemisRevision = '')) then
+  begin
+    raise EArgumentException.Create(
+      'Themis deployment requires base, model and revision together');
+  end;
   if (LWebRoot <> '') and (not DirectoryExists(LWebRoot)) then
   begin
     raise EArgumentException.Create('Web root directory does not exist');
@@ -207,7 +235,14 @@ begin
   ForceDirectories(LRoot);
   LHasher := TArgon2idPasswordHasher.Create(Cardinal(LMemoryKiB),
     Cardinal(LIterations), Cardinal(LParallelism));
+  LThemisGenerator := nil;
+  if LThemisBase <> '' then
+  begin
+    LThemisGenerator := TThemisEngine.Create(LThemisBase, LThemisModel,
+      LThemisRevision);
+  end;
   LService := TMuseService.Create(LRoot, LHasher, LCacheCapacity);
+  LService.ContextGenerator := LThemisGenerator;
   LHandler := nil;
   LServer := nil;
   try

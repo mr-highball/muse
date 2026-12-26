@@ -20,6 +20,9 @@ uses
   muse.themis.generation,
   muse.themis.graph,
   muse.themis.learning,
+  muse.themis.links,
+  muse.themis.engine,
+  muse.context,
   muse.themis.types;
 
 const
@@ -208,6 +211,39 @@ begin
   end;
 end;
 
+procedure CheckEngine(const ARoot, ASource, AHash: String; const AJudge: TThemis;
+  const AGraph: TThemisGraph);
+var
+  LBase: String;
+  LEngine: IMuseContextGenerator;
+  LOptions: TGenerationOptions;
+  LReply: TReplyGraph;
+begin
+  LBase := IncludeTrailingPathDelimiter(ARoot) + 'broad-a';
+  AJudge.Save(LBase + '.profile');
+  LearnThemisLinks(ASource, CCorpusBytes, AHash, LBase + '.links');
+  LEngine := TThemisEngine.Create(LBase, 'target', 'r1');
+  Check(LEngine.Matches('target', 'r1') and not LEngine.Matches('target', 'r2')
+    and not LEngine.Matches('other', 'r1'), 'Engine revision scope');
+  LOptions := DefaultGenerationOptions;
+  LOptions.MaxRounds := 4;
+  LOptions.MaxBytes := 12;
+  LReply := LEngine.Generate(Sequence(400, 32), nil, LOptions);
+  Check(LReply.HasCandidate and (Length(LReply.Output) <= 4) and
+    (LReply.ModelId = 'target') and (LReply.Revision = 'r1') and
+    (LReply.Reason = grBudget) and LReply.Nodes[High(LReply.Nodes)].Open,
+    'Engine did not respect prompt budget and revision');
+  LOptions.MaxBytes := 0;
+  LReply := LEngine.Generate(Sequence(400, 32), nil, LOptions);
+  Check(not LReply.HasCandidate and (LReply.Output = '') and
+    (LReply.Diagnostics.Budget = gbBytes), 'Engine lost zero budget');
+  LReply := ContinueThemis(AJudge, AGraph, Sequence(400, 32), nil,
+    ThemisMaxExtent, 42, tmRaw);
+  Check(LReply.HasCandidate and (Length(LReply.Output) = 256) and
+    (LReply.Reason = grBudget) and LReply.Nodes[256].Open,
+    'Full 256-byte continuous WFC horizon');
+end;
+
 procedure CheckBroad(const ARoot, AFirst: String; const AJudge: TThemis);
 var
   LBadPage: String;
@@ -269,6 +305,7 @@ begin
     CheckContinue(AJudge, LGraph, tmReinforced);
     CheckContinue(AJudge, LGraph, tmRanked);
     CheckContinue(AJudge, LGraph, tmCombined);
+    CheckEngine(ARoot, AFirst, LStatsA.SourceHash, AJudge, LGraph);
     Check(ContinueThemis(AJudge, LGraph, Sequence(1000, 8), nil,
       24, 42, tmCombined, True, 2.5).HasCandidate, 'Adaptive discounted continuation');
     try

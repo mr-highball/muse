@@ -227,6 +227,7 @@ type
   TMuseService = class
   private
     FArgoCacheCapacity: Integer;
+    FContextGenerator: IMuseContextGenerator;
     FHasher: IMusePasswordHasher;
     FOwnerLease: TObject;
     FReaderProvider: IMuseServiceReaderProvider;
@@ -415,6 +416,8 @@ type
       write SetFailNextTurnCommit;
     property ReaderProvider: IMuseServiceReaderProvider read FReaderProvider
       write FReaderProvider;
+    property ContextGenerator: IMuseContextGenerator read FContextGenerator
+      write FContextGenerator;
   end;
 
 function ServiceStatusName(const AStatus: TServiceStatus): String;
@@ -1552,6 +1555,7 @@ begin
     FArgoCacheCapacity := 64;
   end;
   FReaderProvider := nil;
+  FContextGenerator := nil;
 end;
 
 destructor TMuseService.Destroy;
@@ -2656,20 +2660,23 @@ begin
     begin
       if ARequest.RebindOnly then
       begin
-        LOk := RebindContext(LReader, LOptions, LParentSnapshot, LChild, LDiag);
+        LOk := RebindContextWithGenerator(LReader, LOptions, LParentSnapshot,
+          FContextGenerator, LChild, LDiag);
       end
       else
       begin
-        LOk := ContinueContext(LReader, ARequest.PromptBytes, LOptions,
-          LParentSnapshot, LChild, LDiag);
+        LOk := ContinueContextWithGenerator(LReader, ARequest.PromptBytes,
+          LOptions, LParentSnapshot, FContextGenerator, LChild, LDiag);
       end;
     end
     else
     begin
-      LOk := StartContext(LReader, ARequest.PromptBytes, LOptions, LChild,
-        LDiag);
+      LOk := StartContextWithGenerator(LReader, ARequest.PromptBytes, LOptions,
+        FContextGenerator, LChild, LDiag);
     end;
-    if (not LOk) and (LDiag.Status = csNoCandidate) then
+    if (not LOk) and (LDiag.Status = csNoCandidate) and
+        (not Assigned(FContextGenerator) or
+        not FContextGenerator.Matches(LReader.ModelId, LReader.Revision)) then
     begin
       LHasFailedGraph := CaptureNoCandidateGraph(LReader, ARequest, LOptions,
         LHasParent, LParentSnapshot, LFailedGraph);
@@ -3217,18 +3224,22 @@ begin
 
     if ARequest.RebindOnly then
     begin
-      LOk := RebindContext(LTargetReader, LOptions, LParentSnapshot,
-        LChild, LDiag);
+      LOk := RebindContextWithGenerator(LTargetReader, LOptions,
+        LParentSnapshot, FContextGenerator, LChild, LDiag);
     end
     else
     begin
-      LOk := ContinueContext(LTargetReader, ARequest.PromptBytes, LOptions,
-        LParentSnapshot, LChild, LDiag);
+      LOk := ContinueContextWithGenerator(LTargetReader,
+        ARequest.PromptBytes, LOptions, LParentSnapshot, FContextGenerator,
+        LChild, LDiag);
     end;
 
     LFailedGraph := Default(TReplyGraph);
     LHasFailedGraph := False;
-    if (not LOk) and (LDiag.Status = csNoCandidate) then
+    if (not LOk) and (LDiag.Status = csNoCandidate) and
+        (not Assigned(FContextGenerator) or
+        not FContextGenerator.Matches(LTargetReader.ModelId,
+        LTargetReader.Revision)) then
     begin
       LGenReq := Default(TServiceGenerateRequest);
       LGenReq.ModelId := ARequest.TargetModelId;

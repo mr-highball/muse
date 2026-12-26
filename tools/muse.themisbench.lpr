@@ -21,11 +21,13 @@ uses
   muse.termination,
   muse.themis,
   muse.themis.graph,
+  muse.themis.links,
   muse.themis.learning,
   muse.themis.generation;
 
 const
   CLabels: array[TThemisMode] of String = ('raw', 'reinforced', 'ranked', 'combined');
+  CLinked: array[TThemisMode] of String = ('before', 'wider', 'rotated', 'linked');
   CCapacity = 1 shl 22;
 
 type
@@ -231,10 +233,22 @@ begin
 end;
 
 procedure Run(const AJudge: TThemis; const AGraph: TThemisGraph;
-  const AExposureWeight: Double; const AMidpoint: Boolean);
+  const AExposureWeight: Double; const AMidpoint: Boolean; const APromptSize: Integer);
 var
   LAtlas: TArgoStore;
   LBase: RawByteString;
+  LLinks: TThemisLinks;
+  LOtherStart: Integer;
+  LRotated: RawByteString;
+  LContext: RawByteString;
+  LLinkedCoverage: Integer;
+  LSameWidth: Integer;
+  LRankedHit: Integer;
+  LBeforeTop: Integer;
+  LPosition: Integer;
+  LSelected: TThemisChoices;
+  LDepthHits: Integer;
+  LDepthTotal: Integer;
   LData: RawByteString;
   LExpected: RawByteString;
   LExtent: Integer;
@@ -263,14 +277,21 @@ var
   LLabel: String;
 begin
   LAtlas := nil;
+  LLinks := nil;
+  LLinkedCoverage := 0;
+  LSameWidth := 0;
+  LRankedHit := 0;
+  LBeforeTop := 0;
+  LDepthHits := 0;
+  LDepthTotal := 0;
   LAvailable := 0;
   LUseAtlas := ParamStr(1) = 'argo';
   LRows := StrToInt(ParamStr(5));
   LExtent := StrToInt(ParamStr(6));
-  if (LRows < 1) or (LRows > 4096) or (LExtent < 1) or (LExtent > 128) or
+  if (LRows < 1) or (LRows > 4096) or (LExtent < 1) or (LExtent > ThemisMaxExtent) or
     FileExists(ParamStr(7)) then
   begin
-    raise EArgumentException.Create('Choose 1..4096 rows, 1..128 bytes and a new report');
+    raise EArgumentException.Create('Choose 1..4096 rows, 1..256 bytes and a new report');
   end;
   LSource := TFileStream.Create(ParamStr(4), fmOpenRead or fmShareDenyWrite);
   try
@@ -284,7 +305,8 @@ begin
     LSource.Free;
   end;
   LSize := Length(LData) div 2;
-  if LRows > LSize div (32 + LExtent) then
+  if (APromptSize < 1) or (APromptSize > 4096) or
+    (LRows > LSize div (APromptSize + LExtent)) then
   begin
     raise EArgumentException.Create('Too many rows for disjoint prompt windows');
   end;
@@ -308,6 +330,10 @@ begin
       end;
       LRank := OpenThemisRanker(ParamStr(2), ParamStr(3), LAtlas.ModelId, LAtlas.Revision);
     end;
+    if ParamStr(1) = 'linked' then
+    begin
+      LLinks := TThemisLinks.Open(ParamStr(8), AGraph.SourceHash);
+    end;
     AssignFile(LFile, ParamStr(7));
     Rewrite(LFile);
     try
@@ -316,17 +342,54 @@ begin
       for LIndex := 0 to LRows - 1 do
       begin
         LStart := 1 + (Int64(LIndex) * LSize) div LRows;
+        LOtherStart := 1 + (Int64((LIndex + 1) mod LRows) * LSize) div LRows;
         if AMidpoint then
         begin
-          Inc(LStart, Max(0, LSize div LRows - 32 - LExtent) div 2);
+          { Hold the end of the prompt fixed across horizons and prefix
+            lengths. The historical experiment used 32 + 48 bytes. }
+          if LLinks <> nil then
+          begin
+            LPosition := EnsureRange((LSize div LRows - 80) div 2 + 32 -
+              APromptSize, 0, LSize div LRows - APromptSize - LExtent);
+          end
+          else
+          begin
+            LPosition := Max(0, LSize div LRows - APromptSize - LExtent) div 2;
+          end;
+          Inc(LStart, LPosition);
+          Inc(LOtherStart, LPosition);
         end;
-        LPrompt := Copy(LData, LStart, 32);
-        LExpected := Copy(LData, LStart + 32, LExtent);
+        LPrompt := Copy(LData, LStart, APromptSize);
+        LExpected := Copy(LData, LStart + APromptSize, LExtent);
+        LRotated := Copy(LData, LOtherStart, Max(0, APromptSize - 16)) +
+          Copy(LPrompt, Max(1, APromptSize - 15), 16);
         LBase := '';
         for LMode := Low(TThemisMode) to High(TThemisMode) do
         begin
           LLabel := CLabels[LMode];
-          if LUseAtlas then
+          if LLinks <> nil then
+          begin
+            LLabel := CLinked[LMode];
+            if LMode = tmRaw then
+            begin
+              LReply := ContinueThemis(AJudge, AGraph, LPrompt, nil, LExtent,
+                42, tmCombined, True, AExposureWeight);
+            end
+            else
+            begin
+              if LMode = tmRanked then
+              begin
+                LLinks.Activate(LRotated, nil);
+              end
+              else if LMode = tmCombined then
+              begin
+                LLinks.Activate(LPrompt, nil);
+              end;
+              LReply := ContinueThemis(AJudge, AGraph, LPrompt, nil, LExtent,
+                42, tmCombined, True, AExposureWeight, LLinks, LMode <> tmReinforced);
+            end;
+          end
+          else if LUseAtlas then
           begin
             if not (LMode in [tmRaw, tmCombined]) then
             begin
@@ -367,7 +430,38 @@ begin
         begin
           for LByte := 1 to Length(LExpected) do
           begin
-            LChoices := AGraph.Choices(LPrompt + Copy(LExpected, 1, LByte - 1), False);
+            LContext := LPrompt + Copy(LExpected, 1, LByte - 1);
+            LChoices := AGraph.Choices(LContext, False);
+            if LLinks <> nil then
+            begin
+              LSelected := LLinks.Choices(LContext, AGraph.Choices(LContext, True), True);
+              LPosition := 0;
+              for LChoice in LSelected do
+              begin
+                Inc(LPosition);
+                if LChoice.Value = Byte(LExpected[LByte]) then
+                begin
+                  Inc(LLinkedCoverage);
+                  Inc(LSameWidth, Ord(LPosition <= 4));
+                  Inc(LRankedHit, Ord(LPosition = 1));
+                  Break;
+                end;
+              end;
+              LSelected := AGraph.Choices(LContext, True);
+              LDepthHits := -1;
+              for LPosition := 0 to High(LSelected) do
+              begin
+                if (LDepthHits < 0) or
+                  (LSelected[LPosition].Probability > LSelected[LDepthHits].Probability) then
+                begin
+                  LDepthHits := LPosition;
+                end;
+              end;
+              if LDepthHits >= 0 then
+              begin
+                Inc(LBeforeTop, Ord(LSelected[LDepthHits].Value = Byte(LExpected[LByte])));
+              end;
+            end;
             for LChoice in LChoices do
             begin
               if LChoice.Value = Byte(LExpected[LByte]) then
@@ -384,6 +478,14 @@ begin
     end;
   finally
     LAtlas.Free;
+    if LLinks <> nil then
+    begin
+      LDepthTotal := LRows * LExtent;
+      WriteLn('link_pages=', LLinks.Reads, ' recall12=', LLinkedCoverage, '/',
+        LDepthTotal, ' recall4=', LSameWidth, '/', LDepthTotal,
+        ' top1_before=', LBeforeTop, ' top1_after=', LRankedHit);
+      LLinks.Free;
+    end;
   end;
   if not LUseAtlas then
   begin
@@ -393,8 +495,13 @@ begin
   begin
     if LStats[LMode].Cases > 0 then
     begin
-      Summary(CLabels[LMode], LStats[LMode]);
-      SharedSpans(CLabels[LMode], LOutputs[LMode]);
+      LLabel := CLabels[LMode];
+      if ParamStr(1) = 'linked' then
+      begin
+        LLabel := CLinked[LMode];
+      end;
+      Summary(LLabel, LStats[LMode]);
+      SharedSpans(LLabel, LOutputs[LMode]);
     end;
   end;
 end;
@@ -408,13 +515,20 @@ var
   LArguments: Integer;
   LMidpoint: Boolean;
   LExposureWeight: Double;
+  LPromptSize: Integer;
 begin
+  LPromptSize := 32;
   LArguments := ParamCount;
   LMidpoint := False;
   LExposureWeight := 1.0;
   while LArguments > 0 do
   begin
-    if (ParamStr(LArguments) = '--midpoint') and not LMidpoint and
+    if (Copy(ParamStr(LArguments), 1, 9) = '--prompt=') and
+      (ParamStr(1) = 'linked') then
+    begin
+      LPromptSize := StrToInt(Copy(ParamStr(LArguments), 10, MaxInt));
+    end
+    else if (ParamStr(LArguments) = '--midpoint') and not LMidpoint and
       (ParamStr(1) <> 'sample') then
     begin
       LMidpoint := True;
@@ -432,10 +546,12 @@ begin
   end;
   if not (((ParamStr(1) = 'sample') and (LArguments = 5)) or
     (((ParamStr(1) = 'run') or (ParamStr(1) = 'adaptive')) and (LArguments = 7)) or
+    ((ParamStr(1) = 'linked') and (LArguments = 8)) or
     ((ParamStr(1) = 'argo') and (LArguments = 9))) then
   begin
     WriteLn('muse.themisbench sample PROFILE GRAPH PROMPT_HEX EXTENT [--strong-discount]');
     WriteLn('muse.themisbench run|adaptive PROFILE GRAPH DEVELOPMENT ROWS EXTENT NEW.tsv [--midpoint] [--strong-discount]');
+    WriteLn('muse.themisbench linked PROFILE GRAPH DEV ROWS EXTENT NEW.tsv LINKS [--midpoint] [--prompt=N]');
     WriteLn('muse.themisbench argo PROFILE GRAPH DEVELOPMENT ROWS EXTENT NEW.tsv ARGO_ROOT REVISION [--midpoint]');
     if ParamCount > 0 then
     begin
@@ -462,7 +578,7 @@ begin
         begin
           WriteLn('exposure_weight=', LExposureWeight:0:1, ' midpoint=', LMidpoint);
         end;
-        Run(LJudge, LGraph, LExposureWeight, LMidpoint);
+        Run(LJudge, LGraph, LExposureWeight, LMidpoint, LPromptSize);
       end;
       WriteLn('pages=', LGraph.PageReads, ' elapsed_ms=', GetTickCount64 - LStart);
     finally
