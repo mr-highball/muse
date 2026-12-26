@@ -1,7 +1,8 @@
 # Stop providers and Bia
 
-See [the six-provider review](stop-review.md) for the current calibration
-results, limits and commands to reproduce the note and prose experiments.
+See [shared stopping](shared-stopping.md) for the current policy, calibration
+and results. The [six-provider review](stop-review.md) records the earlier
+note and prose experiments.
 
 Each proposed span has two possible outcomes. The reply can end after that
 span, or the next lookup can use the original prompt plus the growing reply.
@@ -23,16 +24,19 @@ providers together. Each has its own energy state and feedback history.
 
 `DefaultGenerationOptions` enables Cloud WFC with 64 islands, 32 clouds,
 scoring and collapse. `DefaultStoppingPolicy` uses soft votes from Vacuum,
-Kirchhoff, PID, Negative Space and Petri, each starting at weight 1. Two
-adaptive Bia instances each start at weight 0.5 and byte cost 1. Initial
-energies are 0.5 and 1.5, with recharge decays 0.2 and 0.7 respectively.
-Both receive independent feedback. Exact learned probabilities of zero
+Kirchhoff, PID, Negative Space and Petri, each starting with one family share.
+Five adaptive Bia instances split Bia's one family share equally. Their low,
+medium-low, medium, medium-high and high settings use initial energies of 0.5,
+1.5, 4, 12 and 48, byte cost 1, and recharge decays of 0.2, 0.7, 0.82, 0.92
+and 0.98. Each receives independent feedback. Adding another configuration
+within a family divides that family's starting share instead of increasing
+its total influence. Exact learned probabilities of zero
 and one remain binding in supported mode.
 
 `DefaultGenerationPolicy` attaches [revision-specific calibration](trust.md#calibrating-the-default).
-When no trust graph is installed and all boundary voters abstain, the
-observed link support supplies prior trials at its learned stop rate.
-This keeps energy alone from erasing a frequently observed continuation.
+The shared mixer keeps the emitted link's empirical rate as one prior unit,
+including after fitting. An open Themis path starts with an even prior.
+The older support-count fallback applies only to legacy policies.
 
 Each provider unit registers a metaclass in its Pascal `initialization`
 section. Link the unit in a program or in `muse.stop.ensemble` to include
@@ -43,6 +47,11 @@ The original `learned` and `cloud` families are available for custom policies.
 
 ```pascal
 LPolicy := Default(TStopPolicy);
+LPolicy.AllowSoftDirectives := True;
+LPolicy.SharedBoundaries := True;
+LPolicy.UseLearnedPrior := True;
+LPolicy.SoftByteSuppression := True;
+LPolicy.MaxSoftBoundaryProbes := 8;
 LBiaClass := TBiaProviderClass(StopProviders.Require('bia'));
 LOptions := DefaultBiaOptions;
 LOptions.InitialEnergy := 0.5;
@@ -137,6 +146,16 @@ share the result. Every sibling starts from the same immutable parent, so
 rejecting or backtracking over one candidate never spends another's energy.
 An empty policy bypasses provider evaluation and topology collection.
 
+With shared boundaries enabled, Argo evaluates the applicable prefix evidence
+after emission and rebases the existing live/terminal twin weights without
+changing their total probability mass. Themis uses the same arbitration while
+ranking retained output graphs. Boundary providers replace their earlier vote
+at that boundary, and abstentions contribute nothing. Soft Negative Space
+evidence changes the terminal/live odds without deleting a candidate byte.
+The default bounds additional Argo rescue probes at eight per prompt. See the
+[shared stopping path](shared-stopping.md) and its focused
+`boundaryvotes`, `twinrebase` and `themisgraph` tests.
+
 - Implement `IStopProvider.Name`, `NeedsTopology` and `Evaluate`. Keep the
   provider reusable. Put branch-local data in a new immutable `IStopState`.
   The root receives a nil parent. Treat input arrays and model evidence as
@@ -151,10 +170,11 @@ An empty policy bypasses provider evaluation and topology collection.
   `Steps` contains the selected path. Enable `CaptureTopology` only when
   inspecting individual island and cloud IDs because it retains extra data.
 - Positive finite weights combine votes as the mean stop probability weighted
-  by `weight × confidence × trust`. Without a graph or matching evidence,
-  trust is 1. Stop probability and confidence lie in [0, 1]. Zero confidence
-  abstains. If every provider abstains, the learned stop chance survives.
-  Confidence affects relative weight, so a lone nonzero vote has full influence.
+  by `configuration share × confidence × trust` alongside the prior in the
+  shared path. The shares within each family sum to one. Without a graph or
+  matching evidence, trust is 1. Stop probability and confidence lie in
+  [0, 1]. Zero confidence abstains. If every provider abstains, the learned
+  stop chance survives. A lone vote has full influence only without a prior.
   For a span of probability `p` and effective stop chance `s`, the two
   initial path weights are `p × s` and `p × (1 − s)`. WFC still evaluates
   the constraints of the complete path. There is no 50% stop threshold.
@@ -170,9 +190,10 @@ An empty policy bypasses provider evaluation and topology collection.
   `ContinueContextWithStopping`, `ContinueContextReferenceWithStopping` and
   `TContextSession.ContinueWithStopping` use the same policy. The selected graph
   persists in the existing snapshot format. State, trace and policy last for
-  one call. A new turn can choose a different blend. Fixed-layout `RefineGraph`,
-  the service and the browser keep their existing behavior. No trial trains
-  or rewrites the model.
+  one call. A new turn can choose a different blend. Fixed-layout `RefineGraph`
+  keeps its existing behavior. The service and browser select the same native
+  policy, including for a bound Themis generator. No trial trains or rewrites
+  the model.
 
 ## How energy changes
 

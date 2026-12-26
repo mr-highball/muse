@@ -81,11 +81,14 @@ Training uses dense temporary counts. Full verification checked 22,626 link
 pages. At runtime each fetched page is checked on demand.
 
 To configure an existing service, add all three options at startup. Use the
-registered model and revision for which you prepared these files.
+registered model and revision for which you prepared these files. An optional
+`--themis-trust` path pins an explicitly calibrated trust graph to the same
+binding.
 
 ```powershell
 & "$bin/muse.serviced.exe" --root $serviceRoot --port 45101 --web-root $webRoot `
-  --themis-base $base --themis-model enwik8 --themis-revision v61-011-90m
+  --themis-base $base --themis-model enwik8 --themis-revision v61-011-90m `
+  --themis-trust $trustGraph
 ```
 
 The operator chooses the binding. The profile identity and source hash bind
@@ -100,9 +103,13 @@ continuations and contextual rebinding. The service still enforces account
 ownership, revision lookup and chat persistence. The generator serializes
 access to its shared page caches and resets active regions for each request.
 It uses the seed, backtrack limit and the smaller of max rounds, max bytes
-and 256. The normal Argo lookup, cloud and stop-provider settings do not
-drive this experimental path. Other revisions retain their normal policies.
-Omitting the three options restores normal generation on restart.
+and 256. Its retained output graphs use the same soft boundary arbitration as
+Argo, including the five Bia levels and learned family trust. The optional
+trust graph is checked against the named model and revision at startup. When
+the option is absent, the pinned reader's matching revision trust is used.
+Other revisions retain their normal policies. Omitting the three required
+Themis options restores normal generation on restart. See
+[shared stopping](shared-stopping.md).
 
 ## Reproduce the wiki comparisons
 

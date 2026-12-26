@@ -11,7 +11,11 @@ native process accesses Argo storage.
 To serve the [linked Themis experiment](prompt-links.md#prepare-and-serve-a-linked-model),
 specify `--themis-base`, `--themis-model` and `--themis-revision` together.
 Only that model and revision use the alternate generator. Existing API
-and snapshot formats remain unchanged. Keep all model files private.
+and snapshot formats remain unchanged. Add `--themis-trust FILE` to bind an
+explicit calibration graph to that same model and revision. Startup rejects a
+missing value, a trust option without the three Themis options, or a graph with
+a different model/revision identity. Without the override, the pinned reader's
+matching revision trust is used. Keep all model files private.
 
 ## Architecture and dependency boundary
 
@@ -106,6 +110,9 @@ nonnegative integer `byte_length` (or `reply_byte_length`).
   with the [calibration](trust.md#calibrating-the-default) of the pinned
   revision. Native and HTTP service requests share the same policy. Opening
   browser options preserves the initial Cloud WFC settings until edited.
+- A bound Themis generator feeds the same provider votes and trust through its
+  output-graph WFC ranking. It no longer bypasses the stopping ensemble. See
+  the [shared stopping path](shared-stopping.md).
 - Every generation request binds an exact `model_id` and `revision_id`; a
   missing revision returns `404 Not Found` (`status: "not_found"`) and never
   falls back silently to a default revision.
@@ -432,4 +439,14 @@ Content-Type: application/json; charset=utf-8
   --web-root build/browser `
   --bootstrap-admin admin `
   --bootstrap-password-file E:\secrets\admin-bootstrap.txt
+
+# Bind linked Themis plus an explicit matching stopping calibration
+./build/native/3.3.1/x86_64-win64/bin/muse.serviced.exe `
+  --root E:\muse-service-data `
+  --port 45101 `
+  --web-root build/browser `
+  --themis-base E:\muse-data\themis\wiki-02 `
+  --themis-model enwik8 `
+  --themis-revision v61-011-90m `
+  --themis-trust E:\muse-data\themis\adaptive-balanced.trust
 ```

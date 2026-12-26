@@ -26,7 +26,7 @@ $graph = Join-Path $root "revisions/$rev/adaptive-soft-v1.trust"
 & $trial prompt $root $rev --prompt-hex 4142 --no-trust
 ```
 
-The default learner uses the same two adaptive Bia configurations, five
+The default learner uses the same five adaptive Bia configurations, five
 boundary providers and Cloud WFC settings as chat. Each new local reader
 automatically opens this graph for its exact model and revision. Training
 only incorporates prior feedback when given an explicit `--trust` graph.
@@ -36,7 +36,16 @@ The file validates model and revision identity, but cannot infer the
 arbitration settings used during training. Reserve this filename for the
 default profile.
 
-## Try two configurations
+Calibration starts every provider family with the same total share. Multiple
+configurations of one family divide that share, so the five Bia settings do
+not receive five times the initial influence of Vacuum, Kirchhoff, PID,
+Negative Space or Petri. Feedback then changes usefulness through provider and
+region trust. Stop and continue observations are balanced as separate classes.
+A provider with evidence for only one class remains neutral until the other
+class is observed. This prevents abundant continuation decisions from making
+an always-continue vote appear reliable. `trustbalance` freezes this behavior.
+
+## Try configured instances
 
 Build the native trial tool and its focused tests from the checkout.
 
