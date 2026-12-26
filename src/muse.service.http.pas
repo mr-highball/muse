@@ -18,6 +18,7 @@ uses
   httpdefs,
   fphttpserver,
   argo.store,
+  muse.adaptive,
   muse.context,
   muse.generation,
   muse.lookup,
@@ -2167,14 +2168,15 @@ begin
 end;
 
 function JsonToOptions(const AObj: TJSONObject;
-  out AOptions: TGenerationOptions): Boolean;
+  out AOptions: TGenerationOptions;
+  const ADefaults: TGenerationOptions): Boolean; overload;
 var
   LCloudLookup: TJSONObject;
   LCloudMask: TJSONObject;
   LLookup: TJSONObject;
   LMask: TJSONObject;
 begin
-  AOptions := DefaultGenerationOptions;
+  AOptions := ADefaults;
   if AObj = nil then
   begin
     Exit(False);
@@ -2209,19 +2211,21 @@ begin
   if LCloudLookup <> nil then
   begin
     AOptions.CloudLookup.Enabled := JsonOptBool(LCloudLookup, 'enabled',
-      False);
-    AOptions.CloudLookup.Probes := JsonOptInt(LCloudLookup, 'probes', 0);
-    AOptions.CloudLookup.Clouds := JsonOptInt(LCloudLookup, 'clouds', 0);
+      AOptions.CloudLookup.Enabled);
+    AOptions.CloudLookup.Probes := JsonOptInt(LCloudLookup, 'probes',
+      AOptions.CloudLookup.Probes);
+    AOptions.CloudLookup.Clouds := JsonOptInt(LCloudLookup, 'clouds',
+      AOptions.CloudLookup.Clouds);
     AOptions.CloudLookup.Transitions := JsonOptInt(LCloudLookup,
-      'transitions', 0);
+      'transitions', AOptions.CloudLookup.Transitions);
     AOptions.CloudLookup.MaxActiveStates := JsonOptInt(LCloudLookup,
-      'max_active_states', 0);
+      'max_active_states', AOptions.CloudLookup.MaxActiveStates);
     AOptions.CloudLookup.UseSpatialBias := JsonOptBool(LCloudLookup,
-      'use_spatial_bias', False);
+      'use_spatial_bias', AOptions.CloudLookup.UseSpatialBias);
     AOptions.CloudLookup.UseInCollapse := JsonOptBool(LCloudLookup,
-      'use_in_collapse', False);
+      'use_in_collapse', AOptions.CloudLookup.UseInCollapse);
     AOptions.CloudLookup.UseScoring := JsonOptBool(LCloudLookup,
-      'use_scoring', False);
+      'use_scoring', AOptions.CloudLookup.UseScoring);
   end;
 
   LCloudMask := JsonOptObject(AObj, 'cloud_mask');
@@ -2235,6 +2239,30 @@ begin
       'to_cloud_id', 0);
   end;
   Result := True;
+end;
+
+function JsonToOptions(const AObj: TJSONObject;
+  out AOptions: TGenerationOptions): Boolean; overload;
+var
+  LDefaults: TGenerationOptions;
+begin
+  if AObj = nil then
+  begin
+    AOptions := DefaultGenerationOptions;
+    Exit(False);
+  end;
+  { Preserve the original partial-JSON behavior for manual callers. Adaptive
+    callers use the overload above to retain their automatic envelope. }
+  LDefaults := DefaultGenerationOptions;
+  LDefaults.CloudLookup.Enabled := False;
+  LDefaults.CloudLookup.Probes := 0;
+  LDefaults.CloudLookup.Clouds := 0;
+  LDefaults.CloudLookup.Transitions := 0;
+  LDefaults.CloudLookup.MaxActiveStates := 0;
+  LDefaults.CloudLookup.UseSpatialBias := False;
+  LDefaults.CloudLookup.UseInCollapse := False;
+  LDefaults.CloudLookup.UseScoring := False;
+  Result := JsonToOptions(AObj, AOptions, LDefaults);
 end;
 
 function GenDiagToJson(const ADiag: TGenerationDiagnostics): TJSONObject;
@@ -3687,11 +3715,20 @@ begin
     LGenReq.DeclaredByteLength := LDeclaredLength;
     LGenReq.PromptBytes := BytesToRaw(LBytes);
     LGenReq.RebindOnly := JsonOptBool(LBody, 'rebind_only', False);
+    LGenReq.AdaptiveWork := JsonOptBool(LBody, 'adaptive_work', False);
     LGenReq.UseOptions := JsonOptBool(LBody, 'use_options', False);
     LOptsObj := JsonOptObject(LBody, 'options');
     if LOptsObj <> nil then
     begin
-      JsonToOptions(LOptsObj, LGenReq.Options);
+      if LGenReq.AdaptiveWork then
+      begin
+        JsonToOptions(LOptsObj, LGenReq.Options,
+          AdaptiveWorkLimits(DefaultGenerationOptions));
+      end
+      else
+      begin
+        JsonToOptions(LOptsObj, LGenReq.Options);
+      end;
       if LBody.Find('use_options') = nil then
       begin
         LGenReq.UseOptions := True;
@@ -3699,7 +3736,14 @@ begin
     end
     else
     begin
-      LGenReq.Options := DefaultGenerationOptions;
+      if LGenReq.AdaptiveWork then
+      begin
+        LGenReq.Options := AdaptiveWorkLimits(DefaultGenerationOptions);
+      end
+      else
+      begin
+        LGenReq.Options := DefaultGenerationOptions;
+      end;
     end;
 
     LToken := ExtractBearerToken(ARequest.Authorization);
@@ -4152,11 +4196,20 @@ begin
     LForkReq.DeclaredByteLength := LDeclaredLength;
     LForkReq.PromptBytes := BytesToRaw(LBytes);
     LForkReq.RebindOnly := JsonOptBool(LBody, 'rebind_only', False);
+    LForkReq.AdaptiveWork := JsonOptBool(LBody, 'adaptive_work', False);
     LForkReq.UseOptions := JsonOptBool(LBody, 'use_options', False);
     LOptsObj := JsonOptObject(LBody, 'options');
     if LOptsObj <> nil then
     begin
-      JsonToOptions(LOptsObj, LForkReq.Options);
+      if LForkReq.AdaptiveWork then
+      begin
+        JsonToOptions(LOptsObj, LForkReq.Options,
+          AdaptiveWorkLimits(DefaultGenerationOptions));
+      end
+      else
+      begin
+        JsonToOptions(LOptsObj, LForkReq.Options);
+      end;
       if LBody.Find('use_options') = nil then
       begin
         LForkReq.UseOptions := True;
@@ -4164,7 +4217,14 @@ begin
     end
     else
     begin
-      LForkReq.Options := DefaultGenerationOptions;
+      if LForkReq.AdaptiveWork then
+      begin
+        LForkReq.Options := AdaptiveWorkLimits(DefaultGenerationOptions);
+      end
+      else
+      begin
+        LForkReq.Options := DefaultGenerationOptions;
+      end;
     end;
 
     LToken := ExtractBearerToken(ARequest.Authorization);
@@ -6848,6 +6908,7 @@ begin
     LReq.Add('byte_length', ARequest.DeclaredByteLength);
     LReq.Add('payload_base64',
       EncodeWireBase64(RawToBytes(ARequest.PromptBytes)));
+    LReq.Add('adaptive_work', ARequest.AdaptiveWork);
     LReq.Add('use_options', ARequest.UseOptions);
     LReq.Add('rebind_only', ARequest.RebindOnly);
     if ARequest.UseOptions then
@@ -7150,6 +7211,7 @@ begin
     LReq.Add('byte_length', ARequest.DeclaredByteLength);
     LReq.Add('payload_base64',
       EncodeWireBase64(RawToBytes(ARequest.PromptBytes)));
+    LReq.Add('adaptive_work', ARequest.AdaptiveWork);
     LReq.Add('use_options', ARequest.UseOptions);
     LReq.Add('rebind_only', ARequest.RebindOnly);
     if ARequest.UseOptions then

@@ -16,6 +16,7 @@ uses
   SyncObjs,
   SysUtils,
   argo.store,
+  muse.adaptive,
   muse.context,
   muse.generation,
   muse.model,
@@ -103,6 +104,7 @@ type
     PromptBytes: RawByteString;
     Options: TGenerationOptions;
     UseOptions: Boolean;
+    AdaptiveWork: Boolean;
     RebindOnly: Boolean;
   end;
 
@@ -139,6 +141,7 @@ type
     PromptBytes: RawByteString;
     Options: TGenerationOptions;
     UseOptions: Boolean;
+    AdaptiveWork: Boolean;
     RebindOnly: Boolean;
   end;
 
@@ -1681,6 +1684,62 @@ begin
   end;
 end;
 
+function AdaptiveSignatureField(const AValue: String;
+  const AAdaptiveWork: Boolean): String;
+begin
+  Result := AValue;
+  if AAdaptiveWork then
+  begin
+    Result := Result + '#adaptive-work';
+  end;
+end;
+
+function AdaptiveHistory(const AReader: TMuseReader;
+  const ASnapshot: TContextSnapshot;
+  const AGenerator: IMuseContextGenerator): TMuseSpans;
+var
+  LCount: Integer;
+  LIndex: Integer;
+  LOmitFinalMuse: Boolean;
+begin
+  Result := nil;
+  LCount := Length(ASnapshot.Frames);
+  LOmitFinalMuse :=
+    (not Assigned(AGenerator) or
+    not AGenerator.Matches(AReader.ModelId, AReader.Revision)) and
+    (ASnapshot.ModelId = AReader.ModelId) and
+    (ASnapshot.Revision = AReader.Revision) and
+    (LCount > 0) and (ASnapshot.Frames[LCount - 1].Author = caMuse);
+  if LOmitFinalMuse then
+  begin
+    Dec(LCount);
+  end;
+  SetLength(Result, LCount);
+  for LIndex := 0 to LCount - 1 do
+  begin
+    Result[LIndex] := ASnapshot.Frames[LIndex].Bytes;
+  end;
+end;
+
+function AdaptiveRebindHistory(const ASnapshot: TContextSnapshot;
+  out APrompt: RawByteString): TMuseSpans;
+var
+  LIndex: Integer;
+begin
+  Result := nil;
+  APrompt := '';
+  if Length(ASnapshot.Frames) < 2 then
+  begin
+    Exit;
+  end;
+  APrompt := ASnapshot.Frames[Length(ASnapshot.Frames) - 2].Bytes;
+  SetLength(Result, Length(ASnapshot.Frames) - 2);
+  for LIndex := 0 to High(Result) do
+  begin
+    Result[LIndex] := ASnapshot.Frames[LIndex].Bytes;
+  end;
+end;
+
 function CaptureNoCandidateGraph(const AReader: TMuseReader;
   const ARequest: TServiceGenerateRequest; const AOptions: TGenerationOptions;
   const AHasParent: Boolean; const AParentSnapshot: TContextSnapshot;
@@ -2464,6 +2523,7 @@ var
   LFailedGraph: TReplyGraph;
   LHasFailedGraph: Boolean;
   LHasParent: Boolean;
+  LHistory: TMuseSpans;
   LModel: TServiceModel;
   LOk: Boolean;
   LOptions: TGenerationOptions;
@@ -2471,6 +2531,7 @@ var
   LParentSnapshot: TContextSnapshot;
   LParentTurn: TServiceTurn;
   LParentTurnId: String;
+  LPrompt: RawByteString;
   LReader: TMuseReader;
   LRequestId: String;
   LSignature: String;
@@ -2577,7 +2638,19 @@ begin
     end;
   end;
 
-  if ARequest.UseOptions then
+  if ARequest.AdaptiveWork then
+  begin
+    if ARequest.UseOptions then
+    begin
+      LOptions := ARequest.Options;
+    end
+    else
+    begin
+      LOptions := AdaptiveWorkLimits(DefaultGenerationOptions);
+    end;
+    LOptions.BaselineStopping := False;
+  end
+  else if ARequest.UseOptions then
   begin
     LOptions := ARequest.Options;
     { Service policy belongs to the pinned revision. Normalize native
@@ -2591,9 +2664,10 @@ begin
   LSignature := '';
   if LRequestId <> '' then
   begin
-    LSignature := GenerationRequestSignature(ARequest.BranchId, ARequest.ParentTurnId,
-      ARequest.ParentGraphRef, ARequest.ModelId, ARequest.RevisionId, ARequest.PromptBytes,
-      ARequest.RebindOnly, LOptions);
+    LSignature := GenerationRequestSignature(ARequest.BranchId,
+      ARequest.ParentTurnId, ARequest.ParentGraphRef, ARequest.ModelId,
+      AdaptiveSignatureField(ARequest.RevisionId, ARequest.AdaptiveWork),
+      ARequest.PromptBytes, ARequest.RebindOnly, LOptions);
     LStoreStatus := FStore.FindTurnByRequestIdOwned(LCaller.Id, LRequestId,
       LSignature, LExisting, LError);
     if LStoreStatus = sssOk then
@@ -2656,6 +2730,25 @@ begin
     Exit;
   end;
   try
+    if ARequest.AdaptiveWork then
+    begin
+      LPrompt := ARequest.PromptBytes;
+      LHistory := nil;
+      if LHasParent then
+      begin
+        if ARequest.RebindOnly then
+        begin
+          LHistory := AdaptiveRebindHistory(LParentSnapshot, LPrompt);
+        end
+        else
+        begin
+          LHistory := AdaptiveHistory(LReader, LParentSnapshot,
+            FContextGenerator);
+        end;
+      end;
+      LOptions := AdaptiveGenerationOptions(LReader, LPrompt, LOptions,
+        LHistory);
+    end;
     if LHasParent then
     begin
       if ARequest.RebindOnly then
@@ -2989,11 +3082,13 @@ var
   LGenReq: TServiceGenerateRequest;
   LHasFailedGraph: Boolean;
   LHasSource: Boolean;
+  LHistory: TMuseSpans;
   LInLineage: Boolean;
   LOk: Boolean;
   LOptions: TGenerationOptions;
   LParentBranchId: String;
   LParentSnapshot: TContextSnapshot;
+  LPrompt: RawByteString;
   LRequestId: String;
   LSignature: String;
   LSourceBranch: TServiceBranch;
@@ -3146,7 +3241,19 @@ begin
     Exit(ssInvalidRequest);
   end;
 
-  if ARequest.UseOptions then
+  if ARequest.AdaptiveWork then
+  begin
+    if ARequest.UseOptions then
+    begin
+      LOptions := ARequest.Options;
+    end
+    else
+    begin
+      LOptions := AdaptiveWorkLimits(DefaultGenerationOptions);
+    end;
+    LOptions.BaselineStopping := False;
+  end
+  else if ARequest.UseOptions then
   begin
     LOptions := ARequest.Options;
     LOptions.BaselineStopping := False;
@@ -3161,7 +3268,8 @@ begin
   begin
     LSignature := ForkRequestSignature(ARequest.SourceBranchId,
       ARequest.SourceTurnId, ARequest.SourceGraphRef, ARequest.TargetModelId,
-      ARequest.TargetRevisionId, Trim(ARequest.Title), ARequest.PromptBytes,
+      AdaptiveSignatureField(ARequest.TargetRevisionId,
+      ARequest.AdaptiveWork), Trim(ARequest.Title), ARequest.PromptBytes,
       ARequest.RebindOnly, LOptions);
     LStoreStatus := FStore.FindTurnByRequestIdOwned(LCaller.Id, LRequestId,
       LSignature, LExisting, LError);
@@ -3222,6 +3330,22 @@ begin
       Exit;
     end;
 
+    if ARequest.AdaptiveWork then
+    begin
+      LPrompt := ARequest.PromptBytes;
+      if ARequest.RebindOnly then
+      begin
+        LHistory := AdaptiveRebindHistory(LParentSnapshot, LPrompt);
+      end
+      else
+      begin
+        LHistory := AdaptiveHistory(LTargetReader, LParentSnapshot,
+          FContextGenerator);
+      end;
+      LOptions := AdaptiveGenerationOptions(LTargetReader, LPrompt, LOptions,
+        LHistory);
+    end;
+
     if ARequest.RebindOnly then
     begin
       LOk := RebindContextWithGenerator(LTargetReader, LOptions,
@@ -3248,6 +3372,7 @@ begin
       LGenReq.DeclaredByteLength := ARequest.DeclaredByteLength;
       LGenReq.Options := LOptions;
       LGenReq.UseOptions := True;
+      LGenReq.AdaptiveWork := ARequest.AdaptiveWork;
       LGenReq.RebindOnly := ARequest.RebindOnly;
       LHasFailedGraph := CaptureNoCandidateGraph(LTargetReader, LGenReq,
         LOptions, True, LParentSnapshot, LFailedGraph);

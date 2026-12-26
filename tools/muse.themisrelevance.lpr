@@ -334,9 +334,9 @@ begin
   end;
   LFirstSize := Length(AData) div 2;
   LExtent := ARows[0].ExpectedBytes;
-  if (LExtent < 1) or (LExtent > 256) then
+  if (LExtent < 1) or (LExtent > CMaximumOutputBytes) then
   begin
-    raise EReadError.Create('Expected a benchmark extent of 1..256 bytes');
+    raise EReadError.Create('Invalid benchmark extent');
   end;
   for LIndex := 1 to High(ARows) do
   begin
@@ -412,7 +412,7 @@ begin
     end;
     APrompts[LIndex].Position := LPosition;
     APrompts[LIndex].Future := Copy(AData,
-      LPosition + LPromptSize + CFutureSkip, CNeighborhoodBytes);
+      LPosition + LPromptSize + Max(CFutureSkip, LExtent), CNeighborhoodBytes);
     APrompts[LIndex].Before := Copy(AData,
       Max(1, LPosition - CNeighborhoodBytes), CNeighborhoodBytes);
     if (Length(APrompts[LIndex].Future) <> CNeighborhoodBytes) or
@@ -666,7 +666,7 @@ begin
   WriteReport(ParamStr(3), LRows, LLayout);
   WriteLn('rows=', Length(LRows), ' prompts=', Length(LPrompts),
     ' layout=', LLayout, ' prompt_bytes=', Length(LPrompts[0].Bytes),
-    ' future_skip=', CFutureSkip,
+    ' future_skip=', Max(CFutureSkip, LRows[0].ExpectedBytes),
     ' neighborhood_bytes=', CNeighborhoodBytes);
 end;
 

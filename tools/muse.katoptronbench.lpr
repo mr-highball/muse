@@ -236,6 +236,9 @@ begin
       ' selected=', LPass.Selected, ' energy_before=', LPass.Energy.EnergyBefore:0:5,
       ' cost=', LPass.Energy.Cost:0:5, ' recharge=', LPass.Energy.Recharge:0:5,
       ' decay=', LPass.Energy.Decay:0:5, ' energy_after=', LPass.Energy.EnergyAfter:0:5,
+      ' input_links=', LPass.InputLinks, ' island_links=', LPass.IslandLinks,
+      ' cloud_links=', LPass.CloudLinks, ' remote_pairs=', LPass.RemotePairs,
+      ' feedback_regions=', LPass.FeedbackRegions,
       ' sites=', LPass.Sites, ' candidates=', LPass.Candidates,
       ' changed=', LPass.Changed, ' accepted=', Ord(LPass.Accepted),
       ' before_score=', LPass.ScoreBefore:0:7,
@@ -319,7 +322,7 @@ begin
     FileExists(ParamStr(9)) then
   begin
     raise EArgumentException.Create(
-      'Choose 1..4096 rows, 1..256 bytes, 0..8 passes and a new report');
+      'Choose 1..4096 rows, 1..512 bytes, 0..8 passes and a new report');
   end;
   LSource := TFileStream.Create(ParamStr(5), fmOpenRead or fmShareDenyWrite);
   try

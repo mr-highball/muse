@@ -103,6 +103,35 @@ begin
     'Seeded weighted reflection did not prefer the supported high weight');
 end;
 
+procedure CheckRemoteRevision;
+var
+  LChoices: TReflectionChoices;
+  LEdges: TReflectionEdges;
+  LMask: TReflectionMask;
+  LSelected: TReflectionSelection;
+begin
+  LChoices := Choices;
+  SetLength(LMask, Length(LChoices) * Length(LChoices));
+  { The linear path leaves all alternatives open. The last site permits only
+    the lower-weight first choice across the remote edge; the middle remains
+    independently governed by its own learned weight. }
+  Permit(LMask, Length(LChoices), 0, 2);
+  Permit(LMask, Length(LChoices), 0, 3);
+  Permit(LMask, Length(LChoices), 1, 2);
+  Permit(LMask, Length(LChoices), 1, 3);
+  Permit(LMask, Length(LChoices), 2, 4);
+  Permit(LMask, Length(LChoices), 3, 4);
+  Permit(LMask, Length(LChoices), 1, 4);
+  SetLength(LEdges, 1);
+  LEdges[0].Left := 0;
+  LEdges[0].Right := 2;
+  Check(CollapseReflection(LChoices, LMask, 42, 16, LSelected,
+    LEdges) = csResolved, 'Remote reflection did not resolve');
+  Check((Length(LSelected) = 3) and (LSelected[0] = 1) and
+    (LSelected[1] = 2) and (LSelected[2] = 4),
+    'Remote evidence did not revise the distant draft independently');
+end;
+
 procedure CheckMaximumSites;
 var
   LChoices: TReflectionChoices;
@@ -157,6 +186,7 @@ end;
 procedure CheckInvalid;
 var
   LChoices: TReflectionChoices;
+  LEdges: TReflectionEdges;
   LMask: TReflectionMask;
   LRejected: Boolean;
   LSelected: TReflectionSelection;
@@ -197,12 +227,57 @@ begin
     end;
   end;
   Check(LRejected, 'NaN weight was accepted');
+
+  LChoices := Choices;
+  SetLength(LMask, Length(LChoices) * Length(LChoices));
+  SetLength(LEdges, 1);
+  LEdges[0].Left := 0;
+  LEdges[0].Right := 1;
+  LRejected := False;
+  try
+    CollapseReflection(LChoices, LMask, 1, 1, LSelected, LEdges);
+  except
+    on EArgumentException do
+    begin
+      LRejected := True;
+    end;
+  end;
+  Check(LRejected, 'Adjacent extra edge was accepted');
+
+  LEdges[0].Left := 2;
+  LEdges[0].Right := 0;
+  LRejected := False;
+  try
+    CollapseReflection(LChoices, LMask, 1, 1, LSelected, LEdges);
+  except
+    on EArgumentException do
+    begin
+      LRejected := True;
+    end;
+  end;
+  Check(LRejected, 'Reversed extra edge was accepted');
+
+  SetLength(LEdges, 2);
+  LEdges[0].Left := 0;
+  LEdges[0].Right := 2;
+  LEdges[1] := LEdges[0];
+  LRejected := False;
+  try
+    CollapseReflection(LChoices, LMask, 1, 1, LSelected, LEdges);
+  except
+    on EArgumentException do
+    begin
+      LRejected := True;
+    end;
+  end;
+  Check(LRejected, 'Duplicate extra edge was accepted');
 end;
 
 begin
   CheckBackwardRevision;
   CheckContradiction;
   CheckWeightedPreference;
+  CheckRemoteRevision;
   CheckMaximumSites;
   CheckInvalid;
   WriteLn('PASS Katoptron reflection WFC propagation and validation');

@@ -88,6 +88,13 @@ begin
   LPrompt[1] := 255;
   LPrompt[2] := 128;
   LRequest := AState.BuildTurnRequest(LPrompt, True, DefaultBrowserGenOptions);
+  Check(LRequest.AdaptiveWork,
+    'Adaptive work was not enabled by default on a new browser state');
+  AState.AdaptiveWork := False;
+  LRequest := AState.BuildTurnRequest(LPrompt, True, DefaultBrowserGenOptions);
+  Check(not LRequest.AdaptiveWork,
+    'Manual work selection was not preserved on the request');
+  AState.AdaptiveWork := True;
   Check((LRequest.ModelId = 'b') and (LRequest.BranchId = '') and
     (LRequest.ParentTurnId = ''), 'Model switch kept an empty branch from another model');
 

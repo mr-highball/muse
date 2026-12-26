@@ -23,7 +23,7 @@ param(
     'stopstack', 'stopcounts', 'stopvotes', 'stopframes', 'stopdefaults',
     'boundaryvotes', 'twinrebase', 'trustbalance',
     'mirrorlinks', 'mirrorreplay', 'reflectwfc', 'katoptroncheck',
-    'mirrorenergy', 'lynceuscheck'
+    'mirrorenergy', 'lynceuscheck', 'worklimits'
   )
 )
 

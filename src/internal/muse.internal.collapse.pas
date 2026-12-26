@@ -12,10 +12,11 @@ unit muse.internal.collapse;
 interface
 
 uses
-  muse.evaluation;
+  muse.evaluation,
+  muse.model;
 
 const
-  MaximumPathStates = 512;
+  MaximumPathStates = MaximumGraphPathStates;
   MaximumActiveCloudStates = 32;
   bsDefaultLegacy = 0;
   bsLiveOnly = 1;

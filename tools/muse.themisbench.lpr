@@ -303,7 +303,8 @@ begin
   if (LRows < 1) or (LRows > 4096) or (LExtent < 1) or (LExtent > ThemisMaxExtent) or
     FileExists(ParamStr(7)) then
   begin
-    raise EArgumentException.Create('Choose 1..4096 rows, 1..256 bytes and a new report');
+    raise EArgumentException.CreateFmt(
+      'Choose 1..4096 rows, 1..%d bytes and a new report', [ThemisMaxExtent]);
   end;
   LSource := TFileStream.Create(ParamStr(4), fmOpenRead or fmShareDenyWrite);
   try

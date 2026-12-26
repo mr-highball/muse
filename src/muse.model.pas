@@ -27,6 +27,8 @@ unit muse.model;
 interface
 
 const
+  { Includes all alternatives and all layers in one native path solve. }
+  MaximumGraphPathStates = 512;
   CNegSpaceFlagValidatedLocal = 1;
   CNegSpaceFlagValidatedBroader = 2;
   CNegSpaceFlagAuthoredTurn = 4;

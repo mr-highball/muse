@@ -179,9 +179,8 @@ begin
     'One-pass budget or fresh edit identity failed');
 end;
 
-procedure CheckSuccessivePasses(const AJudge: TThemis; const AGraph: TThemisGraph);
-const
-  CUnits = 12;
+procedure CheckSuccessivePasses(const AJudge: TThemis; const AGraph: TThemisGraph;
+  const AUnits: Integer);
 var
   LBefore: TReplyGraph;
   LAfter: TReplyGraph;
@@ -196,7 +195,7 @@ begin
   LOptions.MaxRounds := 256;
   LOriginal := '';
   LExpected := '';
-  for LIndex := 1 to CUnits do
+  for LIndex := 1 to AUnits do
   begin
     if LIndex > 1 then
     begin
@@ -215,11 +214,16 @@ begin
       ' changed=', LTrace.Passes[LIndex].Changed,
       ' sites=', LTrace.Passes[LIndex].Sites, ' proposals=', LTrace.Passes[LIndex].Candidates);
   end;
-  Check((LTrace.Reopened = CUnits) and (LAfter.Output = LExpected) and
-    (Length(LTrace.Passes) >= 3) and LTrace.Passes[0].Accepted and
-    LTrace.Passes[1].Accepted and (LTrace.Passes[0].After <> LAfter.Output) and
+  Check((LTrace.Reopened = AUnits) and (LAfter.Output = LExpected) and
+    (Length(LTrace.Passes) >= 2) and LTrace.Passes[0].Accepted and
     (LTrace.Passes[0].After = LTrace.Passes[1].Before),
-    'Successive passes did not repair independent sites');
+    'Failed to repair independent sites');
+  if AUnits > LTrace.Passes[0].Selected then
+  begin
+    Check((Length(LTrace.Passes) >= 3) and LTrace.Passes[1].Accepted and
+      (LTrace.Passes[0].After <> LAfter.Output),
+      'Successive passes did not revisit unresolved sites');
+  end;
 end;
 
 procedure Main;
@@ -242,7 +246,8 @@ begin
       CheckRepair(LJudge, LGraph, 'XpqC'#0#255'!', 'YpqC'#0#255'!', nil);
       CheckRepair(LJudge, LGraph, 'XpqD'#255#0'!', 'XpqD'#255#0'!', nil);
       CheckRepair(LJudge, LGraph, 'YpqD'#255#0'!', 'XpqD'#255#0'!', nil);
-      CheckSuccessivePasses(LJudge, LGraph);
+      CheckSuccessivePasses(LJudge, LGraph, 12);
+      CheckSuccessivePasses(LJudge, LGraph, 17);
       LReader := TMemoryModelReader.Create('mirror', 'one',
         Train([CPrompt + 'YpqC'#0#255'!', CPrompt + 'XpqD'#255#0'!'], 1, 2));
       try

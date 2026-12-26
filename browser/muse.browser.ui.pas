@@ -81,6 +81,8 @@ type
     FChkRawHex: INyxElementCheckbox;
     FBtnToggleAdv: INyxElementButton;
     FAdvPanel: INyxContainer;
+    FOptAdaptive: INyxElementCheckbox;
+    FManualWorkPanel: INyxContainer;
     FOptSeed: INyxElementInput;
     FOptMaxRounds: INyxElementInput;
     FOptMaxBytes: INyxElementInput;
@@ -256,6 +258,8 @@ type
     procedure OnDismissRetryClick(const AElement: INyxElement;
       const AEvent: TElementEvent);
     procedure OnToggleAdvClick(const AElement: INyxElement;
+      const AEvent: TElementEvent);
+    procedure OnAdaptiveWorkClick(const AElement: INyxElement;
       const AEvent: TElementEvent);
     procedure OnLoadMoreTurnsClick(const AElement: INyxElement;
       const AEvent: TElementEvent);
@@ -543,6 +547,8 @@ begin
   FOptCloudScoring.UpdateChecked(LDefaults.CloudUseScoring);
   FOptCloudCollapse.UpdateChecked(LDefaults.CloudUseInCollapse);
   FOptCloudSpatial.UpdateChecked(LDefaults.CloudUseSpatialBias);
+  FOptAdaptive.UpdateChecked(True);
+  FState.AdaptiveWork := True;
   FChkRawHex.UpdateChecked(False);
 end;
 
@@ -892,6 +898,11 @@ begin
   { Collapsible advanced generation options (collapsed by default) }
   FAdvPanel := NewNyxContainer;
   NyxEl(FAdvPanel).className := 'muse-adv-grid muse-hidden';
+  FOptAdaptive := NewNyxCheckbox.UpdateText('Adaptive search (recommended)');
+  NyxEl(FOptAdaptive).className := 'muse-checkbox-wrap';
+  FOptAdaptive.Observe(evClick, @OnAdaptiveWorkClick, LId);
+  FManualWorkPanel := NewNyxContainer;
+  NyxEl(FManualWorkPanel).className := 'muse-adv-grid muse-hidden';
   FOptSeed := NewNyxInput;
   FOptMaxRounds := NewNyxInput;
   FOptMaxBytes := NewNyxInput;
@@ -907,12 +918,15 @@ begin
   NyxEl(FOptCloudSpatial).className := 'muse-checkbox-wrap';
   ResetGenerationOptions;
 
-  FAdvPanel
-    .Add(MakeOptField('Seed', FOptSeed))
+  FManualWorkPanel
     .Add(MakeOptField('Max Rounds', FOptMaxRounds))
     .Add(MakeOptField('Max Bytes', FOptMaxBytes))
     .Add(MakeOptField('Max Backtracks', FOptMaxBacktracks))
-    .Add(MakeOptField('Cloud Max States', FOptCloudMaxStates))
+    .Add(MakeOptField('Cloud Max States', FOptCloudMaxStates));
+  FAdvPanel
+    .Add(FOptAdaptive)
+    .Add(MakeOptField('Seed', FOptSeed))
+    .Add(FManualWorkPanel)
     .Add(FOptCloudEnabled)
     .Add(FOptCloudScoring)
     .Add(FOptCloudCollapse)
@@ -1394,6 +1408,7 @@ begin
   end;
   SetHidden(NyxEl(FHistoryBackdrop), not FState.HistoryOpen);
   SetHidden(NyxEl(FAdvPanel), not FState.ShowAdvancedOptions);
+  SetHidden(NyxEl(FManualWorkPanel), FState.AdaptiveWork);
 
   RenderHeaderPickers;
   RenderBranchStrip;
@@ -4610,7 +4625,8 @@ begin
 
   ClearChatNotice;
   LOpts := ReadOptionsFromInputs;
-  LReq := FState.BuildTurnRequest(LBytes, FState.ShowAdvancedOptions, LOpts);
+  LReq := FState.BuildTurnRequest(LBytes,
+    FState.ShowAdvancedOptions or FState.AdaptiveWork, LOpts);
   ExecuteGenerateRequest(LReq);
 end;
 
@@ -4698,6 +4714,17 @@ begin
   end;
   FState.ShowAdvancedOptions := not FState.ShowAdvancedOptions;
   SetHidden(NyxEl(FAdvPanel), not FState.ShowAdvancedOptions);
+end;
+
+procedure TMuseBrowserUi.OnAdaptiveWorkClick(const AElement: INyxElement;
+  const AEvent: TElementEvent);
+begin
+  if (AElement = nil) or (AEvent = evClick) then
+  begin
+    { Keep parameters referenced. }
+  end;
+  FState.AdaptiveWork := FOptAdaptive.Checked;
+  SetHidden(NyxEl(FManualWorkPanel), FState.AdaptiveWork);
 end;
 
 procedure TMuseBrowserUi.OnLoadMoreTurnsClick(const AElement: INyxElement;
@@ -5213,7 +5240,8 @@ begin
   FApi.ForkBranch(FState.SessionToken, FState.ActiveBranch.BranchId,
     FSwitchParentTurnId, FSwitchTargetModel, FSwitchTargetRev,
     Trim(FSwitchTitleInput.Text), LReqId, LEmptyBytes, True,
-    FState.ShowAdvancedOptions, LOpts, @OnForkBranchDone);
+    FState.ShowAdvancedOptions or FState.AdaptiveWork, FState.AdaptiveWork,
+    LOpts, @OnForkBranchDone);
 end;
 
 procedure TMuseBrowserUi.OnForkBranchDone(const AOk: Boolean;

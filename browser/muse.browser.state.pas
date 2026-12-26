@@ -143,6 +143,7 @@ type
     RevisionId: String;
     PromptBytes: TByteArray;
     UseOptions: Boolean;
+    AdaptiveWork: Boolean;
     RebindOnly: Boolean;
     Options: TBrowserGenOptions;
   end;
@@ -356,6 +357,7 @@ type
     FAdminTab: String;
     FRawHexPromptMode: Boolean;
     FShowAdvancedOptions: Boolean;
+    FAdaptiveWork: Boolean;
     FIncludeArchived: Boolean;
     FHistoryQuery: String;
     FAdminAccounts: TBrowserAccounts;
@@ -433,6 +435,7 @@ type
       write FRawHexPromptMode;
     property ShowAdvancedOptions: Boolean read FShowAdvancedOptions
       write FShowAdvancedOptions;
+    property AdaptiveWork: Boolean read FAdaptiveWork write FAdaptiveWork;
     property IncludeArchived: Boolean read FIncludeArchived
       write FIncludeArchived;
     property HistoryQuery: String read FHistoryQuery write FHistoryQuery;
@@ -1473,6 +1476,7 @@ begin
   FAdminTab := 'accounts';
   FRawHexPromptMode := False;
   FShowAdvancedOptions := False;
+  FAdaptiveWork := True;
   FIncludeArchived := False;
   FHistoryQuery := '';
   SetLength(FAdminAccounts, 0);
@@ -1792,6 +1796,7 @@ begin
   Result.RevisionId := FSelectedRevisionId;
   Result.PromptBytes := CopyBytes(APromptBytes);
   Result.UseOptions := AUseOptions;
+  Result.AdaptiveWork := FAdaptiveWork;
   Result.RebindOnly := False;
   Result.Options := AOptions;
 end;

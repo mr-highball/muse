@@ -334,10 +334,15 @@ begin
     LReader.Free;
   end;
   LReply := ContinueThemis(AJudge, AGraph, Sequence(400, 32), nil,
-    ThemisMaxExtent, 42, tmRaw);
+    256, 42, tmRaw);
   Check(LReply.HasCandidate and (Length(LReply.Output) = 256) and
     (LReply.Reason = grBudget) and LReply.Nodes[256].Open,
     'Full 256-byte continuous WFC horizon');
+  LReply := ContinueThemis(AJudge, AGraph, Sequence(400, 32), nil,
+    ThemisMaxExtent - 17, 42, tmRaw);
+  Check(LReply.HasCandidate and (Length(LReply.Output) = ThemisMaxExtent - 17) and
+    (LReply.Reason = grBudget) and LReply.Nodes[ThemisMaxExtent - 17].Open,
+    'Extended horizon failed to reserve later WFC states');
 end;
 
 procedure CheckBroad(const ARoot, AFirst: String; const AJudge: TThemis);

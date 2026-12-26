@@ -73,6 +73,8 @@ type
     FSpanStarts: array of Integer;
     FActive: Integer;
     FPromptLength: Integer;
+    FReflectionSpans: array of RawByteString;
+    FReflectionStarts: array of Integer;
     function Page(const ANumber: Integer): RawByteString;
     procedure ReadAt(const AOffset: Int64; var AData; const ACount: Integer);
     function ReadPosting(const AIndex: Cardinal): TPosting;
@@ -82,6 +84,9 @@ type
     destructor Destroy; override;
     procedure Verify;
     procedure Activate(const APrompt: RawByteString; const AHistory: TMuseSpans);
+    function BeginReflection(const APrompt: RawByteString;
+      const AOutput: RawByteString): Integer;
+    procedure EndReflection;
     function Choices(const AContext: RawByteString; const ABase: TThemisChoices;
       const AUseCues: Boolean): TThemisChoices;
     function Bridges(const ALeft, ARight: RawByteString;
@@ -434,6 +439,141 @@ begin
   FSpanStarts := nil;
 end;
 
+procedure TThemisLinks.EndReflection;
+begin
+  FReflectionSpans := nil;
+  FReflectionStarts := nil;
+end;
+
+function TThemisLinks.BeginReflection(const APrompt: RawByteString;
+  const AOutput: RawByteString): Integer;
+const
+  CReflectionKeys = 16;
+  CReflectionPostings = 16;
+  CReflectionRegions = 8;
+var
+  LAdded: Integer;
+  LAt: Integer;
+  LBucket: TBucket;
+  LCues: array[0..CReflectionKeys - 1] of Cardinal;
+  LCueCount: Integer;
+  LData: RawByteString;
+  LIndex: Integer;
+  LKey: Cardinal;
+  LPost: TPosting;
+  LSlot: Integer;
+  LStart: Integer;
+
+  procedure AddCues(const AData: RawByteString; const AMaximum: Integer);
+  var
+    LAt: Integer;
+    LDuplicate: Boolean;
+    LKey: Cardinal;
+    LOther: Integer;
+    LPosition: Integer;
+  begin
+    if Length(AData) < 4 then
+    begin
+      Exit;
+    end;
+    for LAt := 0 to Min(AMaximum, Length(AData) - 3) - 1 do
+    begin
+      LPosition := 1 + Int64(LAt) * (Length(AData) - 4) div
+        Max(1, Min(AMaximum, Length(AData) - 3) - 1);
+      LKey := KeyAt(AData, LPosition);
+      LDuplicate := False;
+      for LOther := 0 to LCueCount - 1 do
+      begin
+        if LCues[LOther] = LKey then
+        begin
+          LDuplicate := True;
+          Break;
+        end;
+      end;
+      if not LDuplicate and (FDirectory[BucketOf(LKey)].Count <> 0) and
+          (LCueCount < Length(LCues)) then
+      begin
+        LCues[LCueCount] := LKey;
+        Inc(LCueCount);
+      end;
+    end;
+  end;
+
+  function OverlapsActive(const AStart: Integer): Boolean;
+  var
+    LRegion: Integer;
+  begin
+    for LRegion := 0 to High(FSpans) do
+    begin
+      if (AStart < FSpanStarts[LRegion] + Length(FSpans[LRegion])) and
+          (FSpanStarts[LRegion] < AStart + CRegionSize) then
+      begin
+        Exit(True);
+      end;
+    end;
+    for LRegion := 0 to High(FReflectionSpans) do
+    begin
+      if (AStart < FReflectionStarts[LRegion] +
+          Length(FReflectionSpans[LRegion])) and
+          (FReflectionStarts[LRegion] < AStart + CRegionSize) then
+      begin
+        Exit(True);
+      end;
+    end;
+    Result := False;
+  end;
+
+begin
+  EndReflection;
+  Result := 0;
+  if AOutput = '' then
+  begin
+    Exit;
+  end;
+  LCueCount := 0;
+  FillChar(LCues, SizeOf(LCues), 0);
+  { These three fourgrams cross the actual prompt/output seam. }
+  LData := Copy(APrompt, Max(1, Length(APrompt) - 2), 3) +
+    Copy(AOutput, 1, 3);
+  AddCues(LData, 3);
+  { Evenly sampled cues include both ends and the output interior. }
+  AddCues(AOutput, 13);
+  LAdded := 0;
+  for LAt := 0 to LCueCount - 1 do
+  begin
+    LKey := LCues[LAt];
+    LBucket := FDirectory[BucketOf(LKey)];
+    for LSlot := 0 to Min(Integer(LBucket.Count), CReflectionPostings) - 1 do
+    begin
+      LPost := ReadPosting(LBucket.Start + Cardinal(LSlot));
+      if LPost.Key <> LKey then
+      begin
+        Continue;
+      end;
+      LStart := Min(FSize - CRegionSize,
+        Max(0, (Integer(LPost.Offset) div 128) * 128 - 48));
+      if OverlapsActive(LStart) then
+      begin
+        Continue;
+      end;
+      LIndex := Length(FReflectionSpans);
+      SetLength(FReflectionSpans, LIndex + 1);
+      SetLength(FReflectionStarts, LIndex + 1);
+      SetLength(FReflectionSpans[LIndex], CRegionSize);
+      FReflectionStarts[LIndex] := LStart;
+      ReadAt(LStart, FReflectionSpans[LIndex][1], CRegionSize);
+      Inc(LAdded);
+      { Give each independent cue one region before considering another. }
+      Break;
+    end;
+    if LAdded = CReflectionRegions then
+    begin
+      Break;
+    end;
+  end;
+  Result := LAdded;
+end;
+
 procedure TThemisLinks.Activate(const APrompt: RawByteString;
   const AHistory: TMuseSpans);
 type
@@ -547,6 +687,7 @@ var
   end;
 
 begin
+  EndReflection;
   ClearRegions;
   FPromptLength := Length(APrompt);
   LAnchorCount := 0;
@@ -843,18 +984,41 @@ var
     LCandidateSlots[LSlot] := Result + 1;
   end;
 
+  function RegionCount: Integer;
+  begin
+    Result := Length(FSpans) + Length(FReflectionSpans);
+  end;
+
+  function RegionSpan(const ARegion: Integer): RawByteString;
+  begin
+    if ARegion < Length(FSpans) then
+    begin
+      Exit(FSpans[ARegion]);
+    end;
+    Result := FReflectionSpans[ARegion - Length(FSpans)];
+  end;
+
+  function RegionStart(const ARegion: Integer): Integer;
+  begin
+    if ARegion < Length(FSpanStarts) then
+    begin
+      Exit(FSpanStarts[ARegion]);
+    end;
+    Result := FReflectionStarts[ARegion - Length(FSpanStarts)];
+  end;
+
   function OverlapsEarlierRegion(const ARegion, APosition,
     ALength: Integer): Boolean;
   var
     LAbsolute: Integer;
     LAt: Integer;
   begin
-    LAbsolute := FSpanStarts[ARegion] + APosition - 1;
+    LAbsolute := RegionStart(ARegion) + APosition - 1;
     for LAt := 0 to ARegion - 1 do
     begin
-      if (LAbsolute - LLeftRequired >= FSpanStarts[LAt]) and
+      if (LAbsolute - LLeftRequired >= RegionStart(LAt)) and
           (LAbsolute + ALength + LRightRequired <=
-          FSpanStarts[LAt] + Length(FSpans[LAt])) then
+          RegionStart(LAt) + Length(RegionSpan(LAt))) then
       begin
         Exit(True);
       end;
@@ -876,9 +1040,9 @@ begin
   SetLength(LCandidateSlots, 256);
   FillChar(LCandidateSlots[0],
     Length(LCandidateSlots) * SizeOf(Integer), 0);
-  for LRegion := 0 to High(FSpans) do
+  for LRegion := 0 to RegionCount - 1 do
   begin
-    LSpan := FSpans[LRegion];
+    LSpan := RegionSpan(LRegion);
     for LPosition := 1 to Length(LSpan) - 1 do
     begin
       LLeft := 0;

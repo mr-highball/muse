@@ -1261,6 +1261,21 @@ begin
         'Service lost the completed answer or its independent search limit');
       CheckReplyGraphExactParity(LNativeGraph, LGenResp.Graph, 'limited-complete');
       WriteLn('complete-limited-http=PASS');
+
+      LGenReq.AdaptiveWork := True;
+      LGenReq.RequestId := 'adaptive_round_limit';
+      Check((LClient.GenerateTurn(LAliceToken, LGenReq, LGenResp) = ssOk) and
+        LGenResp.Committed and (LGenResp.Options.MaxRounds = 1) and
+        (LGenResp.Options.Lookup.Islands < LGenReq.Options.Lookup.Islands),
+        'Adaptive service did not size lookup inside the caller ceiling');
+      Check((LClient.GenerateTurn(LAliceToken, LGenReq, LResp) = ssOk) and
+        LResp.IdempotentReplay and (LResp.GraphRef = LGenResp.GraphRef) and
+        (LResp.Options.Lookup.Islands = LGenResp.Options.Lookup.Islands),
+        'Adaptive replay lost the selected graph or its resolved options');
+      LGenReq.AdaptiveWork := False;
+      Check(LClient.GenerateTurn(LAliceToken, LGenReq, LResp) = ssConflict,
+        'Manual request reused an adaptive signature');
+      WriteLn('adaptive-http-ceiling-replay=PASS');
     finally
       LNativeStore.Free;
     end;

@@ -14,6 +14,7 @@ uses
   SysUtils,
   muse.model,
   muse.themis,
+  muse.themis.graph,
   muse.themis.links;
 
 const
@@ -68,6 +69,13 @@ begin
     'ANCHOR-LEFT-BEGIN-ABNOCD-ONE-SIDED' + Noise(3001, 197);
   Result := Result + Noise(4000, 73) +
     'ONE-SIDED-CD-END-ANCHOR-RIGHT' + Noise(4001, 173);
+  while Length(Result) < 6500 do
+  begin
+    Result := Result + Noise(4400 + Length(Result), 251);
+  end;
+  Result := Result + Noise(4500, 211) +
+    'DISTANT-REFLECTION-OUTPUT-CUE-RL' + #$10#$00#$E1 +
+    'RR-DISTANT-REFLECTION-END' + Noise(4501, 233);
   while Length(Result) < CCorpusBytes do
   begin
     Result := Result + Noise(5000 + Length(Result), 251);
@@ -105,6 +113,27 @@ begin
     end;
   end;
   Result := -1;
+end;
+
+function SameChoices(const ALeft, ARight: TThemisChoices): Boolean;
+var
+  LIndex: Integer;
+begin
+  if Length(ALeft) <> Length(ARight) then
+  begin
+    Exit(False);
+  end;
+  for LIndex := 0 to High(ALeft) do
+  begin
+    if (ALeft[LIndex].Value <> ARight[LIndex].Value) or
+        (ALeft[LIndex].Probability <> ARight[LIndex].Probability) or
+        (ALeft[LIndex].Depth <> ARight[LIndex].Depth) or
+        (ALeft[LIndex].Exposure <> ARight[LIndex].Exposure) then
+    begin
+      Exit(False);
+    end;
+  end;
+  Result := True;
 end;
 
 procedure CheckBridges(const ALinks: TThemisLinks);
@@ -164,6 +193,62 @@ begin
     begin
     end;
   end;
+end;
+
+procedure CheckReflection(const ALinks: TThemisLinks);
+var
+  LActive: Integer;
+  LAdded: Integer;
+  LBase: TThemisChoices;
+  LBaselineChoices: TThemisChoices;
+  LBridges: TThemisBridges;
+  LHistory: TMuseSpans;
+  LReflectionChoices: TThemisChoices;
+begin
+  LHistory := nil;
+  SetLength(LBase, 2);
+  LBase[0].Value := Ord('A');
+  LBase[0].Probability := 0.5;
+  LBase[1].Value := Ord('B');
+  LBase[1].Probability := 0.5;
+  ALinks.Activate('ANCHOR-LEFT-BEGIN-AB', LHistory);
+  LActive := ALinks.ActiveRegions;
+  LBaselineChoices := ALinks.Choices('AB', LBase, True);
+  LBridges := ALinks.Bridges('RL', 'RR', 3);
+  Check(Find(LBridges, #$10#$00#$E1) < 0,
+    'Inactive reflection witness leaked into the baseline');
+  LAdded := ALinks.BeginReflection('ANCHOR-LEFT-BEGIN-AB',
+    'DISTANT-REFLECTION-OUTPUT-CUE');
+  Check((LAdded > 0) and (LAdded <= 8),
+    'Reflection did not activate a bounded output-backed overlay');
+  Check(ALinks.ActiveRegions = LActive,
+    'Reflection overlay changed the baseline active regions');
+  LReflectionChoices := ALinks.Choices('AB', LBase, True);
+  Check(SameChoices(LBaselineChoices, LReflectionChoices),
+    'Reflection overlay changed regular choices');
+  LBridges := ALinks.Bridges('RL', 'RR', 3);
+  Check(Find(LBridges, #$10#$00#$E1) >= 0,
+    'Distant binary output did not activate its learned bridge');
+  LAdded := ALinks.BeginReflection('ANCHOR-LEFT-BEGIN-AB',
+    'DISTANT-REFLECTION-OUTPUT-CUE');
+  Check((LAdded > 0) and (LAdded <= 8),
+    'A second reflection pass did not rebuild its bounded overlay');
+  ALinks.EndReflection;
+  Check(ALinks.ActiveRegions = LActive,
+    'EndReflection did not restore the original active regions');
+  LBridges := ALinks.Bridges('RL', 'RR', 3);
+  Check(Find(LBridges, #$10#$00#$E1) < 0,
+    'Reflection witness remained active after restoration');
+
+  ALinks.Activate('x', LHistory);
+  Check(ALinks.ActiveRegions = 0,
+    'Short control unexpectedly activated baseline regions');
+  LBaselineChoices := ALinks.Choices('x', LBase, True);
+  ALinks.BeginReflection('x', 'DISTANT-REFLECTION-OUTPUT-CUE');
+  LReflectionChoices := ALinks.Choices('x', LBase, True);
+  Check(SameChoices(LBaselineChoices, LReflectionChoices),
+    'Reflection changed choices with no baseline active region');
+  ALinks.EndReflection;
 end;
 
 procedure CheckRepetitive(const ARoot: String);
@@ -245,6 +330,7 @@ begin
   try
     CheckBridges(LLinks);
     CheckArguments(LLinks);
+    CheckReflection(LLinks);
   finally
     LLinks.Free;
   end;

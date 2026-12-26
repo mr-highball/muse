@@ -20,6 +20,12 @@ uses
   muse.termination;
 
 type
+  TThemisActivation = record
+    Islands: array of Cardinal;
+    Clouds: array of Cardinal;
+  end;
+  TThemisActivations = array of TThemisActivation;
+
   { One search owns a bounded projection of the pinned Argo reader. Each
     retained Themis byte has its own provider lineage. No state is shared
     across requests or between sibling continuations. }
@@ -35,6 +41,7 @@ type
       Parent: Integer;
       Boundary: TStopDecision;
       Decision: TStopDecision;
+      Activation: TThemisActivation;
     end;
   private
     FReader: TMuseReader;
@@ -44,6 +51,7 @@ type
     FFrontier: array of TFrontier;
     FObservations: array of TObservation;
     FTrace: TStopTrace;
+    FActivations: TThemisActivations;
     FBase: TStopStep;
     FKeepFlux: Boolean;
     FProbes: Integer;
@@ -55,6 +63,9 @@ type
     constructor Create(const AReader: TMuseReader; const AOptions: TGenerationOptions;
       const APolicy: TStopPolicy);
     function Fork: TThemisStopping;
+    function ReflectionPath(const APrompt: RawByteString;
+      const AHistory: TMuseSpans; const APath: TThemisActivations;
+      var AReply: TReplyGraph; const AInspections: Integer = 1): TThemisActivations;
     procedure Start(const APrompt: RawByteString; const AHistory: TMuseSpans;
       const ACapacity: Integer; var AReply: TReplyGraph);
     function Advance(const AParent, AIndex: Integer; const ABytes: RawByteString;
@@ -63,6 +74,7 @@ type
     procedure Replay(const APrompt: RawByteString; const AHistory: TMuseSpans;
       var AReply: TReplyGraph);
     procedure SelectPath(const ALeaf, ALength: Integer);
+    property Activations: TThemisActivations read FActivations;
     property Trace: TStopTrace read FTrace;
   end;
 
@@ -72,8 +84,118 @@ uses
   Classes,
   Math,
   SysUtils,
+  muse.clouds,
   muse.topology,
   muse.trust;
+
+const
+  MaximumThemisActivationIds = 32;
+
+type
+  TScoredActivation = record
+    Id: Cardinal;
+    Strength: Double;
+  end;
+
+procedure AddActivationId(var AItems: array of TScoredActivation;
+  var ACount: Integer; const AId: Cardinal; const AStrength: Double);
+var
+  LIndex: Integer;
+  LInsert: Integer;
+begin
+  if AId = 0 then
+  begin
+    Exit;
+  end;
+  for LIndex := 0 to ACount - 1 do
+  begin
+    if AItems[LIndex].Id = AId then
+    begin
+      if AStrength > AItems[LIndex].Strength then
+      begin
+        AItems[LIndex].Strength := AStrength;
+      end;
+      Exit;
+    end;
+  end;
+  LInsert := ACount;
+  while (LInsert > 0) and
+    (AStrength > AItems[LInsert - 1].Strength) do
+  begin
+    Dec(LInsert);
+  end;
+  if LInsert >= Length(AItems) then
+  begin
+    Exit;
+  end;
+  if ACount < Length(AItems) then
+  begin
+    Inc(ACount);
+  end;
+  for LIndex := ACount - 1 downto LInsert + 1 do
+  begin
+    AItems[LIndex] := AItems[LIndex - 1];
+  end;
+  AItems[LInsert].Id := AId;
+  AItems[LInsert].Strength := AStrength;
+end;
+
+function StepActivation(const AStep: TStopStep): TThemisActivation;
+var
+  LCloudCount: Integer;
+  LClouds: array[0..MaximumThemisActivationIds - 1] of TScoredActivation;
+  LIslandCount: Integer;
+  LIslands: array[0..MaximumThemisActivationIds - 1] of TScoredActivation;
+  LIndex: Integer;
+  LItem: TTopologyItem;
+begin
+  Result := Default(TThemisActivation);
+  LCloudCount := 0;
+  LIslandCount := 0;
+  if Length(AStep.Topology.Items) > 0 then
+  begin
+    { Retain the strongest existing topology grounding without another model
+      read. Island and cloud identifiers remain separate namespaces. }
+    for LItem in AStep.Topology.Items do
+    begin
+      if LItem.Kind = tkIsland then
+      begin
+        AddActivationId(LIslands, LIslandCount, LItem.Id,
+          LItem.Grounding);
+      end
+      else
+      begin
+        AddActivationId(LClouds, LCloudCount, LItem.Id,
+          LItem.Grounding);
+      end;
+      if (LIslandCount = Length(LIslands)) and
+        (LCloudCount = Length(LClouds)) then
+      begin
+        Break;
+      end;
+    end;
+  end
+  else
+  begin
+    AddActivationId(LIslands, LIslandCount, AStep.Choice.Source, 1);
+    for LIndex := 0 to High(AStep.ActiveClouds) do
+    begin
+      AddActivationId(LClouds, LCloudCount,
+        AStep.ActiveClouds[LIndex].CloudId,
+        1 - (LIndex / (Length(AStep.ActiveClouds) + 1)));
+    end;
+  end;
+  SetLength(Result.Islands, LIslandCount);
+  for LIndex := 0 to LIslandCount - 1 do
+  begin
+    Result.Islands[LIndex] := LIslands[LIndex].Id;
+  end;
+  SetLength(Result.Clouds, LCloudCount);
+  for LIndex := 0 to LCloudCount - 1 do
+  begin
+    Result.Clouds[LIndex] := LClouds[LIndex].Id;
+  end;
+end;
 
 constructor TThemisStopping.Create(const AReader: TMuseReader;
   const AOptions: TGenerationOptions; const APolicy: TStopPolicy);
@@ -101,6 +223,100 @@ begin
   FBase.RevTotalCont := AReader.RevisionContCount;
 end;
 
+function TThemisStopping.ReflectionPath(const APrompt: RawByteString;
+  const AHistory: TMuseSpans; const APath: TThemisActivations;
+  var AReply: TReplyGraph; const AInspections: Integer): TThemisActivations;
+var
+  LCache: TCloudExplorationCache;
+  LActive: TActivation;
+  LMatch: TCloudHypothesis;
+  LStart: Integer;
+  LEnd: Integer;
+  LIndex: Integer;
+  LLimits: TCloudLookupLimits;
+  LGrant: Integer;
+  LScale: Double;
+
+  function Allow(const ALimit, ADemand: Integer): Integer;
+  begin
+    Result := ADemand;
+    if ALimit > 0 then
+    begin
+      Result := Min(Result, ALimit);
+    end;
+  end;
+
+  procedure IncludeCloud(const APosition: Integer; const AId: Cardinal);
+  var
+    LId: Cardinal;
+    LSize: Integer;
+  begin
+    LSize := Length(Result[APosition].Clouds);
+    if (AId = 0) or (LSize >= MaximumThemisActivationIds) then
+    begin
+      Exit;
+    end;
+    for LId in Result[APosition].Clouds do
+    begin
+      if LId = AId then
+      begin
+        Exit;
+      end;
+    end;
+    SetLength(Result[APosition].Clouds, LSize + 1);
+    Result[APosition].Clouds[LSize] := AId;
+  end;
+
+begin
+  Result := Copy(APath);
+  if (Length(Result) = 0) or not FOptions.CloudLookup.Enabled or
+    not FReader.HasClouds then
+  begin
+    Exit;
+  end;
+  if Length(Result) <> Length(AReply.Output) + 1 then
+  begin
+    raise EArgumentException.Create('Expected a selected activation per byte');
+  end;
+  { The forward beam shares a cloud allowance across siblings. Its early
+    probes can exhaust that allowance before later choices become visible.
+    Give the committed path one bounded match as prompt + partial output,
+    retaining the caller's masks and any stricter limits. }
+  LLimits := FOptions.CloudLookup;
+  LScale := 1.0 + Length(APrompt) + Length(AReply.Output);
+  LGrant := Min(MaximumGraphPathStates, Ceil(Sqrt(LScale * Max(1, AInspections))));
+  LLimits.Clouds := Allow(LLimits.Clouds, LGrant);
+  LLimits.Probes := Allow(LLimits.Probes, Ceil(LGrant * Log2(1 + LScale)));
+  LLimits.Transitions := Allow(LLimits.Transitions, Ceil(LGrant * Log2(1 + LGrant)));
+  LCache := Default(TCloudExplorationCache);
+  LActive := Default(TActivation);
+  LActive.Clouds := MatchClouds(FReader, APrompt, AHistory, [AReply.Output],
+    LLimits, FOptions.CloudMask, LCache);
+  ObserveRead(AReply, LActive);
+  if LActive.Clouds.Unavailable then
+  begin
+    Exit;
+  end;
+  for LMatch in LActive.Clouds.Hypotheses do
+  begin
+    if LMatch.Cause in [ccPrompt, ccHistory] then
+    begin
+      IncludeCloud(0, LMatch.CloudId);
+    end
+    else if (LMatch.Cause = ccOutput) and (LMatch.MatchedBytes > 0) then
+    begin
+      { EndOffset is one-based in the combined stream. A match that
+        crosses the prompt seam connects its cells to the input root. }
+      LEnd := LMatch.EndOffset - Length(APrompt);
+      LStart := Max(0, LEnd - LMatch.MatchedBytes + 1);
+      for LIndex := LStart to Min(LEnd, High(Result)) do
+      begin
+        IncludeCloud(LIndex, LMatch.CloudId);
+      end;
+    end;
+  end;
+end;
+
 function TThemisStopping.Fork: TThemisStopping;
 begin
   Result := TThemisStopping.Create(FReader, FOptions, FPolicy);
@@ -111,6 +327,7 @@ procedure TThemisStopping.Start(const APrompt: RawByteString;
 begin
   FCache := Default(TExplorationCache);
   FTrace := Default(TStopTrace);
+  FActivations := nil;
   FProbes := 0;
   FReads := 0;
   FTransitions := 0;
@@ -140,11 +357,11 @@ begin
   LClouds := StepCloudLimits(FOptions.CloudLookup, FProbes, FReads,
     FTransitions, AReply.CloudLimited);
   LLookup := FOptions.Lookup;
-  { The byte graph already owns proposal search. Bound the additional
-    per-node evidence projection independently of the 256-layer beam. }
-  LLookup.Probes := Min(LLookup.Probes, 48);
-  LLookup.Islands := Min(LLookup.Islands, 12);
-  LLookup.Links := Min(LLookup.Links, 512);
+  { Sublinear per-branch shares of the resolved lookup limits. At the
+    legacy settings these reproduce the existing 48 / 12 / 512 projection. }
+  LLookup.Probes := Min(LLookup.Probes, Ceil(1.5 * Sqrt(LLookup.Probes)));
+  LLookup.Islands := Min(LLookup.Islands, Ceil(1.5 * Sqrt(LLookup.Islands)));
+  LLookup.Links := Min(LLookup.Links, Ceil(8 * Sqrt(LLookup.Links)));
   LActive := ExploreCached(FReader, LPrefix, FBase.History, nil, LLookup,
     FOptions.Mask, LClouds, FOptions.CloudMask, FCache);
   Inc(FProbes, LActive.Clouds.Probes);
@@ -202,6 +419,7 @@ begin
     LStep.Choice.Link.Cue, FOptions.CloudMask);
   PopulateConditionedCueEvidence(LActive, LAll, LStep);
   FFrontier[AIndex].Step := LStep;
+  FObservations[AIndex].Activation := StepActivation(LStep);
   EvaluateStopping(FPolicy, LStep, FFrontier[AIndex].States, LDiscard,
     FObservations[AIndex].Boundary, FFrontier[AIndex].Trust);
   Inc(FTrace.Proposals);
@@ -353,15 +571,18 @@ var
 begin
   SetLength(FTrace.Steps, ALength);
   SetLength(FTrace.Boundaries, ALength + 1);
+  SetLength(FActivations, ALength + 1);
   LNode := ALeaf + 1;
   for LIndex := ALength - 1 downto 0 do
   begin
     FTrace.Steps[LIndex] := FObservations[LNode].Decision;
     FTrace.Steps[LIndex].Terminal := LIndex = ALength - 1;
     FTrace.Boundaries[LIndex + 1] := FObservations[LNode].Boundary;
+    FActivations[LIndex + 1] := FObservations[LNode].Activation;
     LNode := FObservations[LNode].Parent;
   end;
   FTrace.Boundaries[0] := FObservations[0].Boundary;
+  FActivations[0] := FObservations[0].Activation;
 end;
 
 end.

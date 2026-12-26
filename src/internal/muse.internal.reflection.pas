@@ -23,13 +23,19 @@ type
     Weight: Double;
   end;
   TReflectionChoices = array of TReflectionChoice;
+  TReflectionEdge = record
+    Left: Integer;
+    Right: Integer;
+  end;
+  TReflectionEdges = array of TReflectionEdge;
   TReflectionMask = array of Byte;
   TReflectionSelection = array of Integer;
 
 function CollapseReflection(const AChoices: TReflectionChoices;
   const ACompatible: TReflectionMask; const ASeed: Cardinal;
   const ABacktracks: Integer;
-  out ASelected: TReflectionSelection): TCollapseState;
+  out ASelected: TReflectionSelection;
+  const AEdges: TReflectionEdges = nil): TCollapseState;
 
 implementation
 
@@ -40,7 +46,9 @@ uses
 
 const
   CForward = 0;
+  CRemoteForward = 1;
   CBackward = 2;
+  CRemoteBackward = 3;
   CMaximumChoicesPerSite = 8;
   CMaximumWeight = 1000000;
 
@@ -127,14 +135,53 @@ begin
   end;
 end;
 
+procedure ValidateEdges(const AEdges: TReflectionEdges;
+  const ASiteCount: Integer);
+var
+  LEdge: Integer;
+  LOther: Integer;
+  LTouched: array[0..MaximumReflectionSites - 1] of Boolean;
+begin
+  FillChar(LTouched, SizeOf(LTouched), 0);
+  for LEdge := 0 to High(AEdges) do
+  begin
+    if (AEdges[LEdge].Left < 0) or
+        (AEdges[LEdge].Right >= ASiteCount) or
+        (AEdges[LEdge].Left >= AEdges[LEdge].Right) then
+    begin
+      raise EArgumentException.Create('Reflection edge sites are invalid');
+    end;
+    if AEdges[LEdge].Right = AEdges[LEdge].Left + 1 then
+    begin
+      raise EArgumentException.Create('Reflection extra edges must be nonadjacent');
+    end;
+    for LOther := 0 to LEdge - 1 do
+    begin
+      if (AEdges[LOther].Left = AEdges[LEdge].Left) and
+          (AEdges[LOther].Right = AEdges[LEdge].Right) then
+      begin
+        raise EArgumentException.Create('Reflection extra edges must be unique');
+      end;
+    end;
+    if LTouched[AEdges[LEdge].Left] or LTouched[AEdges[LEdge].Right] then
+    begin
+      raise EArgumentException.Create('Reflection extra edges must be disjoint');
+    end;
+    LTouched[AEdges[LEdge].Left] := True;
+    LTouched[AEdges[LEdge].Right] := True;
+  end;
+end;
+
 function CollapseReflection(const AChoices: TReflectionChoices;
   const ACompatible: TReflectionMask; const ASeed: Cardinal;
   const ABacktracks: Integer;
-  out ASelected: TReflectionSelection): TCollapseState;
+  out ASelected: TReflectionSelection;
+  const AEdges: TReflectionEdges): TCollapseState;
 var
   LAssignment: TReferenceIntegerArray;
   LChoice: Integer;
   LCount: Integer;
+  LEdge: Integer;
   LMaximumWeight: Double;
   LModel: TReferenceModel;
   LRandom: TReflectionRandom;
@@ -144,6 +191,7 @@ var
 begin
   ASelected := nil;
   ValidateReflection(AChoices, ACompatible, LSiteCount, LMaximumWeight);
+  ValidateEdges(AEdges, LSiteCount);
   if ABacktracks < 0 then
   begin
     Exit(csLimit);
@@ -181,6 +229,13 @@ begin
       LModel.Neighbors[LSite * 6 + CForward] := LSite + 1;
     end;
   end;
+  for LEdge := 0 to High(AEdges) do
+  begin
+    LModel.Neighbors[AEdges[LEdge].Left * 6 + CRemoteForward] :=
+      AEdges[LEdge].Right;
+    LModel.Neighbors[AEdges[LEdge].Right * 6 + CRemoteBackward] :=
+      AEdges[LEdge].Left;
+  end;
   for LChoice := 0 to LCount - 1 do
   begin
     LModel.ValueWeights[LChoice] := Max(1, Min(CMaximumWeight,
@@ -199,6 +254,28 @@ begin
       end;
       LModel.Compatibility[(CForward * LCount + LChoice) * LCount + LSite] := 1;
       LModel.Compatibility[(CBackward * LCount + LSite) * LCount + LChoice] := 1;
+    end;
+  end;
+  for LEdge := 0 to High(AEdges) do
+  begin
+    for LChoice := 0 to LCount - 1 do
+    begin
+      if AChoices[LChoice].Site <> AEdges[LEdge].Left then
+      begin
+        Continue;
+      end;
+      for LSite := 0 to LCount - 1 do
+      begin
+        if (AChoices[LSite].Site <> AEdges[LEdge].Right) or
+            (ACompatible[LChoice * LCount + LSite] = 0) then
+        begin
+          Continue;
+        end;
+        LModel.Compatibility[(CRemoteForward * LCount + LChoice) *
+          LCount + LSite] := 1;
+        LModel.Compatibility[(CRemoteBackward * LCount + LSite) *
+          LCount + LChoice] := 1;
+      end;
     end;
   end;
 

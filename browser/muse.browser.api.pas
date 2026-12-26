@@ -190,7 +190,8 @@ type
     procedure ForkBranch(const AToken, ASourceBranchId, AParentTurnId,
       AModelId, ARevisionId, ATitle, ARequestId: String;
       const APromptBytes: TByteArray; const ARebindOnly, AUseOptions: Boolean;
-      const AOptions: TBrowserGenOptions; const AOnDone: TApiForkCallback);
+      const AAdaptiveWork: Boolean; const AOptions: TBrowserGenOptions;
+      const AOnDone: TApiForkCallback);
 
     procedure GenerateTurn(const AToken: String;
       const ARequest: TBrowserGenerateRequest;
@@ -550,13 +551,24 @@ begin
   end;
 end;
 
-function SerializeOptions(const AOpts: TBrowserGenOptions): TJSObject;
+function SerializeOptions(const AOpts: TBrowserGenOptions;
+  const AAdaptiveWork: Boolean): TJSObject;
 var
   LCloud: TJSObject;
   LLookup: TJSObject;
 begin
   Result := TJSObject.new;
   Result['seed'] := AOpts.Seed;
+  if AAdaptiveWork then
+  begin
+    LCloud := TJSObject.new;
+    LCloud['enabled'] := AOpts.CloudEnabled;
+    LCloud['use_spatial_bias'] := AOpts.CloudUseSpatialBias;
+    LCloud['use_in_collapse'] := AOpts.CloudUseInCollapse;
+    LCloud['use_scoring'] := AOpts.CloudUseScoring;
+    Result['cloud_lookup'] := LCloud;
+    Exit;
+  end;
   Result['max_rounds'] := AOpts.MaxRounds;
   Result['max_bytes'] := AOpts.MaxBytes;
   Result['max_backtracks'] := AOpts.MaxBacktracks;
@@ -1643,7 +1655,8 @@ end;
 procedure TMuseBrowserApi.ForkBranch(const AToken, ASourceBranchId,
   AParentTurnId, AModelId, ARevisionId, ATitle, ARequestId: String;
   const APromptBytes: TByteArray; const ARebindOnly, AUseOptions: Boolean;
-  const AOptions: TBrowserGenOptions; const AOnDone: TApiForkCallback);
+  const AAdaptiveWork: Boolean; const AOptions: TBrowserGenOptions;
+  const AOnDone: TApiForkCallback);
 var
   LBody: TJSObject;
 
@@ -1689,9 +1702,10 @@ begin
   LBody['payload_base64'] := EncodeBase64(APromptBytes);
   LBody['rebind_only'] := ARebindOnly;
   LBody['use_options'] := AUseOptions;
+  LBody['adaptive_work'] := AAdaptiveWork;
   if AUseOptions then
   begin
-    LBody['options'] := SerializeOptions(AOptions);
+    LBody['options'] := SerializeOptions(AOptions, AAdaptiveWork);
   end;
   RequestJson('POST', '/v1/branches/fork', AToken, LBody, @Done);
 end;
@@ -1737,9 +1751,11 @@ begin
   LBody['payload_base64'] := EncodeBase64(ARequest.PromptBytes);
   LBody['use_options'] := ARequest.UseOptions;
   LBody['rebind_only'] := ARequest.RebindOnly;
+  LBody['adaptive_work'] := ARequest.AdaptiveWork;
   if ARequest.UseOptions then
   begin
-    LBody['options'] := SerializeOptions(ARequest.Options);
+    LBody['options'] := SerializeOptions(ARequest.Options,
+      ARequest.AdaptiveWork);
   end;
   RequestJson('POST', '/v1/generate', AToken, LBody, @Done);
 end;

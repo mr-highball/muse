@@ -21,7 +21,7 @@ uses
   muse.themis.stopping;
 
 const
-  ThemisMaxExtent = 256;
+  ThemisMaxExtent = MaximumGraphPathStates;
 
 type
   TThemisMode = (tmRaw, tmReinforced, tmRanked, tmCombined);
@@ -190,7 +190,9 @@ begin
     (AGraph.Profile <> AJudge.Identity) or (AExtent < 1) or
     (AExtent > ThemisMaxExtent) or (ABacktracks < 0) then
   begin
-    raise EArgumentException.Create('Expected matching Themis graph and an extent of 1..256 bytes');
+    raise EArgumentException.CreateFmt(
+      'Expected matching Themis graph and an extent of 1..%d bytes',
+      [ThemisMaxExtent]);
   end;
   Result := Default(TReplyGraph);
   Result.ModelId := AGraph.SourceHash;
@@ -200,15 +202,16 @@ begin
   LInitialReads := AGraph.PageReads;
   LUseJudge := AMode in [tmRanked, tmCombined];
   LReinforced := AMode in [tmReinforced, tmCombined];
-  { Retain multiple live paths even at 256 layers without increasing
-    the shared native solver's state bound. }
-  LWidth := Min(CMaximumWidth, MaximumPathStates div AExtent);
+  { Keep the existing short-horizon beam. Above half the solver capacity
+    reserve a path through every remaining layer, spending spare states
+    on alternatives near the input where they affect the longest suffix. }
+  LWidth := Min(CMaximumWidth, Max(2, MaximumPathStates div AExtent));
   LInitialLinkReads := 0;
   if ALinks <> nil then
   begin
     LInitialLinkReads := ALinks.Reads;
   end;
-  SetLength(LBranches, AExtent * LWidth);
+  SetLength(LBranches, Min(MaximumPathStates, AExtent * LWidth));
   SetLength(LStates, Length(LBranches));
   if AStopping <> nil then
   begin
@@ -312,7 +315,8 @@ begin
     LStopMass := 0;
     LLayerMass := 0;
     LBest := LProposals[0].Score;
-    for LIndex := 0 to Min(LWidth, LLive) - 1 do
+    for LIndex := 0 to Min(Min(LWidth, LLive),
+      Length(LBranches) - LCount - (AExtent - LDepth - 1)) - 1 do
     begin
       LBranches[LCount] := LProposals[LIndex];
       LParent := LBranches[LCount].Parent;

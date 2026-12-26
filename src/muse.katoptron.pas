@@ -66,6 +66,11 @@ type
     Layout: TOutputIslands;
     ScoreBefore: Double;
     ScoreAfter: Double;
+    InputLinks: Integer;
+    IslandLinks: Integer;
+    CloudLinks: Integer;
+    RemotePairs: Integer;
+    FeedbackRegions: Integer;
     CellLimit: Integer;
     Selected: Integer;
     Energy: TBiaReading;
@@ -344,7 +349,7 @@ begin
     begin
       Exit;
     end;
-    LSupport := LSupport + Ln(LChoice.Probability) - LChoice.Exposure;
+    LSupport := LSupport + Ln(LChoice.Probability);
     if ABuild then
     begin
       LNode := Default(TReplyNode);
@@ -676,10 +681,96 @@ var
   LText: RawByteString;
   LChanged: Integer;
   LStatus: TCollapseState;
+  LSiteMap: array of Integer;
+  LRelated: array of Integer;
+  LEdges: TReflectionEdges;
+  LLink: TOutputLink;
+  LCell: TOutputIsland;
+
+  procedure ConnectSites;
+  var
+    LFrom: Integer;
+    LAt: Integer;
+    LLink: TOutputLink;
+    LStrength: Integer;
+    LLeft: Integer;
+    LRight: Integer;
+    LBest: Integer;
+    LTo: Integer;
+  begin
+    { Each WFC site has two sequence directions and one spare pair for
+      a distant dependency. Match the strongest available pairs first.
+      A shared ID requests a compatibility check, never byte equality. }
+    SetLength(LRelated, APass.Sites);
+    for LFrom := 0 to High(LRelated) do
+    begin
+      LRelated[LFrom] := -1;
+    end;
+    repeat
+      LBest := 0;
+      LLeft := -1;
+      LRight := -1;
+      for LAt := 0 to High(FLayout) do
+      begin
+        LFrom := LSiteMap[LAt];
+        if (LFrom < 0) or (LRelated[LFrom] >= 0) then
+        begin
+          Continue;
+        end;
+        for LLink in FLayout[LAt].Links do
+        begin
+          if LLink.Target < 0 then
+          begin
+            Continue;
+          end;
+          LTo := LSiteMap[LLink.Target];
+          if (LTo <= LFrom + 1) or (LRelated[LTo] >= 0) then
+          begin
+            Continue;
+          end;
+          LStrength := LLink.Islands + LLink.Clouds;
+          if LStrength > LBest then
+          begin
+            LBest := LStrength;
+            LLeft := LFrom;
+            LRight := LTo;
+          end;
+        end;
+      end;
+      if LLeft >= 0 then
+      begin
+        LRelated[LLeft] := LRight;
+        LRelated[LRight] := LLeft;
+        SetLength(LEdges, Length(LEdges) + 1);
+        LEdges[High(LEdges)].Left := LLeft;
+        LEdges[High(LEdges)].Right := LRight;
+      end;
+    until LLeft < 0;
+    APass.RemotePairs := Length(LEdges);
+  end;
+
 begin
   Result := False;
   AReason := krStable;
   FEdits := nil;
+  SetLength(LSiteMap, Length(FLayout));
+  for LIndex := 0 to High(FLayout) do
+  begin
+    LSiteMap[LIndex] := -1;
+    LCell := FLayout[LIndex];
+    for LLink in LCell.Links do
+    begin
+      if LLink.Target < 0 then
+      begin
+        Inc(APass.InputLinks, LLink.Islands + LLink.Clouds);
+      end;
+      if LLink.Target < LIndex then
+      begin
+        Inc(APass.IslandLinks, LLink.Islands);
+        Inc(APass.CloudLinks, LLink.Clouds);
+      end;
+    end;
+  end;
   SelectCells(FInspector, FLayout, APass.Selected, FDepth, AOptions.Seed);
   for LIndex := 0 to High(FLayout) do
   begin
@@ -712,17 +803,20 @@ begin
       LWeights[LOther].Weight := Exp(Max(-16.0,
         (FEdits[LOther].Gain - LPeak) * Length(FCurrent)));
     end;
+    LSiteMap[FEdits[LStart].Island] := APass.Sites;
     Inc(APass.Sites);
     LStart := LIndex;
   end;
 
+  ConnectSites;
   SetLength(LMask, LCount * LCount);
   SetLength(LPair, 2);
   for LIndex := 0 to LCount - 1 do
   begin
     for LOther := LIndex + 1 to LCount - 1 do
     begin
-      if LWeights[LOther].Site <> LWeights[LIndex].Site + 1 then
+      if (LWeights[LOther].Site <> LWeights[LIndex].Site + 1) and
+        (LWeights[LOther].Site <> LRelated[LWeights[LIndex].Site]) then
       begin
         Continue;
       end;
@@ -739,7 +833,7 @@ begin
     end;
   end;
   LStatus := CollapseReflection(LWeights, LMask, AOptions.Seed,
-    AOptions.MaxBacktracks, FSelected);
+    AOptions.MaxBacktracks, FSelected, LEdges);
   if LStatus <> csResolved then
   begin
     if LStatus = csLimit then
@@ -792,6 +886,8 @@ function ReflectThemis(const AJudge: TThemis; const AGraph: TThemisGraph;
   out ASelected: TStopTrace; const AInspector: TInspectorClass): TReplyGraph;
 var
   LRun: TReflection;
+  LActivations: TThemisActivations;
+  LResolved: Boolean;
   LMeter: TReflectionMeter;
   LChanges: Integer;
   LPass: TKatoptronPass;
@@ -812,6 +908,7 @@ begin
   if AStopping <> nil then
   begin
     ASelected := AStopping.Trace;
+    LActivations := AStopping.Activations;
   end;
   Result := ADraft;
   if (AMaxPasses < 0) or (AMaxPasses > MaximumReflectionPasses) then
@@ -885,13 +982,33 @@ begin
         ATrace.Reason := krExhausted;
         Break;
       end;
+      if AStopping <> nil then
+      begin
+        MapActivations(LRun.FLayout, AStopping.ReflectionPath(APrompt, AHistory,
+          LActivations, Result, LPass.Selected));
+      end;
       LPass.Before := Result.Output;
       LPass.After := Result.Output;
       LPass.Proposed := Result.Output;
       LPass.ScoreBefore := LBefore;
       LPass.ScoreAfter := LBefore;
       SetLength(ATrace.Passes, LIndex + 1);
-      if not LRun.Resolve(AOptions, LPass, LReason) then
+      { Query the current output alongside the original input. Keep
+        feedback local to proposals. The comparison always uses the
+        same prompt-activated byte domains for both complete paths. }
+      try
+        if ALinks <> nil then
+        begin
+          LPass.FeedbackRegions := ALinks.BeginReflection(APrompt, LPass.Before);
+        end;
+        LResolved := LRun.Resolve(AOptions, LPass, LReason);
+      finally
+        if ALinks <> nil then
+        begin
+          ALinks.EndReflection;
+        end;
+      end;
+      if not LResolved then
       begin
         ATrace.Passes[LIndex] := LPass;
         ATrace.Reason := LReason;
@@ -958,6 +1075,7 @@ begin
         if LReplay <> nil then
         begin
           ASelected := LReplay.Trace;
+          LActivations := LReplay.Activations;
         end;
       end;
       ATrace.Passes[LIndex] := LPass;
