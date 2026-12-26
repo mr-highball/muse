@@ -17,6 +17,13 @@ missing value, a trust option without the three Themis options, or a graph with
 a different model/revision identity. Without the override, the pinned reader's
 matching revision trust is used. Keep all model files private.
 
+The matching engine enables [Katoptron](katoptron.md) with adaptive
+inspection. Use `--katoptron-inspector linked` (default) or `sampled`.
+`--katoptron-passes` takes an integer from 0 to 8. Zero bypasses reflection.
+The default ceiling is eight and the graph may stabilize sooner. Both
+options require the same three Themis options. Revisions outside that
+binding continue to use the normal Argo path.
+
 ## Architecture and dependency boundary
 
 - `src/muse.service.crypto.pas` — pure Pascal RFC 7693 BLAKE2b, RFC 9106
@@ -110,6 +117,15 @@ nonnegative integer `byte_length` (or `reply_byte_length`).
   with the [calibration](trust.md#calibrating-the-default) of the pinned
   revision. Native and HTTP service requests share the same policy. Opening
   browser options preserves the initial Cloud WFC settings until edited.
+- For generate and fork, `adaptive_work: true` at the request root opts into
+  [adaptive search](katoptron.md#adaptive-search). Omit numeric options to
+  use automatic allowances. Supplied maxima lower the corresponding ceilings.
+  `options.seed` and cloud switches still apply. The response and saved
+  turn include the actual numeric options. Retry the original request
+  unchanged. Switching modes under the same request ID creates a conflict.
+  Omitting the flag preserves existing API behavior. Native callers set
+  `AdaptiveWork` and, for partial overrides, start with
+  `AdaptiveWorkLimits(DefaultGenerationOptions)` and set `UseOptions`.
 - A bound Themis generator feeds the same provider votes and trust through its
   output-graph WFC ranking. It no longer bypasses the stopping ensemble. See
   the [shared stopping path](shared-stopping.md).

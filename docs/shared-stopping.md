@@ -13,6 +13,11 @@ An instance can affect a decision only with evidence. A silent provider
 changes neither the vote nor the denominator. Hard policy experiments remain
 available outside this default soft path.
 
+[Katoptron](katoptron.md) replays proposed edits with the same policy on a
+fresh lineage. Its inspection allowance uses Bia's energy arithmetic and
+a separate balance. Reading the same trace again earns no extra credit.
+Only the selected path's stopping trace leaves the engine.
+
 ## From one byte to a decision
 
 1. The parent graph supplies branch state. The candidate emission charges
@@ -43,9 +48,11 @@ available outside this default soft path.
    in the next turn. The search can examine the entire requested horizon
    even when the selected output is short.
 
-The Themis evidence projection caps each node at 48 probes, 12 islands
-and 512 links, respecting smaller caller limits. Cloud work shares the
-request budget. The graph selector receives the pinned reader, stop policy
+The Themis evidence projection grows with the square root of the resolved
+probe, island and link allowances, capped by each requested limit. Forward
+siblings share cloud work. Each reflection pass has a separate bounded
+match over the winning path. [Adaptive search](katoptron.md#adaptive-search)
+uses the pinned atlas to set those allowances. The graph selector receives the pinned reader, stop policy
 and trace through the updated native `IMuseContextGenerator` interface.
 Recompile external implementations. The HTTP and saved graph formats stay
 unchanged. Low-level `ContinueThemis` can still run without Argo as a control.

@@ -28,6 +28,13 @@ and examples. The [prompt link experiment](docs/prompt-links.md) expands
 the set of candidates and tests cues up to 256 bytes away. Link artifacts
 contain the private training prefix.
 
+**[Katoptron reflection](docs/katoptron.md)** gives linked Themis a second
+look at earlier output islands. Lynceus chooses cells under an adaptive Bia
+energy budget. WFC checks compatible edits, then a frozen judge and the
+shared stopping ensemble compare the revised graph with the draft.
+The Nyx chat defaults to [adaptive search](docs/katoptron.md#adaptive-search).
+It sizes work from the active graph. Turn it off in Options to set limits manually.
+
 ## Where to start a review
 
 [The pipeline test](tests/muse.pipeline.lpr) is the shortest end-to-end example.
@@ -43,6 +50,7 @@ process has no training input.
 | P01 | [Paired next-byte prediction and loss traces](docs/prediction.md) | `nextbyte` |
 | M04–06 | [Learning, clouds and scores](docs/learning.md) | `evidence,adaptive,cloud,ranking` |
 | M06 / P02 | [Output graph preferences](docs/graph-ranking.md) | `graphrank,rankfeedback` |
+| M09 | [Katoptron and Lynceus](docs/katoptron.md) | `mirrorlinks,mirrorreplay,reflectwfc,katoptroncheck,mirrorenergy,lynceuscheck,worklimits` |
 | M06 / M09 | [Themis calibration, broad learning and WFC](docs/themis.md) | `themischeck,themisgraph,themislinks,harness` |
 | P02 | [Continuations and paired stopping](docs/continuation.md) | `stopping` (opt.) |
 | P02 | [Learned history stopping and run controls](docs/generation.md) | `historystop` (opt.) |
@@ -94,16 +102,16 @@ and resolves `fpc` from PATH. Set `FPC` or supply `-Compiler` to select
 another executable. The explicit parameter takes precedence. In a Git checkout
 the build checks the WFC revision against the repository's gitlink.
 
-The default build runs forty-four native test programs (including `accounts`
+The default build runs fifty-one native test programs (including `accounts`
 and `harness`) with assertions, range, overflow and I/O checks, and compiles
 `muse.atlas`, `muse.stoptrial`, `muse.boundarytrial`, `muse.serviced` (including `--web-root` static hosting), and
 the peer tools (`argo.peer`, `argo.export-peer`). It also builds `muse.ranktrial`,
 `muse.rankpairs`, `muse.themisadmin`, `muse.themisbench`, `muse.themisnovel`,
-`muse.themiscopy`, `muse.themisrelevance` and `muse.themisreview`. Use `-Rebuild` to recompile
+`muse.katoptronbench`, `muse.themiscopy`, `muse.themisrelevance` and `muse.themisreview`. Use `-Rebuild` to recompile
 every program and its units from source. `-Win64` requires an installed
 Windows x64 FPC target. Add `-CompileScaleProbes` to compile the four
 optional measurement tools (`muse.scale`, `muse.stage-scale`, `argo.scale`,
-`muse.predict`) for nine native tools in total. Run a subset or optional
+`muse.predict`) alongside the default tools. Run a subset or optional
 experiment suite during iteration from PowerShell.
 
 ```powershell

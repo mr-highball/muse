@@ -36,7 +36,9 @@ continuations. There is no evidence here of reliable question answering.
    than 12 training bytes. Penalize repeated internal spans of 6–12 bytes
    softly. Neither rule forbids a byte or imposes a grammar.
 4. Retain three live branches for extents through 170 bytes and two for
-   171–256 to fit the 512-state solver. Propagate every byte. On expanded
+   171–256 to fit the 512-state solver. Above 256 reserve a state per
+   remaining byte and use spare states for early choices. Near 512 this
+   leaves little room for alternatives. Propagate every byte. On expanded
    runs the frozen judge scores each step through 48, then every sixth and
    the final step. Intermediate children inherit their parent's judgment.
    The adaptive length calculation discounts log support by a factor of
@@ -83,7 +85,10 @@ pages. At runtime each fetched page is checked on demand.
 To configure an existing service, add all three options at startup. Use the
 registered model and revision for which you prepared these files. An optional
 `--themis-trust` path pins an explicitly calibrated trust graph to the same
-binding.
+binding. [Katoptron](katoptron.md) can also query the activated spans
+from both ends when an earlier output island comes under review. The
+linked service enables this pass. Use `--katoptron-passes 0` to reproduce
+the original forward-only path on this page.
 
 ```powershell
 & "$bin/muse.serviced.exe" --root $serviceRoot --port 45101 --web-root $webRoot `
@@ -103,7 +108,7 @@ continuations and contextual rebinding. The service still enforces account
 ownership, revision lookup and chat persistence. The generator serializes
 access to its shared page caches and resets active regions for each request.
 It uses the seed, backtrack limit and the smaller of max rounds, max bytes
-and 256. Its retained output graphs use the same soft boundary arbitration as
+and the 512-state solver capacity. Its retained output graphs use the same soft boundary arbitration as
 Argo, including the five Bia levels and learned family trust. The optional
 trust graph is checked against the named model and revision at startup. When
 the option is absent, the pinned reader's matching revision trust is used.

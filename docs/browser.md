@@ -169,6 +169,12 @@ run versus its reference, independently of the two-output highlight.
 
 ## Session and learning behavior
 
+- **Options → Adaptive search** starts enabled. Muse uses the prompt, recent
+  history and active model to choose rounds, byte extent, backtracks, island
+  and cloud work per turn. Seed and cloud mode controls still apply. The
+  same policy follows a contextual branch. Switch adaptive search off and
+  keep Options open when sending to use the manual limits. Turning it on
+  again leaves the old numbers editable for the next manual run.
 - Every response belongs to the browser session that started the request.
   Signing out invalidates outstanding callbacks and clears hidden controls,
   including drafts, file inputs, retry details and model selectors. A pending
