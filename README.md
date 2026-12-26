@@ -20,7 +20,9 @@ trust graph](docs/trust.md#calibrating-the-default). Use
 a broader byte graph. The native CLI and the Nyx admin tab use the same
 two phases. A release remains a separate decision. See the
 [wiki development results](docs/themis-results.md) for generation controls
-and examples.
+and examples. The [prompt link experiment](docs/prompt-links.md) expands
+the set of candidates and tests cues up to 256 bytes away. Link artifacts
+contain the private training prefix.
 
 ## Where to start a review
 
@@ -37,7 +39,7 @@ process has no training input.
 | P01 | [Paired next-byte prediction and loss traces](docs/prediction.md) | `nextbyte` |
 | M04–06 | [Learning, clouds and scores](docs/learning.md) | `evidence,adaptive,cloud,ranking` |
 | M06 / P02 | [Output graph preferences](docs/graph-ranking.md) | `graphrank,rankfeedback` |
-| M06 / M09 | [Themis calibration, broad learning and WFC](docs/themis.md) | `themischeck,themisgraph,harness` |
+| M06 / M09 | [Themis calibration, broad learning and WFC](docs/themis.md) | `themischeck,themisgraph,themislinks,harness` |
 | P02 | [Continuations and paired stopping](docs/continuation.md) | `stopping` (opt.) |
 | P02 | [Learned history stopping and run controls](docs/generation.md) | `historystop` (opt.) |
 | P02 / M09 | [Bia energy and pluggable stop providers](docs/stopping.md) | `grounding,biapower,stopproviders,stopcontext` |
@@ -88,12 +90,12 @@ and resolves `fpc` from PATH. Set `FPC` or supply `-Compiler` to select
 another executable. The explicit parameter takes precedence. In a Git checkout
 the build checks the WFC revision against the repository's gitlink.
 
-The default build runs forty native test programs (including `accounts`
+The default build runs forty-one native test programs (including `accounts`
 and `harness`) with assertions, range, overflow and I/O checks, and compiles
 `muse.atlas`, `muse.stoptrial`, `muse.serviced` (including `--web-root` static hosting), and
 the peer tools (`argo.peer`, `argo.export-peer`). It also builds `muse.ranktrial`,
-`muse.rankpairs`, `muse.themisadmin`, `muse.themisbench`, `muse.themisnovel`
-and `muse.themisreview`. Use `-Rebuild` to recompile
+`muse.rankpairs`, `muse.themisadmin`, `muse.themisbench`, `muse.themisnovel`,
+`muse.themiscopy`, `muse.themisrelevance` and `muse.themisreview`. Use `-Rebuild` to recompile
 every program and its units from source. `-Win64` requires an installed
 Windows x64 FPC target. Add `-CompileScaleProbes` to compile the four
 optional measurement tools (`muse.scale`, `muse.stage-scale`, `argo.scale`,

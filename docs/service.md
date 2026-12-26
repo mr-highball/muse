@@ -8,6 +8,11 @@ single-file store and an explicit loopback HTTP wire contract. The same-origin
 Nyx browser harness (`docs/browser.md`) consumes this API directly; only the
 native process accesses Argo storage.
 
+To serve the [linked Themis experiment](prompt-links.md#prepare-and-serve-a-linked-model),
+specify `--themis-base`, `--themis-model` and `--themis-revision` together.
+Only that model and revision use the alternate generator. Existing API
+and snapshot formats remain unchanged. Keep all model files private.
+
 ## Architecture and dependency boundary
 
 - `src/muse.service.crypto.pas` — pure Pascal RFC 7693 BLAKE2b, RFC 9106

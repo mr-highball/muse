@@ -14,7 +14,10 @@ profile and compare their outputs. A graph reader checks the profile digest.
 The [wiki experiment](themis-results.md) separates what the graph learned
 from what scoring changed at generation time. Themis is the main ensemble
 for this workflow. Training leaves the currently selected chat model and its
-stopping policy in place.
+stopping policy in place. The [prompt link experiment](prompt-links.md)
+adds an optional private index after training. Its native benchmark
+compares distant cues, copy lengths and replies up to 256 bytes. An
+operator can serve the linked graph for a specific chat revision.
 
 ## Train in Nyx
 
@@ -64,7 +67,7 @@ The corpus byte counts limit what the trainer reads, even for a longer file.
 ```powershell
 $env:TEMP = $env:TMP = $env:TMPDIR = 'E:/muse/build'
 New-Item -ItemType Directory -Force -Path $env:TEMP | Out-Null
-./build.ps1 -Win64 -Rebuild -Tests themischeck,themisgraph,harness
+./build.ps1 -Win64 -Rebuild -Tests themischeck,themisgraph,themislinks,harness
 ./build-browser.ps1 -Clean -TestState
 $bin = 'E:/muse/build/native/3.3.1/x86_64-win64/bin'
 $admin = "$bin/muse.themisadmin.exe"
