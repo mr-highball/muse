@@ -13,7 +13,8 @@ interface
 
 uses
   muse.model,
-  muse.lookup;
+  muse.lookup,
+  muse.rank;
 
 const
   MaximumTrustName = 96;
@@ -54,13 +55,15 @@ type
       const AProvider: String; out AEdge: TTrustEdge): Boolean;
   end;
 
-  { A reader can pin optional calibration for its lifetime. Remote and
-    in-memory readers without this capability start at neutral trust. }
+  { A reader can pin optional calibration and graph ranking for its lifetime.
+    Remote and in-memory readers without this capability remain neutral. }
   TCalibratedReader = class abstract(TMuseReader)
   protected
     FStoppingTrust: ITrustGraph;
+    FGraphRanker: IGraphRanker;
   public
     property StoppingTrust: ITrustGraph read FStoppingTrust;
+    property GraphRanker: IGraphRanker read FGraphRanker;
   end;
 
   TTrustEstimate = record

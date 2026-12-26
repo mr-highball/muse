@@ -16,6 +16,7 @@ uses
   muse.model,
   muse.evaluation,
   muse.topology,
+  muse.rank,
   muse.trust;
 
 type
@@ -210,6 +211,7 @@ type
     UseLearnedPrior: Boolean;
     SoftByteSuppression: Boolean;
     Trust: ITrustGraph;
+    GraphRanker: IGraphRanker;
     property Count: Integer read GetCount;
     property NeedsTopology: Boolean read FNeedsTopology;
     function ProviderName(const AIndex: Integer): String;

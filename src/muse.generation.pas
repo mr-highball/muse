@@ -14,6 +14,7 @@ interface
 uses
   muse.model,
   muse.lookup,
+  muse.rank,
   muse.termination;
 
 type
@@ -44,6 +45,9 @@ type
     LookupUnavailable: Boolean;
     ReadStatus: TReadStatus;
     Budget: TGenerationBudget;
+    { Call-local search diagnostics, excluded from the stored reply format. }
+    RankedPaths: Integer;
+    RankReward: Double;
   end;
 
   TReplyNode = record
@@ -81,6 +85,7 @@ type
     CloudLimited: Boolean;
   end;
 
+function ReplyPath(const AGraph: TReplyGraph): TRankPath;
 function DefaultGenerationOptions: TGenerationOptions;
 function BaselineGenerationOptions: TGenerationOptions;
 function DefaultGenerationPolicy(const AReader: TMuseReader;
@@ -90,6 +95,11 @@ function Generate(const AReader: TMuseReader; const APrompt: RawByteString;
 function GenerateWithStopping(const AReader: TMuseReader; const APrompt: RawByteString;
   const AHistory: TMuseSpans; const AOptions: TGenerationOptions;
   const APolicy: TStopPolicy; out ATrace: TStopTrace): TReplyGraph;
+{ Blind training/diagnostics only. Terminal proposals can still be rejected
+  by joint constraints. Only the returned reply went through final collapse. }
+function GenerateWithCandidates(const AReader: TMuseReader; const APrompt: RawByteString;
+  const AHistory: TMuseSpans; const AOptions: TGenerationOptions;
+  const APolicy: TStopPolicy; out ACandidates: TRankPaths): TReplyGraph;
 function RefineGraph(const AReader: TMuseReader; const APrompt: RawByteString;
   const AHistory: TMuseSpans; const AOptions: TGenerationOptions;
   const AGraph: TReplyGraph): TReplyGraph;
@@ -112,6 +122,26 @@ uses
   muse.trust,
   muse.stop.ensemble,
   muse.internal.collapse;
+
+procedure AddReplyEdge(var APath: TRankPath; const ANode: TReplyNode);
+begin
+  AddRankEdge(APath, ANode.Source, ANode.Target, ANode.PriorCloudId,
+    ANode.CloudId, ANode.Given <> '', ANode.Strength);
+end;
+
+function ReplyPath(const AGraph: TReplyGraph): TRankPath;
+var
+  LNode: TReplyNode;
+begin
+  Result := BytePath(AGraph.Output);
+  for LNode in AGraph.Nodes do
+  begin
+    if not LNode.Open then
+    begin
+      AddReplyEdge(Result, LNode);
+    end;
+  end;
+end;
 
 function DefaultGenerationOptions: TGenerationOptions;
 begin
@@ -142,6 +172,7 @@ begin
   if AReader is TCalibratedReader then
   begin
     Result.Trust := TCalibratedReader(AReader).StoppingTrust;
+    Result.GraphRanker := TCalibratedReader(AReader).GraphRanker;
   end;
 end;
 
@@ -1683,17 +1714,51 @@ begin
     DefaultGenerationPolicy(AReader, AOptions), LTrace);
 end;
 
+type
+  PRankPaths = ^TRankPaths;
+
+function SearchWithStopping(const AReader: TMuseReader; const APrompt: RawByteString;
+  const AHistory: TMuseSpans; const AOptions: TGenerationOptions;
+  const APolicy: TStopPolicy; out ATrace: TStopTrace;
+  const ACandidates: PRankPaths): TReplyGraph; forward;
+
+function GenerateWithCandidates(const AReader: TMuseReader; const APrompt: RawByteString;
+  const AHistory: TMuseSpans; const AOptions: TGenerationOptions;
+  const APolicy: TStopPolicy; out ACandidates: TRankPaths): TReplyGraph;
+var
+  LTrace: TStopTrace;
+begin
+  ACandidates := nil;
+  Result := SearchWithStopping(AReader, APrompt, AHistory, AOptions, APolicy,
+    LTrace, @ACandidates);
+end;
+
 function GenerateWithStopping(const AReader: TMuseReader; const APrompt: RawByteString;
   const AHistory: TMuseSpans; const AOptions: TGenerationOptions;
   const APolicy: TStopPolicy; out ATrace: TStopTrace): TReplyGraph;
+begin
+  Result := SearchWithStopping(AReader, APrompt, AHistory, AOptions, APolicy,
+    ATrace, nil);
+end;
+
+function SearchWithStopping(const AReader: TMuseReader; const APrompt: RawByteString;
+  const AHistory: TMuseSpans; const AOptions: TGenerationOptions;
+  const APolicy: TStopPolicy; out ATrace: TStopTrace;
+  const ACandidates: PRankPaths): TReplyGraph;
 type
   TStopPath = record
     States: TStopStates;
     Decision: TStopDecision;
   end;
+  TRankedBranch = record
+    Path: TRankPath;
+    Reward: Double;
+    Visited: Boolean;
+  end;
 var
   LStates: TPathStates;
   LPaths: TProposals;
+  LRanked: array of TRankedBranch;
   LStopPaths: array of TStopPath;
   LBoundaries: TStopDecisions;
   LUseProviders: Boolean;
@@ -2007,6 +2072,125 @@ var
         (LPaths[K].LogScore >= LComplete - 1e-9) then
       begin
         Exit(True);
+      end;
+    end;
+  end;
+
+  procedure RankBranch(const AParent: Integer; const ATerminal: Boolean);
+  var
+    LScore: TRankScore;
+    LBefore: Double;
+    LDelta: Double;
+  begin
+    LBefore := 0;
+    if AParent >= 0 then
+    begin
+      LRanked[LCount].Path := LRanked[AParent].Path;
+      LBefore := LRanked[AParent].Reward;
+    end
+    else
+    begin
+      LRanked[LCount].Path := Default(TRankPath);
+    end;
+    LRanked[LCount].Path.Output := LPaths[LCount].Text;
+    AddReplyEdge(LRanked[LCount].Path, LPaths[LCount].Node);
+    LRanked[LCount].Reward := 0;
+    if APolicy.GraphRanker = nil then
+    begin
+      Exit;
+    end;
+    LScore := APolicy.GraphRanker.Evaluate(APrompt, AHistory,
+      LRanked[LCount].Path, ATerminal);
+    if IsNan(LScore.Reward) or IsInfinite(LScore.Reward) then
+    begin
+      raise EArgumentException.Create('Non-finite output graph reward');
+    end;
+    Inc(Result.Diagnostics.RankedPaths);
+    LRanked[LCount].Reward := EnsureRange(LScore.Reward, -MaximumRankReward,
+      MaximumRankReward);
+    { Give the whole graph one reward, independent of segmentation. The
+      difference from the parent biases this WFC edge before pruning. It
+      cannot introduce an edge or change a boundary/owner/cloud constraint. }
+    LDelta := LRanked[LCount].Reward - LBefore;
+    if LDelta <> 0 then
+    begin
+      LPaths[LCount].LogScore := LPaths[LCount].LogScore + LDelta;
+      LStates[LCount].Weight := LStates[LCount].Weight * Exp(LDelta);
+    end;
+  end;
+
+  function NextRankedBranch: Integer;
+  var
+    LBestPriority: Double;
+    LFirst: Integer;
+    LPriority: Double;
+    LSignal: Boolean;
+    K: Integer;
+  begin
+    { Keep proposal IDs stable for WFC. Spend a bounded expansion budget
+      on the best live evidence first, comparing local probability per byte
+      plus the current graph reward once. Preserve FIFO when all abstain. }
+    Result := -1;
+    LFirst := -1;
+    LBestPriority := NegInfinity;
+    LSignal := False;
+    for K := 0 to LCount - 1 do
+    begin
+      if LRanked[K].Visited or LStates[K].Terminal then
+      begin
+        Continue;
+      end;
+      if LFirst < 0 then
+      begin
+        LFirst := K;
+      end;
+      if not LPaths[K].OwnerValid or not LPaths[K].CloudValid or
+        (LStates[K].BoundarySocket = bsVoid) then
+      begin
+        Continue;
+      end;
+      if LRanked[K].Reward <> 0 then
+      begin
+        LSignal := True;
+      end;
+      LPriority := (LPaths[K].LogScore - LRanked[K].Reward) /
+        Max(1, Length(LPaths[K].Text)) + LRanked[K].Reward;
+      if (Result < 0) or (LPriority > LBestPriority) then
+      begin
+        Result := K;
+        LBestPriority := LPriority;
+      end;
+    end;
+    if not LSignal then
+    begin
+      Result := LFirst;
+    end;
+    if Result >= 0 then
+    begin
+      LRanked[Result].Visited := True;
+    end;
+  end;
+
+  procedure NormalizeRankWeights;
+  var
+    LMaximum: array of Double;
+    LLayer: Integer;
+    I: Integer;
+  begin
+    { WFC quantizes its weights to [1, 1000000]. Scale a whole time
+      domain together so two favored alternatives retain their ratio. }
+    SetLength(LMaximum, LCount);
+    for I := 0 to LCount - 1 do
+    begin
+      LLayer := LStates[I].Layer;
+      LMaximum[LLayer] := Max(LMaximum[LLayer], LStates[I].Weight);
+    end;
+    for I := 0 to LCount - 1 do
+    begin
+      LLayer := LStates[I].Layer;
+      if LMaximum[LLayer] > 1 then
+      begin
+        LStates[I].Weight := LStates[I].Weight / LMaximum[LLayer];
       end;
     end;
   end;
@@ -2403,6 +2587,11 @@ var
     LPaths[LCount].OwnerValid := ((AParent < 0) or LPaths[AParent].OwnerValid) and
       (not LStates[LCount].FollowsValue or
       (LStates[AParent].Target = LStates[LCount].Source));
+    if (Length(LRanked) > 0) and LPaths[LCount].OwnerValid and
+      LPaths[LCount].CloudValid and (LStates[LCount].BoundarySocket <> bsVoid) then
+    begin
+      RankBranch(AParent, AStop);
+    end;
     if AStop then
     begin
       LHasTerminal := True;
@@ -3019,6 +3208,18 @@ begin
   Result := Default(TReplyGraph);
   Result.ModelId := AReader.ModelId;
   Result.Revision := AReader.Revision;
+  if APolicy.GraphRanker <> nil then
+  begin
+    if (APolicy.GraphRanker.ModelId <> Result.ModelId) or
+      (APolicy.GraphRanker.Revision <> Result.Revision) then
+    begin
+      raise EArgumentException.Create('Graph ranker does not match the pinned reader');
+    end;
+  end;
+  if (APolicy.GraphRanker <> nil) or (ACandidates <> nil) then
+  begin
+    SetLength(LRanked, MaximumPathStates);
+  end;
   if APolicy.Trust <> nil then
   begin
     CheckTrustRevision(APolicy.Trust, Result.ModelId, Result.Revision);
@@ -3091,6 +3292,14 @@ begin
   LParent := 0;
   while (LParent < LCount) and not LTruncated do
   begin
+    if APolicy.GraphRanker <> nil then
+    begin
+      LParent := NextRankedBranch;
+      if LParent < 0 then
+      begin
+        Break;
+      end;
+    end;
     LDepth := LStates[LParent].Layer + 1;
     if not LStates[LParent].Terminal and LPaths[LParent].OwnerValid and
       (LDepth >= AOptions.MaxRounds) then
@@ -3171,12 +3380,15 @@ begin
           LReason := grBudget;
           Break;
         end;
-        Result.Rounds := LDepth + 1;
+        Result.Rounds := Max(Result.Rounds, LDepth + 1);
         LTwinInvalidated := False;
         Propose(LParent, Result, LTwinInvalidated);
       end;
     end;
-    Inc(LParent);
+    if APolicy.GraphRanker = nil then
+    begin
+      Inc(LParent);
+    end;
   end;
   if LTruncated then
   begin
@@ -3240,6 +3452,26 @@ begin
   end;
   Result.CloudLimited := Result.CloudLimited or LCloudStateLimited;
   SetLength(LStates, LCount);
+  if APolicy.GraphRanker <> nil then
+  begin
+    NormalizeRankWeights;
+  end;
+  if ACandidates <> nil then
+  begin
+    SetLength(ACandidates^, LCount);
+    LIndex := 0;
+    for LWalk := 0 to LCount - 1 do
+    begin
+      if LStates[LWalk].Terminal and not LStates[LWalk].SiteForbidsStop and
+        (LStates[LWalk].BoundarySocket <> bsVoid) and
+        LPaths[LWalk].OwnerValid and LPaths[LWalk].CloudValid then
+      begin
+        ACandidates^[LIndex] := LRanked[LWalk].Path;
+        Inc(LIndex);
+      end;
+    end;
+    SetLength(ACandidates^, LIndex);
+  end;
   LSelected := LBest;
   if LHasTerminal then
   begin
@@ -3493,6 +3725,10 @@ begin
   begin
     Result.HasCandidate := True;
     Result.Output := LPaths[LSelected].Text;
+    if APolicy.GraphRanker <> nil then
+    begin
+      Result.Diagnostics.RankReward := LRanked[LSelected].Reward;
+    end;
     Result.Uncertainty := 0;
     SetLength(Result.Nodes, LStates[LSelected].Layer + 1);
     SetLength(LNodeCloudTargets, Length(Result.Nodes));

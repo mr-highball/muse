@@ -13,7 +13,8 @@ param(
   [switch] $CompareStopping,
   [string[]] $Tests = @(
     'boundary', 'smoke', 'replay', 'benchmark', 'evidence', 'adaptive',
-    'cloud', 'ranking', 'argo', 'routing', 'collapse', 'sessions', 'pipeline',
+    'cloud', 'ranking', 'graphrank', 'rankfeedback', 'themischeck', 'themisgraph', 'argo', 'routing', 'collapse',
+    'sessions', 'pipeline',
     'lifecycle', 'remote', 'nextbyte', 'propagation', 'learnedpaths',
     'edit', 'editcompare', 'accounts', 'harness',
     'grounding', 'biapower', 'stopproviders', 'stopcontext',
@@ -98,7 +99,7 @@ try {
         }
         & $executable verify "$run/replay.txt"
       }
-      { $_ -in 'argo', 'routing', 'collapse', 'benchmark', 'learnedpaths',
+      { $_ -in 'argo', 'routing', 'collapse', 'benchmark', 'learnedpaths', 'rankfeedback', 'themischeck', 'themisgraph',
           'transforms', 'edit', 'editcompare', 'editdiscover', 'historystop',
           'trusthistory', 'truststore', 'stopstack', 'stopdefaults' } {
         & $executable "$run/$test"
@@ -156,6 +157,9 @@ try {
     $tools += 'muse.serviced'
   }
   $tools += 'muse.stoptrial'
+  $tools += 'muse.ranktrial'
+  $tools += 'muse.rankpairs'
+  $tools += 'muse.themisadmin', 'muse.themisreview', 'muse.themisnovel', 'muse.themisbench'
   if ($CompileScaleProbes) {
     $tools += 'muse.scale', 'muse.stage-scale', 'argo.scale', 'muse.predict'
   }

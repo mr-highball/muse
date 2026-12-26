@@ -25,6 +25,7 @@ const
   ArgoCloudV4FormatVersion = 4;
   ArgoIndexPageEntries = 64;
   ArgoStoppingTrustFile = 'adaptive-soft-v1.trust';
+  ArgoGraphRankFile = 'graph-rank-v1.rank';
 
 type
   TArgoObjectKind = (aokManifest, aokIndexPage, aokIsland, aokCloudPack);
@@ -303,6 +304,7 @@ uses
   DateUtils,
   argo.hash,
   argo.identifiers,
+  muse.rank,
   muse.trust.store,
   muse.lifecycle.lock;
 
@@ -3748,6 +3750,8 @@ class function TArgoWriter.RemoveRevision(const ARoot,
 var
   LLease: TLifecycleLease;
   LPath: String;
+  LRank: String;
+  LRankRetired: String;
   LRetired: String;
   LTrust: String;
 begin
@@ -3770,13 +3774,24 @@ begin
     end;
     Exit(False);
   end;
-  { A policy can hold its paged file longer than the reader. If Windows
-    still locks it, leave the manifest and the entire revision intact. }
+  { A policy can hold an optional learned profile longer than the reader.
+    If Windows still locks one, leave the manifest and revision intact. }
   LTrust := Combine(RevisionDir(ARoot, ARevisionID), ArgoStoppingTrustFile);
   LRetired := LTrust + '.retired';
   if FileExists(LTrust) and not RenameFile(LTrust, LRetired) then
   begin
     AError := 'Could not retire Argo revision stopping trust';
+    Exit(False);
+  end;
+  LRank := Combine(RevisionDir(ARoot, ARevisionID), ArgoGraphRankFile);
+  LRankRetired := LRank + '.retired';
+  if FileExists(LRank) and not RenameFile(LRank, LRankRetired) then
+  begin
+    if FileExists(LRetired) then
+    begin
+      RenameFile(LRetired, LTrust);
+    end;
+    AError := 'Could not retire Argo revision graph ranker';
     Exit(False);
   end;
   LPath := ManifestFile(ARoot, ARevisionID);
@@ -3786,12 +3801,20 @@ begin
     begin
       DeleteFile(LRetired);
     end;
+    if FileExists(LRankRetired) then
+    begin
+      DeleteFile(LRankRetired);
+    end;
     RemoveDir(RevisionDir(ARoot, ARevisionID));
     Exit(True);
   end;
   if FileExists(LRetired) then
   begin
     RenameFile(LRetired, LTrust);
+  end;
+  if FileExists(LRankRetired) then
+  begin
+    RenameFile(LRankRetired, LRank);
   end;
   AError := 'Could not remove Argo revision manifest';
   Result := False;
@@ -4736,6 +4759,7 @@ constructor TArgoStore.Create(const ARoot, ARevisionID: String;
   const ACacheCapacity: Integer);
 var
   LPath: String;
+  LRanker: IGraphRanker;
   LTrust: ITrustGraph;
 begin
   Create(ARevisionID, TLocalTransport.Create(ARoot), ACacheCapacity);
@@ -4757,6 +4781,24 @@ begin
       begin
         FOpenStatus := rsDamaged;
         FError := 'Invalid revision stopping trust: ' + LException.Message;
+      end;
+    end;
+  end;
+  if FOpenStatus <> rsReady then
+  begin
+    Exit;
+  end;
+  LPath := Combine(RevisionDir(ARoot, ARevisionID), ArgoGraphRankFile);
+  if FileExists(LPath) then
+  begin
+    try
+      LRanker := LoadGraphRanker(LPath, FModelID, FRevisionID);
+      FGraphRanker := LRanker;
+    except
+      on LException: Exception do
+      begin
+        FOpenStatus := rsDamaged;
+        FError := 'Invalid revision graph ranker: ' + LException.Message;
       end;
     end;
   end;
@@ -4804,6 +4846,7 @@ destructor TArgoStore.Destroy;
 var
   LError: String;
 begin
+  FGraphRanker := nil;
   FStoppingTrust := nil;
   if Assigned(FPinTransport) and (FPinToken <> '') then
   begin
