@@ -22,6 +22,14 @@ const
   ThemisLinkMaximum = 128 * 1024 * 1024;
 
 type
+  TThemisBridge = record
+    Value: RawByteString;
+    LeftMatch: Integer;
+    RightMatch: Integer;
+    Support: Integer;
+  end;
+  TThemisBridges = array of TThemisBridge;
+
   { This artifact contains training witnesses. Keep it private with its
     source. A prompt activates local transitions, never a saved answer. }
   TThemisLinks = class
@@ -62,6 +70,7 @@ type
     FHeads: array of Integer;
     FArcs: array of TArc;
     FSpans: array of RawByteString;
+    FSpanStarts: array of Integer;
     FActive: Integer;
     FPromptLength: Integer;
     function Page(const ANumber: Integer): RawByteString;
@@ -75,6 +84,8 @@ type
     procedure Activate(const APrompt: RawByteString; const AHistory: TMuseSpans);
     function Choices(const AContext: RawByteString; const ABase: TThemisChoices;
       const AUseCues: Boolean): TThemisChoices;
+    function Bridges(const ALeft, ARight: RawByteString;
+      const AMaxBytes: Integer): TThemisBridges;
     property Reads: Int64 read FReads;
     property ActiveRegions: Integer read FActive;
   end;
@@ -420,6 +431,7 @@ begin
   FActive := 0;
   FillChar(FHeads[0], Length(FHeads) * SizeOf(Integer), 0);
   FSpans := nil;
+  FSpanStarts := nil;
 end;
 
 procedure TThemisLinks.Activate(const APrompt: RawByteString;
@@ -583,6 +595,7 @@ begin
   end;
   FActive := Min(CRegions, LCount);
   SetLength(FSpans, FActive);
+  SetLength(FSpanStarts, FActive);
   FillChar(LAnchorHead, SizeOf(LAnchorHead), 0);
   FillChar(LSeen, SizeOf(LSeen), 0);
   for LAnchor := 0 to LAnchorCount - 1 do
@@ -605,6 +618,7 @@ begin
       end;
     end;
     SetLength(FSpans[LIndex], CRegionSize);
+    FSpanStarts[LIndex] := LRegions[LBest].First;
     ReadAt(LRegions[LBest].First, FSpans[LIndex][1], CRegionSize);
     { Verify adjacent anchors against their original bytes. An occurrence
       near several distinct cues is more informative than an isolated
@@ -688,6 +702,254 @@ begin
       FHeads[LHead] := LArc;
     end;
     LRegions[LBest].Strength := -1;
+  end;
+end;
+
+function TThemisLinks.Bridges(const ALeft, ARight: RawByteString;
+  const AMaxBytes: Integer): TThemisBridges;
+const
+  CMaximumBoundary = 16;
+  CMaximumResults = 4;
+type
+  TBridgeCandidate = record
+    Bridge: TThemisBridge;
+  end;
+  TBridgeCandidates = array of TBridgeCandidate;
+var
+  LCandidates: TBridgeCandidates;
+  LCandidateSlots: array of Integer;
+  LBridge: RawByteString;
+  LBridgeLength: Integer;
+  LCandidate: Integer;
+  LIndex: Integer;
+  LLeft: Integer;
+  LLeftRequired: Integer;
+  LPosition: Integer;
+  LPrevious: Integer;
+  LRegion: Integer;
+  LRight: Integer;
+  LRightRequired: Integer;
+  LSpan: RawByteString;
+  LTop: array[0..CMaximumResults - 1] of Integer;
+  LTopCount: Integer;
+
+  function BinaryLess(const ALeftValue, ARightValue: RawByteString): Boolean;
+  var
+    LAt: Integer;
+    LLimit: Integer;
+  begin
+    LLimit := Min(Length(ALeftValue), Length(ARightValue));
+    for LAt := 1 to LLimit do
+    begin
+      if Byte(ALeftValue[LAt]) <> Byte(ARightValue[LAt]) then
+      begin
+        Exit(Byte(ALeftValue[LAt]) < Byte(ARightValue[LAt]));
+      end;
+    end;
+    Result := Length(ALeftValue) < Length(ARightValue);
+  end;
+
+  function Better(const ALeftCandidate,
+    ARightCandidate: TBridgeCandidate): Boolean;
+  var
+    LLeftBoundary: Integer;
+    LRightBoundary: Integer;
+  begin
+    LLeftBoundary := ALeftCandidate.Bridge.LeftMatch +
+      ALeftCandidate.Bridge.RightMatch;
+    LRightBoundary := ARightCandidate.Bridge.LeftMatch +
+      ARightCandidate.Bridge.RightMatch;
+    if LLeftBoundary <> LRightBoundary then
+    begin
+      Exit(LLeftBoundary > LRightBoundary);
+    end;
+    LLeftBoundary := Min(ALeftCandidate.Bridge.LeftMatch,
+      ALeftCandidate.Bridge.RightMatch);
+    LRightBoundary := Min(ARightCandidate.Bridge.LeftMatch,
+      ARightCandidate.Bridge.RightMatch);
+    if LLeftBoundary <> LRightBoundary then
+    begin
+      Exit(LLeftBoundary > LRightBoundary);
+    end;
+    if ALeftCandidate.Bridge.Support <> ARightCandidate.Bridge.Support then
+    begin
+      Exit(ALeftCandidate.Bridge.Support > ARightCandidate.Bridge.Support);
+    end;
+    if Length(ALeftCandidate.Bridge.Value) <>
+        Length(ARightCandidate.Bridge.Value) then
+    begin
+      Exit(Length(ALeftCandidate.Bridge.Value) >
+        Length(ARightCandidate.Bridge.Value));
+    end;
+    Result := BinaryLess(ALeftCandidate.Bridge.Value,
+      ARightCandidate.Bridge.Value);
+  end;
+
+  function HashBridge(const AValue: RawByteString): Cardinal;
+  var
+    LAt: Integer;
+  begin
+    Result := Cardinal(2166136261);
+    for LAt := 1 to Length(AValue) do
+    begin
+      Result := Cardinal((QWord(Result xor Byte(AValue[LAt])) * 16777619)
+        and $FFFFFFFF);
+    end;
+    Result := Result xor Cardinal((QWord(Length(AValue)) * 2246822519)
+      and $FFFFFFFF);
+  end;
+
+  procedure Rehash(const ASize: Integer);
+  var
+    LAt: Integer;
+    LSlot: Integer;
+  begin
+    SetLength(LCandidateSlots, ASize);
+    FillChar(LCandidateSlots[0],
+      Length(LCandidateSlots) * SizeOf(Integer), 0);
+    for LAt := 0 to High(LCandidates) do
+    begin
+      LSlot := HashBridge(LCandidates[LAt].Bridge.Value) and
+        High(LCandidateSlots);
+      while LCandidateSlots[LSlot] <> 0 do
+      begin
+        LSlot := (LSlot + 1) and High(LCandidateSlots);
+      end;
+      LCandidateSlots[LSlot] := LAt + 1;
+    end;
+  end;
+
+  function CandidateFor(const AValue: RawByteString): Integer;
+  var
+    LSlot: Integer;
+  begin
+    if Length(LCandidates) * 2 >= Length(LCandidateSlots) then
+    begin
+      Rehash(Length(LCandidateSlots) * 2);
+    end;
+    LSlot := HashBridge(AValue) and High(LCandidateSlots);
+    while LCandidateSlots[LSlot] <> 0 do
+    begin
+      Result := LCandidateSlots[LSlot] - 1;
+      if LCandidates[Result].Bridge.Value = AValue then
+      begin
+        Exit;
+      end;
+      LSlot := (LSlot + 1) and High(LCandidateSlots);
+    end;
+    Result := Length(LCandidates);
+    SetLength(LCandidates, Result + 1);
+    LCandidates[Result].Bridge.Value := AValue;
+    LCandidateSlots[LSlot] := Result + 1;
+  end;
+
+  function OverlapsEarlierRegion(const ARegion, APosition,
+    ALength: Integer): Boolean;
+  var
+    LAbsolute: Integer;
+    LAt: Integer;
+  begin
+    LAbsolute := FSpanStarts[ARegion] + APosition - 1;
+    for LAt := 0 to ARegion - 1 do
+    begin
+      if (LAbsolute - LLeftRequired >= FSpanStarts[LAt]) and
+          (LAbsolute + ALength + LRightRequired <=
+          FSpanStarts[LAt] + Length(FSpans[LAt])) then
+      begin
+        Exit(True);
+      end;
+    end;
+    Result := False;
+  end;
+
+begin
+  Result := nil;
+  if (ALeft = '') or (ARight = '') or
+      (AMaxBytes < 1) or (AMaxBytes > 16) then
+  begin
+    raise EArgumentException.Create(
+      'Two-sided bridges require boundaries and a span of 1..16 bytes');
+  end;
+  LLeftRequired := Min(2, Length(ALeft));
+  LRightRequired := Min(2, Length(ARight));
+  LCandidates := nil;
+  SetLength(LCandidateSlots, 256);
+  FillChar(LCandidateSlots[0],
+    Length(LCandidateSlots) * SizeOf(Integer), 0);
+  for LRegion := 0 to High(FSpans) do
+  begin
+    LSpan := FSpans[LRegion];
+    for LPosition := 1 to Length(LSpan) - 1 do
+    begin
+      LLeft := 0;
+      while (LLeft < CMaximumBoundary) and
+          (LLeft < Length(ALeft)) and (LPosition - LLeft - 1 >= 1) and
+          (LSpan[LPosition - LLeft - 1] =
+          ALeft[Length(ALeft) - LLeft]) do
+      begin
+        Inc(LLeft);
+      end;
+      if LLeft < LLeftRequired then
+      begin
+        Continue;
+      end;
+      for LBridgeLength := 1 to Min(AMaxBytes,
+          Length(LSpan) - LPosition) do
+      begin
+        LRight := 0;
+        while (LRight < CMaximumBoundary) and
+            (LRight < Length(ARight)) and
+            (LPosition + LBridgeLength + LRight <= Length(LSpan)) and
+            (LSpan[LPosition + LBridgeLength + LRight] =
+            ARight[LRight + 1]) do
+        begin
+          Inc(LRight);
+        end;
+        if LRight < LRightRequired then
+        begin
+          Continue;
+        end;
+        if OverlapsEarlierRegion(LRegion, LPosition, LBridgeLength) then
+        begin
+          Continue;
+        end;
+        LBridge := Copy(LSpan, LPosition, LBridgeLength);
+        LCandidate := CandidateFor(LBridge);
+        Inc(LCandidates[LCandidate].Bridge.Support);
+        LCandidates[LCandidate].Bridge.LeftMatch :=
+          Max(LCandidates[LCandidate].Bridge.LeftMatch, LLeft);
+        LCandidates[LCandidate].Bridge.RightMatch :=
+          Max(LCandidates[LCandidate].Bridge.RightMatch, LRight);
+      end;
+    end;
+  end;
+  FillChar(LTop, SizeOf(LTop), 0);
+  LTopCount := 0;
+  for LIndex := 0 to High(LCandidates) do
+  begin
+    LPrevious := LTopCount;
+    while (LPrevious > 0) and
+        Better(LCandidates[LIndex], LCandidates[LTop[LPrevious - 1]]) do
+    begin
+      Dec(LPrevious);
+    end;
+    if LPrevious < CMaximumResults then
+    begin
+      if LTopCount < CMaximumResults then
+      begin
+        Inc(LTopCount);
+      end;
+      for LCandidate := LTopCount - 1 downto LPrevious + 1 do
+      begin
+        LTop[LCandidate] := LTop[LCandidate - 1];
+      end;
+      LTop[LPrevious] := LIndex;
+    end;
+  end;
+  SetLength(Result, LTopCount);
+  for LIndex := 0 to High(Result) do
+  begin
+    Result[LIndex] := LCandidates[LTop[LIndex]].Bridge;
   end;
 end;
 

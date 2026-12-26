@@ -54,11 +54,14 @@ type
   public
     constructor Create(const AReader: TMuseReader; const AOptions: TGenerationOptions;
       const APolicy: TStopPolicy);
+    function Fork: TThemisStopping;
     procedure Start(const APrompt: RawByteString; const AHistory: TMuseSpans;
       const ACapacity: Integer; var AReply: TReplyGraph);
     function Advance(const AParent, AIndex: Integer; const ABytes: RawByteString;
       const AProbability: Double; var AReply: TReplyGraph): Double;
     procedure ReleaseLayer(const AStart, AEnd: Integer);
+    procedure Replay(const APrompt: RawByteString; const AHistory: TMuseSpans;
+      var AReply: TReplyGraph);
     procedure SelectPath(const ALeaf, ALength: Integer);
     property Trace: TStopTrace read FTrace;
   end;
@@ -96,6 +99,11 @@ begin
   FBase.AtlasClouds := AReader.CloudCount;
   FBase.RevTotalStop := AReader.RevisionStopCount;
   FBase.RevTotalCont := AReader.RevisionContCount;
+end;
+
+function TThemisStopping.Fork: TThemisStopping;
+begin
+  Result := TThemisStopping.Create(FReader, FOptions, FPolicy);
 end;
 
 procedure TThemisStopping.Start(const APrompt: RawByteString;
@@ -242,6 +250,90 @@ begin
     Inc(FTrace.BoundariesFused);
   end;
   Result := FObservations[LIndex].Decision.Effective;
+end;
+
+procedure TThemisStopping.Replay(const APrompt: RawByteString;
+  const AHistory: TMuseSpans; var AReply: TReplyGraph);
+var
+  LAccounting: TReplyGraph;
+  LCloud: Cardinal;
+  LFound: Boolean;
+  LIndex: Integer;
+  LNode: TReplyNode;
+  LNodes: TReplyNodes;
+  LPrefix: RawByteString;
+  LProbability: Double;
+  LStopChances: array of Double;
+begin
+  if Length(AReply.Nodes) < Length(AReply.Output) then
+  begin
+    raise EArgumentException.Create(
+      'Reflected output requires one graph node per emitted byte');
+  end;
+  for LIndex := 1 to Length(AReply.Output) do
+  begin
+    LNode := AReply.Nodes[LIndex - 1];
+    if LNode.Value <> AReply.Output[LIndex] then
+    begin
+      raise EArgumentException.Create(
+        'Reflected output bytes and graph nodes differ');
+    end;
+    if IsNan(LNode.Strength) or IsInfinite(LNode.Strength) or
+      (LNode.Strength < 0) or (LNode.Strength > 1) then
+    begin
+      raise EArgumentException.Create(
+        'Reflected output contains an invalid node strength');
+    end;
+  end;
+
+  LAccounting := Default(TReplyGraph);
+  SetLength(LStopChances, Length(AReply.Output));
+  Start(APrompt, AHistory, Length(AReply.Output), LAccounting);
+  LPrefix := '';
+  for LIndex := 0 to Length(AReply.Output) - 1 do
+  begin
+    LPrefix := LPrefix + AReply.Output[LIndex + 1];
+    LProbability := AReply.Nodes[LIndex].Strength;
+    LStopChances[LIndex] := Advance(LIndex - 1, LIndex, LPrefix,
+      LProbability, LAccounting);
+    ReleaseLayer(LIndex - 1, LIndex - 1);
+  end;
+  SelectPath(Length(AReply.Output) - 1, Length(AReply.Output));
+
+  { Commit the replay only after every lookup and provider evaluation succeeds.
+    Dynamic reply nodes are shared by record assignment, so detach them before
+    replacing the selected path's stopping evidence. }
+  LNodes := Copy(AReply.Nodes);
+  for LIndex := 0 to High(LStopChances) do
+  begin
+    LNodes[LIndex].StopChance := LStopChances[LIndex];
+  end;
+  AReply.Nodes := LNodes;
+  Inc(AReply.Reads, LAccounting.Reads);
+  Inc(AReply.CloudReads, LAccounting.CloudReads);
+  AReply.CloudLimited := AReply.CloudLimited or LAccounting.CloudLimited;
+  AReply.Diagnostics.LookupLimited :=
+    AReply.Diagnostics.LookupLimited or LAccounting.Diagnostics.LookupLimited;
+  AReply.Diagnostics.LookupUnavailable :=
+    AReply.Diagnostics.LookupUnavailable or
+    LAccounting.Diagnostics.LookupUnavailable;
+  for LCloud in LAccounting.ActiveClouds do
+  begin
+    LFound := False;
+    for LIndex := 0 to High(AReply.ActiveClouds) do
+    begin
+      if AReply.ActiveClouds[LIndex] = LCloud then
+      begin
+        LFound := True;
+        Break;
+      end;
+    end;
+    if not LFound and (Length(AReply.ActiveClouds) < 256) then
+    begin
+      SetLength(AReply.ActiveClouds, Length(AReply.ActiveClouds) + 1);
+      AReply.ActiveClouds[High(AReply.ActiveClouds)] := LCloud;
+    end;
+  end;
 end;
 
 procedure TThemisStopping.ReleaseLayer(const AStart, AEnd: Integer);

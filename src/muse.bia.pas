@@ -6,6 +6,21 @@ Commercial use requires written permission. See LICENSE and NOTICE.md.
 *)
 unit muse.bia;
 
+(*
+  +------------------------------------------------------------------------+
+  |  B I A     /     Energy and decay                                      |
+  +---------------------+--------------------------------------------------+
+  |            /|       |  Credit new or stronger activations once.        |
+  |          /  |       |  Charge for work and decay later recharge.       |
+  |        /   _|       |  Byte generation and reflection share            |
+  |      /___  \        |  the arithmetic and keep separate balances.      |
+  |         /  /        |                                                  |
+  |        /  /         |  Hesiod names Bia, the embodiment of force,      |
+  |       / /           |  among the children of Styx and Pallas.          |
+  |      |/             |  Hesiod, Theogony 383-388.                       |
+  +---------------------+--------------------------------------------------+
+*)
+
 {$mode delphi}
 {$H+}
 
@@ -66,6 +81,10 @@ type
   TBiaProviderClass = class of TBiaProvider;
 
 function BiaReading(const AVote: TStopVote): TBiaReading;
+{ One balance update for a validated meter. The caller supplies new
+  evidence only, a nonnegative work cost and an independent depth. }
+procedure SettleBiaEnergy(var AReading: TBiaReading; const ADepth: Integer;
+  const ARawPower, ACost, AMaximumRecharge, ARechargeDecay: Double);
 function DefaultBiaOptions: TBiaOptions;
 procedure ValidateBiaOptions(const AOptions: TBiaOptions);
 function BiaProvider: IStopProvider; overload;
@@ -161,6 +180,16 @@ begin
     Exit(0);
   end;
   Result := Max(0.0, Min(1.0, AValue));
+end;
+
+procedure SettleBiaEnergy(var AReading: TBiaReading; const ADepth: Integer;
+  const ARawPower, ACost, AMaximumRecharge, ARechargeDecay: Double);
+begin
+  AReading.Decay := Power(ARechargeDecay, Max(0, ADepth));
+  AReading.Recharge := Min(AMaximumRecharge, ARawPower) * AReading.Decay;
+  AReading.Cost := ACost;
+  AReading.EnergyAfter := Max(0.0,
+    AReading.EnergyBefore + AReading.Recharge - AReading.Cost);
 end;
 
 function DefaultBiaOptions: TBiaOptions;
@@ -486,7 +515,6 @@ var
   LChangeCount: Integer;
   LCurrentPower: Double;
   LDelta: Double;
-  LDecay: Double;
   LEnergy: Double;
   LIndex: Integer;
   LItemLimit: Integer;
@@ -563,13 +591,9 @@ begin
   end;
   SetLength(LChanges, LChangeCount);
   SortCredits(LChanges);
-  LDecay := Power(FOptions.RechargeDecay, Max(0, AStep.Depth));
-  LReading.Decay := LDecay;
-  LReading.Recharge := Min(FOptions.MaximumRechargePerStep,
-    LNewRawPower) * LDecay;
-  LReading.Cost := Length(AStep.Choice.Link.Value) * FOptions.ByteCost;
-  LReading.EnergyAfter := Max(0.0,
-    LReading.EnergyBefore + LReading.Recharge - LReading.Cost);
+  SettleBiaEnergy(LReading, AStep.Depth, LNewRawPower,
+    Length(AStep.Choice.Link.Value) * FOptions.ByteCost,
+    FOptions.MaximumRechargePerStep, FOptions.RechargeDecay);
   AVote.Exhausted := LReading.EnergyAfter <= CEnergyEpsilon;
   if AVote.Exhausted then
   begin

@@ -17,6 +17,8 @@ uses
   SysUtils,
   fphttpserver,
   muse.context,
+  muse.katoptron,
+  muse.lynceus,
   muse.service,
   muse.service.crypto,
   muse.service.http,
@@ -151,6 +153,8 @@ var
   LThemisBase: String;
   LThemisGenerator: IMuseContextGenerator;
   LThemisModel: String;
+  LInspector: String;
+  LPasses: Integer;
   LThemisRevision: String;
   LThemisTrust: String;
   LWebRoot: String;
@@ -213,7 +217,21 @@ begin
   begin
     raise EArgumentException.Create('Missing --themis-trust value');
   end;
-  if ((LThemisTrust <> '') or (LThemisBase <> '') or (LThemisModel <> '') or
+  LInspector := DefaultInspector;
+  if HasArgument('--katoptron-inspector') then
+  begin
+    LInspector := ArgumentValue('--katoptron-inspector');
+    RequireValue('--katoptron-inspector', LInspector);
+  end;
+  if HasArgument('--katoptron-passes') then
+  begin
+    RequireValue('--katoptron-passes', ArgumentValue('--katoptron-passes'));
+  end;
+  LPasses := ParsePositiveInt('--katoptron-passes', ArgumentValue('--katoptron-passes'),
+    0, MaximumReflectionPasses, DefaultReflectionPasses);
+  if (HasArgument('--katoptron-passes') or HasArgument('--katoptron-inspector') or
+      (LThemisTrust <> '') or
+      (LThemisBase <> '') or (LThemisModel <> '') or
       (LThemisRevision <> '')) and ((LThemisBase = '') or
       (LThemisModel = '') or (LThemisRevision = '')) then
   begin
@@ -245,7 +263,7 @@ begin
   if LThemisBase <> '' then
   begin
     LThemisGenerator := TThemisEngine.Create(LThemisBase, LThemisModel,
-      LThemisRevision, LThemisTrust);
+      LThemisRevision, LThemisTrust, LPasses, LInspector);
   end;
   LService := TMuseService.Create(LRoot, LHasher, LCacheCapacity);
   LService.ContextGenerator := LThemisGenerator;

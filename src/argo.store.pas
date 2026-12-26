@@ -6,6 +6,21 @@ Commercial use requires written permission. See LICENSE and NOTICE.md.
 *)
 unit argo.store;
 
+(*
+  +------------------------------------------------------------------------+
+  |  A R G O     /     A disk-backed atlas                                 |
+  +---------------------+--------------------------------------------------+
+  |           |\        |  Pin a revision by its manifest. Fetch           |
+  |           | \       |  index pages, islands and cloud packs            |
+  |        /| |  \      |  as the traversal reaches them.                  |
+  |       / | |___\     |                                                  |
+  |      /__| |      /  |  Jason and his crew sailed the Argo to           |
+  |    \____|_|_____/   |  Colchis in search of the Golden Fleece.         |
+  |     \__________/    |  One ship carried them from shore to shore.      |
+  |   ~~~  ~~~  ~~~     |  Apollonius, Argonautica I.                      |
+  +---------------------+--------------------------------------------------+
+*)
+
 {$mode delphi}
 {$H+}
 

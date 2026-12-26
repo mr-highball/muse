@@ -6,6 +6,21 @@ Commercial use requires written permission. See LICENSE and NOTICE.md.
 *)
 unit muse.model;
 
+(*
+  +------------------------------------------------------------------------+
+  |  M U S E     /     Linked byte graphs                                  |
+  +---------------------+--------------------------------------------------+
+  |       __     __     |  Preserve arbitrary bytes as spans.              |
+  |      /  \   /  \    |  Link learned islands and clouds inside a        |
+  |     (    | |    )   |  model revision so a caller can follow           |
+  |      \===|=|===/    |  the evidence behind a continuation.             |
+  |       \  | |  /     |                                                  |
+  |        \_|_|_/      |  Hesiod makes the nine singing Muses             |
+  |          | |        |  daughters of Mnemosyne, or Memory.              |
+  |         _|_|_       |  Hesiod, Theogony 53-62.                         |
+  +---------------------+--------------------------------------------------+
+*)
+
 {$mode delphi}
 {$H+}
 

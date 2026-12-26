@@ -6,6 +6,21 @@ Commercial use requires written permission. See LICENSE and NOTICE.md.
 *)
 unit muse.themis;
 
+(*
+  +------------------------------------------------------------------------+
+  |  T H E M I S     /     Learned judgment                                |
+  +---------------------+--------------------------------------------------+
+  |          /\         |  Collect independent votes before revealing      |
+  |     _____||_____    |  a training preference. Freeze the learned       |
+  |     /    ||    \    |  weights to judge competing output paths.        |
+  |    / \   ||   / \   |                                                  |
+  |   /___\  ||  /___\  |  When Zeus called for an assembly, Themis        |
+  |   \___/  ||  \___/  |  summoned the gods. Here she gathers many        |
+  |         _||_        |  voices into one judgment.                       |
+  |       _/____\_      |  Homer, Iliad XX.4-12.                           |
+  +---------------------+--------------------------------------------------+
+*)
+
 {$mode delphi}
 {$H+}
 

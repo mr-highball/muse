@@ -14,6 +14,8 @@ interface
 uses
   muse.context,
   muse.generation,
+  muse.katoptron,
+  muse.lynceus,
   muse.model,
   muse.termination,
   muse.themis,
@@ -32,10 +34,14 @@ type
     FGraph: TThemisGraph;
     FLinks: TThemisLinks;
     FTrust: ITrustGraph;
+    FPasses: Integer;
+    FInspector: TInspectorClass;
     FLock: TRTLCriticalSection;
   public
     constructor Create(const ABase, AModel, ARevision: String;
-      const ATrustPath: String = '');
+      const ATrustPath: String = '';
+      const APasses: Integer = DefaultReflectionPasses;
+      const AInspector: String = DefaultInspector);
     destructor Destroy; override;
     function Matches(const AModelId, ARevision: String): Boolean;
     function Generate(const AReader: TMuseReader; const APrompt: RawByteString;
@@ -53,7 +59,7 @@ uses
   muse.trust.store;
 
 constructor TThemisEngine.Create(const ABase, AModel, ARevision: String;
-  const ATrustPath: String);
+  const ATrustPath: String; const APasses: Integer; const AInspector: String);
 begin
   inherited Create;
   InitCriticalSection(FLock);
@@ -61,6 +67,12 @@ begin
   begin
     raise EArgumentException.Create('Provide a Themis base path, model and revision');
   end;
+  if (APasses < 0) or (APasses > MaximumReflectionPasses) then
+  begin
+    raise EArgumentOutOfRangeException.Create('Expected 0..8 Katoptron passes');
+  end;
+  FPasses := APasses;
+  FInspector := InspectorByName(AInspector);
   FModel := AModel;
   FRevision := ARevision;
   if ATrustPath <> '' then
@@ -92,6 +104,8 @@ function TThemisEngine.Generate(const AReader: TMuseReader;
   const AOptions: TGenerationOptions; const APolicy: TStopPolicy;
   out ATrace: TStopTrace): TReplyGraph;
 var
+  LDraft: TReplyGraph;
+  LReflection: TKatoptronTrace;
   LExtent: Integer;
   LReads: Int64;
   LPolicy: TStopPolicy;
@@ -126,13 +140,11 @@ begin
       LReads := FLinks.Reads;
       FLinks.Activate(APrompt, AHistory);
       LReads := FLinks.Reads - LReads;
-      Result := ContinueThemis(FJudge, FGraph, APrompt, AHistory, LExtent,
+      LDraft := ContinueThemis(FJudge, FGraph, APrompt, AHistory, LExtent,
         AOptions.Seed, tmCombined, True, 1.0, FLinks, True,
         AOptions.MaxBacktracks, LStopping);
-      if LStopping <> nil then
-      begin
-        ATrace := LStopping.Trace;
-      end;
+      Result := ReflectThemis(FJudge, FGraph, FLinks, APrompt, AHistory,
+        AOptions, LDraft, LStopping, FPasses, LReflection, ATrace, FInspector);
       Inc(Result.Reads, LReads);
       if (Result.Diagnostics.Budget = gbBytes) and (AOptions.MaxRounds = LExtent)
         and (AOptions.MaxBytes > LExtent) then

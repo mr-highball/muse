@@ -13,14 +13,17 @@ param(
   [switch] $CompareStopping,
   [string[]] $Tests = @(
     'boundary', 'smoke', 'replay', 'benchmark', 'evidence', 'adaptive',
-    'cloud', 'ranking', 'graphrank', 'rankfeedback', 'themischeck', 'themisgraph', 'themislinks', 'argo', 'routing', 'collapse',
+    'cloud', 'ranking', 'graphrank', 'rankfeedback', 'themischeck', 'themisgraph', 'themislinks',
+    'argo', 'routing', 'collapse',
     'sessions', 'pipeline',
     'lifecycle', 'remote', 'nextbyte', 'propagation', 'learnedpaths',
     'edit', 'editcompare', 'accounts', 'harness',
     'grounding', 'biapower', 'stopproviders', 'stopcontext',
     'feedback', 'trustfeed', 'trustcollapse', 'trusthistory', 'truststore',
     'stopstack', 'stopcounts', 'stopvotes', 'stopframes', 'stopdefaults',
-    'boundaryvotes', 'twinrebase', 'trustbalance'
+    'boundaryvotes', 'twinrebase', 'trustbalance',
+    'mirrorlinks', 'mirrorreplay', 'reflectwfc', 'katoptroncheck',
+    'mirrorenergy', 'lynceuscheck'
   )
 )
 
@@ -101,6 +104,7 @@ try {
         & $executable verify "$run/replay.txt"
       }
       { $_ -in 'argo', 'routing', 'collapse', 'benchmark', 'learnedpaths', 'rankfeedback', 'themischeck', 'themisgraph', 'themislinks',
+          'mirrorlinks', 'katoptroncheck',
           'transforms', 'edit', 'editcompare', 'editdiscover', 'historystop',
           'trusthistory', 'truststore', 'stopstack', 'stopdefaults' } {
         & $executable "$run/$test"
@@ -158,6 +162,7 @@ try {
     $tools += 'muse.serviced'
   }
   $tools += 'muse.stoptrial', 'muse.boundarytrial'
+  $tools += 'muse.katoptronbench'
   $tools += 'muse.ranktrial'
   $tools += 'muse.rankpairs'
   $tools += 'muse.themisadmin', 'muse.themisreview', 'muse.themisnovel', 'muse.themiscopy', 'muse.themisrelevance', 'muse.themisbench'
